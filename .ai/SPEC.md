@@ -94,7 +94,7 @@
 
 ## 阶段 B：1B 核心业务层（存储、隔离、片源算法、媒体恢复与预取）
 
-### Step 4：引入 1B/阶段 2 工程依赖与 Room 真机/仪表化测试环境
+### [x] Step 4：引入 1B/阶段 2 工程依赖与 Room 真机/仪表化测试环境
 - **任务目标**：在严格锁定现有工具链（JDK 17、Gradle 8.13、AGP 8.13.2、Kotlin 2.2.21、compileSdk 36.1）及 192 MB 单测内存红线的前提下，引入 Room、KSP、DataStore、Coil 以及 Room 真实 SQLite 仪表化测试依赖（避免普通 JVM 单测无法验证 Android Room 或引入 Robolectric 触发 OOM）。
 - **执行方标记**：`[Neon自改]`
 - **允许改动的文件白名单**：
