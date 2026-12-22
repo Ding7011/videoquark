@@ -15,7 +15,8 @@ import kotlinx.coroutines.flow.asStateFlow
 sealed interface Screen {
     data object Welcome : Screen
     class Login(val code: LoginChallenge? = null, val step: SignInStep? = null,
-                val problem: Issue? = null, val failedAt: SignInStep? = null) : Screen
+                val problem: Issue? = null, val failedAt: SignInStep? = null,
+                val diagnostic: String = "") : Screen
     class Browser(val folder: Entry, val entries: List<Entry>, val more: Boolean,
                   val page: Int = 1, val busy: Boolean = false, val error: Issue? = null,
                   val seenRawFids: Set<String> = emptySet()) : Screen
@@ -34,8 +35,18 @@ class DebugModel(app: Application) : AndroidViewModel(app) {
     private var lastIdentity: AccountKey? = null
     var sameAccount: Boolean? = null
         private set
+    var guestSession: Boolean = false
+        private set
+    var diagnosticSummary: String = ""
+        private set
     private val stack = mutableListOf<Screen.Browser>()
     val canBack get() = stack.size > 1
+
+    private fun summarize(drive: QuarkDrive): String {
+        val last = drive.diagnostics().lastOrNull()
+        val net = last?.let { "${it.stage} HTTP=${it.statusCode ?: "-"} hop=${it.redirects} cookie=${it.hasSessionCookie}" }.orEmpty()
+        return listOf(net, drive.lastIdentitySchema()).filter { it.isNotBlank() }.joinToString("\n")
+    }
 
     private fun cancel() {
         generation++
@@ -64,20 +75,24 @@ class DebugModel(app: Application) : AndroidViewModel(app) {
         visible.value = Screen.Login()
         var step: SignInStep? = null
         runTask({ issue ->
+            val diag = summarize(drive)
+            diagnosticSummary = diag
             drive.close()
             if (client === drive) client = null
-            visible.value = Screen.Login(problem = issue, failedAt = step)
+            visible.value = Screen.Login(problem = issue, failedAt = step, diagnostic = diag)
         }) { isCurrent ->
             val code = drive.begin()
-            val access = SignIn(drive).complete(code) {
-                if (!isCurrent()) return@complete
+            val access = SignIn(drive).completeOrGuest(code) {
+                if (!isCurrent()) return@completeOrGuest
                 step = it
                 visible.value = Screen.Login(if (it == SignInStep.WAITING) code else null, it)
             }
             currentCoroutineContext().ensureActive()
             if (!isCurrent()) return@runTask
-            sameAccount = lastIdentity?.sameAs(access.account)
-            lastIdentity = access.account
+            diagnosticSummary = summarize(drive)
+            guestSession = !access.persistent
+            sameAccount = access.account?.let { lastIdentity?.sameAs(it) }
+            if (access.account != null) lastIdentity = access.account
             val raw = access.root.rawFids.ifEmpty { access.root.items.map { it.fid } }.toSet()
             val root = Screen.Browser(Entry("0", "我的网盘", true), access.root.items, access.root.more, seenRawFids = raw)
             stack.add(root)
@@ -165,6 +180,8 @@ class DebugModel(app: Application) : AndroidViewModel(app) {
         stack.clear()
         if (!keepIdentity) lastIdentity = null
         sameAccount = null
+        guestSession = false
+        diagnosticSummary = ""
         visible.value = Screen.Welcome
     }
 

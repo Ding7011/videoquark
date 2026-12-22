@@ -2,10 +2,14 @@ package com.quarkmedia.player.data
 
 import com.quarkmedia.player.domain.*
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 
 internal object Responses {
     private val order = listOf("normal", "low", "high", "super", "2k", "4k")
+    private val identityKeys = listOf("uid", "puid", "user_id", "userId", "member_id", "memberId",
+        "account_id", "accountId", "uc_id", "ucId", "open_id", "openId", "id")
+    private val schemaKey = Regex("^[A-Za-z0-9_-]{1,32}$")
 
     fun checkStatus(httpCode: Int, json: JSONObject? = null) {
         val status = when {
@@ -40,12 +44,27 @@ internal object Responses {
     fun identity(json: JSONObject): AccountKey {
         val data = json.optJSONObject("data") ?: throw CloudError(Issue.IDENTITY)
         val profiles = listOfNotNull(data, data.optJSONObject("user"), data.optJSONObject("user_info"),
-            data.optJSONObject("userInfo"), data.optJSONObject("account"), data.optJSONObject("members"))
-        for (key in listOf("uid", "user_id", "userId", "member_id", "memberId")) {
-            val value = profiles.firstNotNullOfOrNull { it.value(key) }
-            if (value != null && value != "0" && value != "-1") return AccountKey("$key:$value")
+            data.optJSONObject("userInfo"), data.optJSONObject("account"), data.optJSONObject("members"),
+            data.optJSONObject("member_info"), data.optJSONObject("memberInfo"))
+        for (key in identityKeys) {
+            for (profile in profiles) {
+                val value = profile.value(key) ?: continue
+                if (value != "0" && value != "-1") return AccountKey("$key:$value")
+            }
         }
         throw CloudError(Issue.IDENTITY)
+    }
+
+    internal fun keySummary(json: JSONObject): String {
+        fun keys(obj: JSONObject) = obj.keys().asSequence().filter(schemaKey::matches)
+            .sorted().take(12).joinToString(",", "[", "]")
+
+        val dataKeys = when (val data = json.opt("data")) {
+            is JSONObject -> keys(data)
+            is JSONArray -> "array"
+            else -> "missing"
+        }
+        return "top=${keys(json)} data=$dataKeys"
     }
 
     fun page(json: JSONObject, number: Int, size: Int): Page {

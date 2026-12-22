@@ -24,9 +24,17 @@ class QuarkDrive internal constructor(
     private val client = clientFactory(cookies)
     private val history = ArrayDeque<NetworkDiagnostic>(HISTORY_LIMIT)
 
+    // Each attempt writes only its own summary, even if it finishes after logout or a new attempt.
+    private class Authorization {
+        @Volatile var schema = ""
+    }
+    @Volatile private var lastAuthorization: Authorization? = null
+
     fun restoreSession(): Boolean = cookies.restore()
 
     fun diagnostics(): List<NetworkDiagnostic> = synchronized(history) { history.toList() }
+
+    fun lastIdentitySchema(): String = lastAuthorization?.schema.orEmpty()
 
     private suspend fun <T> execute(stage: String, request: Request, parse: (Payload) -> T): T {
         val started = now()
@@ -79,9 +87,35 @@ class QuarkDrive internal constructor(
         get("$LOGIN/getServiceTicketByQrcodeToken", "token" to code.token)
     ) { Responses.scan(it.json) }
 
-    override suspend fun authorize(confirmed: Scan.Confirmed): AccountKey = execute("authorize",
-        get("https://pan.quark.cn/account/info", "st" to confirmed.ticket, "lw" to "scan")
-    ) { Responses.identity(it.json) }
+    override suspend fun authorize(confirmed: Scan.Confirmed): AccountKey {
+        val attempt = Authorization()
+        lastAuthorization = attempt
+        val account = execute("authorize",
+            get("https://pan.quark.cn/account/info", "st" to confirmed.ticket, "lw" to "scan")
+        ) { payload ->
+            attempt.schema = "info: " + Responses.keySummary(payload.json)
+            try {
+                Responses.identity(payload.json)
+            } catch (e: CloudError) {
+                if (e.issue != Issue.IDENTITY) throw e
+                if (!cookies.hasValidSession()) throw CloudError(Issue.UNCONFIRMED)
+                null
+            }
+        }
+        if (account != null) return account
+
+        return try {
+            execute("authorize", get("$DRIVE/member", "pr" to "ucpro", "fr" to "pc",
+                "fetch_subscribe" to "true", "fetch_identity" to "true")
+            ) { payload ->
+                attempt.schema += "; member: " + Responses.keySummary(payload.json)
+                Responses.identity(payload.json)
+            }
+        } catch (e: CloudError) {
+            if (e.issue == Issue.SESSION || e.issue == Issue.IDENTITY) throw e
+            throw CloudError(Issue.IDENTITY)
+        }
+    }
 
     override suspend fun list(folder: String, page: Int): Page = withContext(Dispatchers.IO) {
         require(folder.isNotBlank() && page > 0)
@@ -104,11 +138,13 @@ class QuarkDrive internal constructor(
     }
 
     override fun close() {
+        lastAuthorization = null
         cookies.close()
         client.releaseAsync()
     }
 
     fun clearSession() {
+        lastAuthorization = null
         try {
             cookies.clear()
         } finally {

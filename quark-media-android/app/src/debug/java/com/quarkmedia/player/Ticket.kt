@@ -129,6 +129,7 @@ fun Ticket(state: Screen.Login?, login: () -> Unit, sample: () -> Unit, back: ()
                                 }, style = MaterialTheme.typography.titleLarge)
                                 Text(state.problem.message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                     textAlign = TextAlign.Center, color = colors.error)
+                                if (state.diagnostic.isNotBlank()) Notice(state.diagnostic)
                                 Primary("重新获取二维码", login)
                             }
                             waiting -> {

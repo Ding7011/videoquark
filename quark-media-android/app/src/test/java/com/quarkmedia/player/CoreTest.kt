@@ -130,6 +130,53 @@ class CoreTest {
         }
     }
 
+    @Test fun stableIdentityUsesFieldPriorityAcrossProfiles() {
+        val keys = listOf("uid", "puid", "user_id", "userId", "member_id", "memberId",
+            "account_id", "accountId", "uc_id", "ucId", "open_id", "openId", "id")
+        val data = JSONObject()
+        for (key in keys.asReversed()) {
+            val numeric = Responses.identity(JSONObject().put("data", data.put(key, 42)))
+            assertEquals("$key:42", numeric.storageId())
+            assertTrue(numeric.sameAs(Responses.identity(JSONObject("""{"data":{"$key":"42"}}"""))))
+        }
+        for (profile in listOf("user", "user_info", "userInfo", "account", "members", "member_info", "memberInfo")) {
+            val json = JSONObject("""{"data":{"puid":0,"id":55,"$profile":{"puid":"42"}}}""")
+            assertEquals("puid:42", Responses.identity(json).storageId())
+        }
+    }
+
+    @Test fun identityRejectsDisplayFieldsCredentialsAndPlaceholders() {
+        val display = JSONObject("""{"nickname":"name","avatar":"photo","avatarUri":"https://test.invalid/",
+            "mobilekps":"private","token":"secret","service_ticket":"ticket"}""")
+        for (value in listOf(0, -1, "0", " -1 ", "", "  ", "null", JSONObject.NULL)) {
+            val json = JSONObject().put("data", display.put("id", value))
+            assertEquals(Issue.IDENTITY, assertThrows(CloudError::class.java) { Responses.identity(json) }.issue)
+        }
+        assertEquals(Issue.IDENTITY, assertThrows(CloudError::class.java) {
+            Responses.identity(JSONObject("""{"uid":42}"""))
+        }.issue)
+    }
+
+    @Test fun keySummaryIncludesOnlySafeDirectKeys() {
+        val json = JSONObject("""{"status":200,"code":0,"bad.key":"secret","data":{
+            "nickname":"private","avatarUri":"https://test.invalid/","config":{"uid":456},
+            "bad/key":"secret","非法":"secret","":"secret"}}""")
+        json.put("x".repeat(33), "secret")
+        assertEquals("top=[code,data,status] data=[avatarUri,config,nickname]", Responses.keySummary(json))
+        assertEquals("top=[data] data=array", Responses.keySummary(JSONObject("""{"data":[{"uid":456}]}""")))
+        assertEquals("top=[user-id_1] data=missing", Responses.keySummary(JSONObject("""{"user-id_1":456}""")))
+    }
+
+    @Test fun keySummaryLimitsEachLevelAfterSorting() {
+        val data = JSONObject()
+        val json = JSONObject().put("data", data)
+        for (c in 'z' downTo 'm') {
+            json.put(c.toString(), "secret")
+            data.put(c.toString(), "secret")
+        }
+        assertEquals("top=[data,m,n,o,p,q,r,s,t,u,v,w] data=[m,n,o,p,q,r,s,t,u,v,w,x]", Responses.keySummary(json))
+    }
+
     @Test fun scanStatesAndTicketShapes() {
         assertEquals(Scan.Expired, Responses.scan(JSONObject("""{"status":50004002}""")))
         assertEquals(Scan.Waiting, Responses.scan(JSONObject("""{"status":0}""")))
@@ -265,6 +312,88 @@ class CoreTest {
 
     private fun offlineClient(jar: SessionCookies = SessionCookies(), reply: (Request) -> Response) =
         driveClient(jar).newBuilder().addInterceptor { reply(it.request()) }.build()
+
+    private val confirmed = Scan.Confirmed("ticket-secret")
+    private val infoSchema = "info: top=[data,status] data=[nickname]"
+
+    private fun authorizationDrive(withSession: Boolean = true, member: (String) -> Response) = QuarkDrive { jar ->
+        offlineClient(jar) { request ->
+            val url = request.url.toString()
+            if (request.method != "GET") throw IOException("Unexpected method")
+            when (url) {
+                "https://pan.quark.cn/account/info?st=ticket-secret&lw=scan" -> {
+                    if (withSession) {
+                        val cookie = Cookie.parse(request.url, "session=cookie-secret; Domain=quark.cn; Path=/; Secure")!!
+                        jar.saveFromResponse(request.url, listOf(cookie))
+                    }
+                    response(url, json = """{"status":200,"data":{"nickname":"name-secret"}}""")
+                }
+                "https://drive-pc.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc&fetch_subscribe=true&fetch_identity=true" ->
+                    member(url)
+                else -> throw IOException("Unexpected request")
+            }
+        }
+    }
+
+    @Test fun authorizeFallsBackToMemberOnceWithSession() = runTest {
+        val drive = authorizationDrive { url ->
+            response(url, json = """{"data":{"member_info":{"uc_id":"user-secret"}}}""")
+        }
+        try {
+            assertEquals("uc_id:user-secret", drive.authorize(confirmed).storageId())
+            assertEquals(listOf("authorize", "authorize"), drive.diagnostics().map { it.stage })
+            assertEquals("$infoSchema; member: top=[data] data=[member_info]", drive.lastIdentitySchema())
+        } finally {
+            drive.close()
+        }
+        assertEquals("", drive.lastIdentitySchema())
+    }
+
+    @Test fun authorizeSkipsMemberWhenSessionIsUnconfirmed() = runTest {
+        val drive = authorizationDrive(withSession = false) { throw IOException("Unexpected member request") }
+        try {
+            val error = runCatching { drive.authorize(confirmed) }.exceptionOrNull()
+            assertEquals(Issue.UNCONFIRMED, (error as CloudError).issue)
+            assertEquals(listOf(200), drive.diagnostics().map { it.statusCode })
+            assertEquals(infoSchema, drive.lastIdentitySchema())
+        } finally {
+            drive.close()
+        }
+    }
+
+    @Test fun authorizeKeepsSessionAndBothSchemasWhenMemberHasNoId() = runTest {
+        val drive = authorizationDrive { url ->
+            response(url, json = """{"data":{"avatarUri":"https://test.invalid/","mobilekps":"private"}}""")
+        }
+        try {
+            val error = runCatching { drive.authorize(confirmed) }.exceptionOrNull()
+            assertEquals(Issue.IDENTITY, (error as CloudError).issue)
+            assertTrue(drive.restoreSession())
+            assertEquals(listOf(200, 200), drive.diagnostics().map { it.statusCode })
+            assertEquals("$infoSchema; member: top=[data] data=[avatarUri,mobilekps]", drive.lastIdentitySchema())
+        } finally {
+            drive.clearSession()
+        }
+        assertEquals("", drive.lastIdentitySchema())
+    }
+
+    @Test fun memberFailuresKeepInfoSchemaAndDistinguishExpiredSessions() = runTest {
+        for (code in listOf(404, 500, 403, null, 401)) {
+            val drive = authorizationDrive { url ->
+                if (code == null) throw IOException("network-secret")
+                response(url, code = code, json = """{"message":"error-secret"}""")
+            }
+            try {
+                val error = runCatching { drive.authorize(confirmed) }.exceptionOrNull()
+                assertEquals(if (code == 401) Issue.SESSION else Issue.IDENTITY, (error as CloudError).issue)
+                assertEquals(listOf(200, code), drive.diagnostics().map { it.statusCode })
+                assertEquals(infoSchema, drive.lastIdentitySchema())
+                if (code != 401) assertTrue(drive.restoreSession())
+            } finally {
+                drive.close()
+            }
+        }
+    }
 
     @Test fun untrustedRequestsAndRedirectsAreRejectedOffline() = runTest {
         val trusted = "https://pan.quark.cn/account/info"

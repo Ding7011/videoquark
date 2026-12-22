@@ -75,11 +75,15 @@ fun Browser(s: Screen.Browser, model: DebugModel, back: () -> Unit, again: () ->
                 if (s.folder.fid == "0") item {
                     Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(16.dp)) {
                         Column(Modifier.fillMaxWidth().padding(16.dp, 12.dp, 16.dp, 4.dp)) {
-                            Text(when (model.sameAccount) {
-                                true -> "本次与上次账号标识一致"
-                                false -> "本次与上次账号标识不同"
-                                null -> "账号已确认 · 目录读取成功"
+                            Text(when {
+                                model.guestSession -> "临时浏览模式 · 未识别稳定账号 ID（不写入持久历史）"
+                                model.sameAccount == true -> "本次与上次账号标识一致"
+                                model.sameAccount == false -> "本次与上次账号标识不同"
+                                else -> "账号已确认 · 目录读取成功"
                             }, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                            if (model.guestSession && model.diagnosticSummary.isNotBlank()) {
+                                Notice(model.diagnosticSummary)
+                            }
                             TextButton(onClick = again) { Text("重新扫码核对账号") }
                         }
                     }
