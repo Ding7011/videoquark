@@ -46,7 +46,7 @@
   .\gradlew.bat --no-daemon :app:testDebugUnitTest --tests "com.quarkmedia.player.CoreTest"
   ```
 
-### Step 2：修复网络重定向 Cookie 链语义、`UNTRUSTED` 映射、脱敏诊断、`uc_biz_str` 对齐与会话持久化接口
+### [x] Step 2：修复网络重定向 Cookie 链语义、`UNTRUSTED` 映射、脱敏诊断、`uc_biz_str` 对齐与会话持久化接口
 - **任务目标**：扫清 1A 登录与播放链路高危网络漏洞，并预先在网络层定义账号会话 Cookie 的保存/恢复/清除抽象接口，为 1B 进程重启恢复和换号彻底清理打底。
 - **执行方标记**：`[派发Astra]`
 - **允许改动的文件白名单**：

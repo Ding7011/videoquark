@@ -6,50 +6,90 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 
-/** Scope: one login and the resulting drive session. No persistent auth state in 1A. */
-class QuarkDrive : Drive {
-    private val cookies = SessionCookies()
-    private val client = driveClient(cookies)
+/** One drive session. Persistence is opt-in and restoration is explicit. */
+class QuarkDrive internal constructor(
+    store: SessionCookieStore? = null,
+    private val now: () -> Long = System::currentTimeMillis,
+    clientFactory: (SessionCookies) -> OkHttpClient
+) : Drive {
+    @JvmOverloads
+    constructor(store: SessionCookieStore? = null) : this(store, System::currentTimeMillis, ::driveClient)
 
-    private suspend fun get(url: String, vararg params: Pair<String, String>): JSONObject {
-        val target = url.toHttpUrl().newBuilder()
-        params.forEach { (key, value) -> target.addQueryParameter(key, value) }
-        return client.fetch(Request.Builder().url(target.build()).build()).json
+    private val cookies = SessionCookies(store, now)
+    private val client = clientFactory(cookies)
+    private val history = ArrayDeque<NetworkDiagnostic>(HISTORY_LIMIT)
+
+    fun restoreSession(): Boolean = cookies.restore()
+
+    fun diagnostics(): List<NetworkDiagnostic> = synchronized(history) { history.toList() }
+
+    private suspend fun <T> execute(stage: String, request: Request, parse: (Payload) -> T): T {
+        val started = now()
+        var statusCode: Int? = null
+        var redirects = 0
+        var hasMediaCookie = false
+        var issue: Issue? = null
+        try {
+            val payload = client.fetch(request, now) { code, hops, hasMedia ->
+                statusCode = code
+                redirects = hops
+                hasMediaCookie = hasMedia
+            }
+            return parse(payload)
+        } catch (e: CloudError) {
+            issue = e.issue
+            throw e
+        } finally {
+            val diagnostic = NetworkDiagnostic(stage, statusCode, redirects, (now() - started).coerceAtLeast(0),
+                cookies.hasValidSession(), hasMediaCookie, issue)
+            synchronized(history) {
+                if (history.size == HISTORY_LIMIT) history.removeFirst()
+                history.addLast(diagnostic)
+            }
+        }
     }
 
-    override suspend fun begin(): LoginChallenge {
-        val json = get("$LOGIN/getTokenForQrcodeLogin", "client_id" to "532", "v" to "1.2")
-        val token = json.optJSONObject("data")?.optJSONObject("members")?.value("token")
+    private fun get(url: String, vararg params: Pair<String, String>): Request {
+        val target = url.toHttpUrl().newBuilder()
+        params.forEach { (key, value) -> target.addQueryParameter(key, value) }
+        return Request.Builder().url(target.build()).build()
+    }
+
+    override suspend fun begin(): LoginChallenge = execute("begin",
+        get("$LOGIN/getTokenForQrcodeLogin", "client_id" to "532", "v" to "1.2")
+    ) { payload ->
+        val token = payload.json.optJSONObject("data")?.optJSONObject("members")?.value("token")
             ?: throw CloudError(Issue.UNSUPPORTED)
         val link = "https://su.quark.cn/4_eMHBJ".toHttpUrl().newBuilder()
             .addQueryParameter("token", token)
             .addQueryParameter("client_id", "532")
             .addQueryParameter("ssb", "weblogin")
             .addQueryParameter("uc_param_str", "")
-            .addQueryParameter("uc_biz_str", "S:custom|OPT:SAREA:0|OPT:IMMERSIVE:1|OPT:BACK_BTN_STYLE:0")
+            .addQueryParameter("uc_biz_str", "S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0")
             .build()
-        return LoginChallenge(link.toString(), token)
+        LoginChallenge(link.toString(), token)
     }
 
-    override suspend fun poll(code: LoginChallenge) =
-        Responses.scan(get("$LOGIN/getServiceTicketByQrcodeToken", "token" to code.token))
+    override suspend fun poll(code: LoginChallenge) = execute("poll",
+        get("$LOGIN/getServiceTicketByQrcodeToken", "token" to code.token)
+    ) { Responses.scan(it.json) }
 
-    override suspend fun authorize(confirmed: Scan.Confirmed): AccountKey {
-        val account = get("https://pan.quark.cn/account/info", "st" to confirmed.ticket, "lw" to "scan")
-        return Responses.identity(account)
-    }
+    override suspend fun authorize(confirmed: Scan.Confirmed): AccountKey = execute("authorize",
+        get("https://pan.quark.cn/account/info", "st" to confirmed.ticket, "lw" to "scan")
+    ) { Responses.identity(it.json) }
 
     override suspend fun list(folder: String, page: Int): Page = withContext(Dispatchers.IO) {
         require(folder.isNotBlank() && page > 0)
-        val response = get("$DRIVE/file/sort", "pr" to "ucpro", "fr" to "pc",
+        val request = get("$DRIVE/file/sort", "pr" to "ucpro", "fr" to "pc",
             "pdir_fid" to folder, "_page" to page.toString(), "_size" to BATCH.toString(),
             "_sort" to "file_type:asc,updated_at:desc", "fetch_all_file" to "1",
             "fetch_risk_file_name" to "1")
-        Responses.page(response, page, BATCH)
+        execute("list", request) { Responses.page(it.json, page, BATCH) }
     }
 
     override suspend fun streams(entry: Entry): List<Stream> = withContext(Dispatchers.IO) {
@@ -60,16 +100,24 @@ class QuarkDrive : Drive {
         val request = Request.Builder().url("$DRIVE/file/v2/play?pr=ucpro&fr=pc&uc_param_str")
             .post(input.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
-        val payload = client.fetch(request)
-        Responses.streams(payload.json, payload.mediaCookie)
+        execute("streams", request) { Responses.streams(it.json, it.mediaCookie) }
     }
 
     override fun close() {
-        cookies.clear()
+        cookies.close()
         client.releaseAsync()
     }
 
+    fun clearSession() {
+        try {
+            cookies.clear()
+        } finally {
+            client.releaseAsync()
+        }
+    }
+
     private companion object {
+        const val HISTORY_LIMIT = 20
         const val LOGIN = "https://uop.quark.cn/cas/ajax"
         const val DRIVE = "https://drive-pc.quark.cn/1/clouddrive"
         const val BATCH = 50
