@@ -1,0 +1,22 @@
+# 根级忽略规则：隔离冻结旧版目录、敏感令牌、二进制与构建缓存
+quark-media/
+quark-media-source/
+*.apk
+*.aab
+*.zip
+*.jks
+*.keystore
+*.p12
+*.log
+*.hprof
+.ai/current_task.md
+.ai/reply.md
+
+# quark-media-android 构建与本机环境产物
+quark-media-android/.gradle/
+quark-media-android/.local-work/
+quark-media-android/.idea/
+quark-media-android/.kotlin/
+quark-media-android/**/build/
+quark-media-android/local.properties
+quark-media-android/preview/

@@ -1,0 +1,97 @@
+package com.quarkmedia.player.data
+
+import com.quarkmedia.player.domain.*
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONObject
+
+internal object Responses {
+    private val order = listOf("normal", "low", "high", "super", "2k", "4k")
+
+    fun checkStatus(httpCode: Int, json: JSONObject? = null) {
+        val status = when {
+            httpCode !in 200..299 -> httpCode
+            json?.optInt("status") in 400..599 -> json?.optInt("status")
+            json?.optInt("code") in 400..599 -> json?.optInt("code")
+            else -> return
+        }
+        throw CloudError(when (status) {
+            401 -> Issue.SESSION
+            403 -> Issue.FORBIDDEN
+            404 -> Issue.MISSING
+            408 -> Issue.TIMEOUT
+            429, in 500..599 -> Issue.BUSY
+            else -> Issue.UNSUPPORTED
+        })
+    }
+
+    fun scan(json: JSONObject): Scan = when (json.optInt("status")) {
+        50004002 -> Scan.Expired
+        2000000 -> {
+            val data = json.optJSONObject("data")
+            val ticket = data?.optJSONObject("members")?.value("service_ticket")
+                ?: data?.value("service_ticket") ?: throw CloudError(Issue.UNCONFIRMED)
+            Scan.Confirmed(ticket)
+        }
+        else -> Scan.Waiting
+    }
+
+    /** Only explicit account fields qualify. Never derive identity from a session, name or avatar. */
+    fun identity(json: JSONObject): AccountKey {
+        val data = json.optJSONObject("data") ?: throw CloudError(Issue.IDENTITY)
+        val profiles = listOfNotNull(data, data.optJSONObject("user"), data.optJSONObject("user_info"),
+            data.optJSONObject("userInfo"), data.optJSONObject("account"), data.optJSONObject("members"))
+        for (key in listOf("uid", "user_id", "userId", "member_id", "memberId")) {
+            val value = profiles.firstNotNullOfOrNull { it.value(key) }
+            if (value != null && value != "0" && value != "-1") return AccountKey("$key:$value")
+        }
+        throw CloudError(Issue.IDENTITY)
+    }
+
+    fun page(json: JSONObject, number: Int, size: Int): Page {
+        val data = json.optJSONObject("data")
+        val list = data?.optJSONArray("list") ?: throw CloudError(Issue.UNSUPPORTED)
+        val entries = buildList {
+            for (i in 0 until list.length()) {
+                val item = list.optJSONObject(i) ?: continue
+                val id = item.value("fid") ?: continue
+                val name = item.value("file_name") ?: continue
+                val folder = item.optBoolean("dir") || item.optInt("file_type", -1) == 0 ||
+                    item.optString("obj_category") == "folder"
+                val category = item.value("obj_category") ?: item.optString("category")
+                if (folder || VideoFiles.candidate(name, category)) {
+                    add(Entry(id, name, folder, item.optLong("size")))
+                }
+            }
+        }.distinctBy { it.fid }
+        val total = json.optJSONObject("metadata")?.optInt("_total", -1) ?: -1
+        val more = if (total >= 0) number * size < total else list.length() >= size
+        return Page(entries, more && list.length() > 0)
+    }
+
+    fun streams(json: JSONObject, credential: String): List<Stream> {
+        val rows = json.optJSONObject("data")?.optJSONArray("video_list") ?: throw CloudError(Issue.EMPTY)
+        val items = buildList {
+            for (i in 0 until rows.length()) {
+                val row = rows.optJSONObject(i) ?: continue
+                val info = row.optJSONObject("video_info") ?: continue
+                val url = info.value("url")?.toHttpUrlOrNull() ?: continue
+                if (!url.isHttps || url.username.isNotEmpty() || url.password.isNotEmpty()) continue
+                val quality = row.optString("resolution").lowercase()
+                val hls = url.encodedPath.endsWith(".m3u8", true) ||
+                    url.queryParameter("format").equals("m3u8", true) ||
+                    listOf("format", "type", "video_type").any { key ->
+                        (info.value(key) ?: row.value(key))?.lowercase() in setOf("m3u8", "hls")
+                    }
+                add(Stream(quality, url.toString(), credential, hls))
+            }
+        }.distinctBy { it.quality }.sortedByDescending { order.indexOf(it.quality) }
+        if (items.isEmpty()) throw CloudError(Issue.EMPTY)
+        return items
+    }
+
+    fun JSONObject.value(key: String): String? {
+        val value = opt(key)
+        if (value !is String && value !is Number) return null
+        return value.toString().trim().takeIf { it.isNotEmpty() && it != "null" }
+    }
+}
