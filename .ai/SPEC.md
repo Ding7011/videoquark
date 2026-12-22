@@ -111,7 +111,7 @@
   .\gradlew.bat --no-daemon :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:assembleDebug
   ```
 
-### Step 5：锁定完整数据库 Schema/DAO 契约并实现账号隔离 Room 存储与严格批次清理
+### [x] Step 5：锁定完整数据库 Schema/DAO 契约并实现账号隔离 Room 存储与严格批次清理
 - **任务目标**：一次性锁定贯穿 1B 与阶段 2 的完整 Room 表结构、联合索引及 DAO 契约，落地按账号隔离的目录偏好、片库索引与毫秒级播放进度（含单文件独立画质），并在事务清理中严格校验账号、会话代次、目录与最新同步批次。
 - **执行方标记**：`[派发Astra]`
 - **允许改动的文件白名单**：
