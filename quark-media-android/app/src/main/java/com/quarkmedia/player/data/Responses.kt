@@ -8,7 +8,8 @@ import org.json.JSONObject
 internal object Responses {
     private val order = listOf("normal", "low", "high", "super", "2k", "4k")
     private val identityKeys = listOf("uid", "puid", "user_id", "userId", "member_id", "memberId",
-        "account_id", "accountId", "uc_id", "ucId", "open_id", "openId", "id")
+        "account_id", "accountId", "uc_id", "ucId", "ucid", "open_id", "openId", "openid",
+        "union_id", "unionId", "user_uid", "account_uid", "id")
     private val schemaKey = Regex("^[A-Za-z0-9_-]{1,32}$")
 
     fun checkStatus(httpCode: Int, json: JSONObject? = null) {
@@ -43,7 +44,8 @@ internal object Responses {
     /** Only explicit account fields qualify. Never derive identity from a session, name or avatar. */
     fun identity(json: JSONObject): AccountKey {
         val data = json.optJSONObject("data") ?: throw CloudError(Issue.IDENTITY)
-        val profiles = listOfNotNull(data, data.optJSONObject("user"), data.optJSONObject("user_info"),
+        val profiles = listOfNotNull(data, data.optJSONObject("identity"), data.optJSONObject("config"),
+            data.optJSONObject("user"), data.optJSONObject("user_info"),
             data.optJSONObject("userInfo"), data.optJSONObject("account"), data.optJSONObject("members"),
             data.optJSONObject("member_info"), data.optJSONObject("memberInfo"))
         for (key in identityKeys) {
@@ -65,6 +67,22 @@ internal object Responses {
             else -> "missing"
         }
         return "top=${keys(json)} data=$dataKeys"
+    }
+
+    internal fun deepKeySummary(json: JSONObject): String {
+        fun keys(obj: JSONObject, limit: Int = 40) = obj.keys().asSequence().filter(schemaKey::matches)
+            .sorted().take(limit).joinToString(",", "[", "]")
+
+        val data = json.optJSONObject("data") ?: return keySummary(json)
+        val parts = mutableListOf("data=${keys(data)}")
+        for (sub in listOf("identity", "member_info", "config")) {
+            when (val child = data.opt(sub)) {
+                is JSONObject -> parts += "$sub=${keys(child, 20)}"
+                is JSONArray -> parts += "$sub=array(${child.length()})"
+                else -> if (data.has(sub)) parts += "$sub=scalar"
+            }
+        }
+        return parts.joinToString(" ")
     }
 
     fun page(json: JSONObject, number: Int, size: Int): Page {

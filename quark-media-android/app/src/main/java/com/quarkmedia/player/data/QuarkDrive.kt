@@ -27,6 +27,7 @@ class QuarkDrive internal constructor(
     // Each attempt writes only its own summary, even if it finishes after logout or a new attempt.
     private class Authorization {
         @Volatile var schema = ""
+        @Volatile var detail = ""
     }
     @Volatile private var lastAuthorization: Authorization? = null
 
@@ -35,6 +36,8 @@ class QuarkDrive internal constructor(
     fun diagnostics(): List<NetworkDiagnostic> = synchronized(history) { history.toList() }
 
     fun lastIdentitySchema(): String = lastAuthorization?.schema.orEmpty()
+
+    fun identityDetail(): String = lastAuthorization?.detail.orEmpty()
 
     private suspend fun <T> execute(stage: String, request: Request, parse: (Payload) -> T): T {
         val started = now()
@@ -94,6 +97,7 @@ class QuarkDrive internal constructor(
             get("https://pan.quark.cn/account/info", "st" to confirmed.ticket, "lw" to "scan")
         ) { payload ->
             attempt.schema = "info: " + Responses.keySummary(payload.json)
+            attempt.detail = "cookies=${cookies.cookieNames().joinToString(",", "[", "]")}\ninfo: ${Responses.deepKeySummary(payload.json)}"
             try {
                 Responses.identity(payload.json)
             } catch (e: CloudError) {
@@ -109,6 +113,7 @@ class QuarkDrive internal constructor(
                 "fetch_subscribe" to "true", "fetch_identity" to "true")
             ) { payload ->
                 attempt.schema += "; member: " + Responses.keySummary(payload.json)
+                attempt.detail += "\nmember: ${Responses.deepKeySummary(payload.json)}"
                 Responses.identity(payload.json)
             }
         } catch (e: CloudError) {
