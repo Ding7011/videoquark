@@ -7,11 +7,19 @@ import kotlinx.coroutines.withTimeoutOrNull
 class AccountKey(private val value: String) {
     init { require(value.isNotBlank()) }
     fun sameAs(other: AccountKey) = value == other.value
+    internal fun storageId(): String = value
 }
 
 class LoginChallenge(val link: String, internal val token: String)
-class Entry(val fid: String, val name: String, val folder: Boolean, val bytes: Long = 0)
-class Page(val items: List<Entry>, val more: Boolean)
+class Entry(
+    val fid: String,
+    val name: String,
+    val folder: Boolean,
+    val bytes: Long = 0,
+    val updatedAt: Long = 0L
+)
+class Page(val items: List<Entry>, val more: Boolean, val rawFids: List<String> = emptyList())
+class MergedPage(val items: List<Entry>, val seenRawFids: Set<String>, val more: Boolean)
 class Stream(
     val quality: String,
     val uri: String,
@@ -19,6 +27,9 @@ class Stream(
     val hls: Boolean = false
 )
 class Access(val account: AccountKey, val root: Page)
+class SessionAccess(val account: AccountKey?, val root: Page) {
+    val persistent: Boolean get() = account != null
+}
 
 enum class Issue(val message: String) {
     NETWORK("连接失败，请检查网络后重试"),
@@ -57,14 +68,34 @@ enum class SignInStep { WAITING, VERIFYING, READING }
 
 class SignIn(private val drive: Drive, private val wait: suspend (Long) -> Unit = { delay(it) }) {
     suspend fun complete(code: LoginChallenge, onStep: (SignInStep) -> Unit): Access {
+        val approved = startVerification(code, onStep)
+        val identity = drive.authorize(approved)
+        return Access(identity, readRoot(onStep))
+    }
+
+    suspend fun completeOrGuest(code: LoginChallenge, onStep: (SignInStep) -> Unit): SessionAccess {
+        val approved = startVerification(code, onStep)
+        val identity = try {
+            drive.authorize(approved)
+        } catch (e: CloudError) {
+            if (e.issue != Issue.IDENTITY) throw e
+            null
+        }
+        return SessionAccess(identity, readRoot(onStep))
+    }
+
+    private suspend fun startVerification(code: LoginChallenge, onStep: (SignInStep) -> Unit): Scan.Confirmed {
         onStep(SignInStep.WAITING)
         // A new QR starts an independent session. Never retry an old ticket after a refresh.
         val approved = withTimeoutOrNull(180_000) { waitForApproval(code) }
             ?: throw CloudError(Issue.EXPIRED)
         onStep(SignInStep.VERIFYING)
-        val identity = drive.authorize(approved)
+        return approved
+    }
+
+    private suspend fun readRoot(onStep: (SignInStep) -> Unit): Page {
         onStep(SignInStep.READING)
-        return Access(identity, drive.list("0", 1))
+        return drive.list("0", 1)
     }
 
     private suspend fun waitForApproval(code: LoginChallenge): Scan.Confirmed {
@@ -86,11 +117,24 @@ class SignIn(private val drive: Drive, private val wait: suspend (Long) -> Unit 
     }
 }
 
-fun mergePages(old: List<Entry>, next: Page): Page {
+private fun freshEntries(old: List<Entry>, next: Page): List<Entry> {
     val seen = old.mapTo(mutableSetOf()) { it.fid }
-    val fresh = next.items.filter { seen.add(it.fid) }
+    return next.items.filter { seen.add(it.fid) }
+}
+
+fun mergePages(old: List<Entry>, next: Page): Page {
+    val fresh = freshEntries(old, next)
     if (fresh.isEmpty() && next.more) throw CloudError(Issue.REPEAT)
     return Page(old + fresh, next.more)
+}
+
+fun mergePages(oldItems: List<Entry>, seenRawFids: Set<String>, next: Page): MergedPage {
+    val incomingRaw = if (next.rawFids.isNotEmpty()) next.rawFids else next.items.map { it.fid }
+    val updatedSeenRaw = seenRawFids.toMutableSet()
+    val freshRaw = incomingRaw.filter { updatedSeenRaw.add(it) }
+    if (freshRaw.isEmpty() && next.more) throw CloudError(Issue.REPEAT)
+    val freshItems = freshEntries(oldItems, next)
+    return MergedPage(oldItems + freshItems, updatedSeenRaw, next.more)
 }
 
 fun String.qualityLabel() = when (lowercase()) {

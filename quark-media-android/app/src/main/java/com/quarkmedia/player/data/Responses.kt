@@ -12,6 +12,7 @@ internal object Responses {
             httpCode !in 200..299 -> httpCode
             json?.optInt("status") in 400..599 -> json?.optInt("status")
             json?.optInt("code") in 400..599 -> json?.optInt("code")
+            json?.optInt("code") == 21005 -> throw CloudError(Issue.EMPTY)
             else -> return
         }
         throw CloudError(when (status) {
@@ -50,22 +51,26 @@ internal object Responses {
     fun page(json: JSONObject, number: Int, size: Int): Page {
         val data = json.optJSONObject("data")
         val list = data?.optJSONArray("list") ?: throw CloudError(Issue.UNSUPPORTED)
+        val rawFids = linkedSetOf<String>()
         val entries = buildList {
             for (i in 0 until list.length()) {
                 val item = list.optJSONObject(i) ?: continue
                 val id = item.value("fid") ?: continue
+                rawFids.add(id)
                 val name = item.value("file_name") ?: continue
                 val folder = item.optBoolean("dir") || item.optInt("file_type", -1) == 0 ||
                     item.optString("obj_category") == "folder"
                 val category = item.value("obj_category") ?: item.optString("category")
                 if (folder || VideoFiles.candidate(name, category)) {
-                    add(Entry(id, name, folder, item.optLong("size")))
+                    val updatedAt = item.optLong("updated_at").takeIf { it > 0L }
+                        ?: item.optLong("l_updated_at").coerceAtLeast(0L)
+                    add(Entry(id, name, folder, item.optLong("size"), updatedAt))
                 }
             }
         }.distinctBy { it.fid }
         val total = json.optJSONObject("metadata")?.optInt("_total", -1) ?: -1
         val more = if (total >= 0) number * size < total else list.length() >= size
-        return Page(entries, more && list.length() > 0)
+        return Page(entries, more && list.length() > 0, rawFids.toList())
     }
 
     fun streams(json: JSONObject, credential: String): List<Stream> {
