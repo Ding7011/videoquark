@@ -17,7 +17,8 @@ sealed interface Screen {
     class Login(val code: LoginChallenge? = null, val step: SignInStep? = null,
                 val problem: Issue? = null, val failedAt: SignInStep? = null) : Screen
     class Browser(val folder: Entry, val entries: List<Entry>, val more: Boolean,
-                  val page: Int = 1, val busy: Boolean = false, val error: Issue? = null) : Screen
+                  val page: Int = 1, val busy: Boolean = false, val error: Issue? = null,
+                  val seenRawFids: Set<String> = emptySet()) : Screen
     class Watch(val entry: Entry, val streams: List<Stream> = emptyList(), val index: Int = 0,
                 val error: Issue? = null, val sample: Boolean = false) : Screen
 }
@@ -34,7 +35,7 @@ class DebugModel(app: Application) : AndroidViewModel(app) {
     var sameAccount: Boolean? = null
         private set
     private val stack = mutableListOf<Screen.Browser>()
-    val canBack get() = stack.isNotEmpty()
+    val canBack get() = stack.size > 1
 
     private fun cancel() {
         generation++
@@ -42,16 +43,17 @@ class DebugModel(app: Application) : AndroidViewModel(app) {
         work = null
     }
 
-    private fun runTask(failed: (Issue) -> Unit, block: suspend () -> Unit) {
+    private fun runTask(failed: (Issue) -> Unit, block: suspend (() -> Boolean) -> Unit) {
         cancel()
         val version = generation
+        val isCurrent = { version == generation }
         work = viewModelScope.launch {
             try {
-                block()
+                block(isCurrent)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (version == generation) failed((e as? CloudError)?.issue ?: Issue.UNSUPPORTED)
+                if (isCurrent()) failed((e as? CloudError)?.issue ?: Issue.UNSUPPORTED)
             }
         }
     }
@@ -65,16 +67,19 @@ class DebugModel(app: Application) : AndroidViewModel(app) {
             drive.close()
             if (client === drive) client = null
             visible.value = Screen.Login(problem = issue, failedAt = step)
-        }) {
+        }) { isCurrent ->
             val code = drive.begin()
             val access = SignIn(drive).complete(code) {
+                if (!isCurrent()) return@complete
                 step = it
                 visible.value = Screen.Login(if (it == SignInStep.WAITING) code else null, it)
             }
             currentCoroutineContext().ensureActive()
+            if (!isCurrent()) return@runTask
             sameAccount = lastIdentity?.sameAs(access.account)
             lastIdentity = access.account
-            val root = Screen.Browser(Entry("0", "我的网盘", true), access.root.items, access.root.more)
+            val raw = access.root.rawFids.ifEmpty { access.root.items.map { it.fid } }.toSet()
+            val root = Screen.Browser(Entry("0", "我的网盘", true), access.root.items, access.root.more, seenRawFids = raw)
             stack.add(root)
             visible.value = root
         }
@@ -85,14 +90,20 @@ class DebugModel(app: Application) : AndroidViewModel(app) {
         val old = stack.lastOrNull() ?: return
         val folder = target ?: old.folder
         val page = if (append) old.page + 1 else 1
-        visible.value = Screen.Browser(old.folder, old.entries, old.more, old.page, busy = true)
+        visible.value = Screen.Browser(old.folder, old.entries, old.more, old.page, busy = true, seenRawFids = old.seenRawFids)
         runTask({ issue ->
-            visible.value = Screen.Browser(old.folder, old.entries, old.more, old.page, error = issue)
-        }) {
+            visible.value = Screen.Browser(old.folder, old.entries, old.more, old.page, error = issue, seenRawFids = old.seenRawFids)
+        }) { isCurrent ->
             val loaded = drive.list(folder.fid, page)
             currentCoroutineContext().ensureActive()
-            val result = if (append) mergePages(old.entries, loaded) else loaded
-            val next = Screen.Browser(folder, result.items, result.more, page)
+            if (!isCurrent()) return@runTask
+            val next = if (append) {
+                val merged = mergePages(old.entries, old.seenRawFids, loaded)
+                Screen.Browser(folder, merged.items, merged.more, page, seenRawFids = merged.seenRawFids)
+            } else {
+                val raw = loaded.rawFids.ifEmpty { loaded.items.map { it.fid } }.toSet()
+                Screen.Browser(folder, loaded.items, loaded.more, page, seenRawFids = raw)
+            }
             if (target == null) stack.removeAt(stack.lastIndex)
             stack.add(next)
             visible.value = next
@@ -104,9 +115,10 @@ class DebugModel(app: Application) : AndroidViewModel(app) {
         val from = SystemClock.elapsedRealtime()
         playback.stop()
         visible.value = Screen.Watch(entry)
-        runTask({ visible.value = Screen.Watch(entry, error = it) }) {
+        runTask({ visible.value = Screen.Watch(entry, error = it) }) { isCurrent ->
             val choices = drive.streams(entry)
             currentCoroutineContext().ensureActive()
+            if (!isCurrent()) return@runTask
             playback.start(choices.first(), from)
             visible.value = Screen.Watch(entry, choices)
         }
@@ -117,7 +129,8 @@ class DebugModel(app: Application) : AndroidViewModel(app) {
         val stream = current.streams.getOrNull(index) ?: return
         if (current.index == index) return
         val position = playback.player?.currentPosition ?: 0L
-        playback.start(stream, SystemClock.elapsedRealtime(), position)
+        val keepPlaying = playback.player?.playWhenReady == true
+        playback.start(stream, SystemClock.elapsedRealtime(), position, autoPlay = keepPlaying)
         visible.value = Screen.Watch(current.entry, current.streams, index)
     }
 

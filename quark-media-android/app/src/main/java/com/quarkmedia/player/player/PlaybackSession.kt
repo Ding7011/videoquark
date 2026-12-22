@@ -34,11 +34,13 @@ class PlaybackSession(
     private var engine: ExoPlayer? = null
     private val _status = MutableStateFlow(PlaybackStatus())
     val status = _status.asStateFlow()
+    private val _player = MutableStateFlow<Player?>(null)
+    val playerFlow = _player.asStateFlow()
     val player: Player? get() = engine
     private var visible = false
     private var resumeOnStart = false
 
-    fun start(stream: Stream, requestedAt: Long, positionMs: Long = 0L) {
+    fun start(stream: Stream, requestedAt: Long, positionMs: Long = 0L, autoPlay: Boolean = true) {
         stop()
         // Media3's default error logs may include the complete URL of a failed request.
         Log.setLogLevel(Log.LOG_LEVEL_OFF)
@@ -57,6 +59,7 @@ class PlaybackSession(
             .setHandleAudioBecomingNoisy(true)
             .build()
         engine = current
+        _player.value = current
         current.addListener(object : Player.Listener {
             override fun onRenderedFirstFrame() {
                 if (engine === current) _status.update {
@@ -76,8 +79,8 @@ class PlaybackSession(
             }
         })
         current.setMediaItem(item.build(), positionMs.coerceAtLeast(0L))
-        current.playWhenReady = visible
-        resumeOnStart = !visible
+        current.playWhenReady = visible && autoPlay
+        resumeOnStart = !visible && autoPlay
         current.prepare()
     }
 
@@ -97,6 +100,7 @@ class PlaybackSession(
     fun stop() {
         val old = engine
         engine = null
+        _player.value = null
         resumeOnStart = false
         old?.release()
         client?.releaseAsync()

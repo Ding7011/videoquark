@@ -68,7 +68,7 @@
   .\gradlew.bat --no-daemon :app:testDebugUnitTest --tests "com.quarkmedia.player.CoreTest"
   ```
 
-### Step 3：修复 1A 调试交互与播放常亮/暂停态 P0 缺陷并透传原始分页 ID
+### [x] Step 3：修复 1A 调试交互与播放常亮/暂停态 P0 缺陷并透传原始分页 ID
 - **任务目标**：修复冷审计确认的 1A 交互与生命周期 P0 漏洞（根页返回绕过退出确认、`onStop` 常亮泄漏、换画质强行恢复已暂停视频、`runTask` 成功/步骤回调缺 `generation` 校验），并把 Step 1 的 `rawFids` 贯通到 `DebugModel` 分页状态，闭合全过滤翻页链路。
 - **执行方标记**：`[Neon自改]`
 - **允许改动的文件白名单**：
