@@ -45,7 +45,7 @@ class DebugModel(app: Application) : AndroidViewModel(app) {
     private fun summarize(drive: QuarkDrive): String {
         val last = drive.diagnostics().lastOrNull()
         val net = last?.let { "${it.stage} HTTP=${it.statusCode ?: "-"} hop=${it.redirects} cookie=${it.hasSessionCookie}" }.orEmpty()
-        return listOf(net, drive.identityDetail().ifBlank { drive.lastIdentitySchema() }).filter { it.isNotBlank() }.joinToString("\n")
+        return listOf(net, drive.lastIdentitySchema()).filter { it.isNotBlank() }.joinToString("\n")
     }
 
     private fun cancel() {

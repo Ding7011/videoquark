@@ -54,6 +54,11 @@ internal object Responses {
                 if (value != "0" && value != "-1") return AccountKey("$key:$value")
             }
         }
+        val uhx6 = data.value("uhx6")
+        val createdAt = data.optLong("created_at")
+        if (uhx6 != null && uhx6 != "0" && createdAt > 0L) {
+            return AccountKey("member:$uhx6:$createdAt")
+        }
         throw CloudError(Issue.IDENTITY)
     }
 
@@ -67,22 +72,6 @@ internal object Responses {
             else -> "missing"
         }
         return "top=${keys(json)} data=$dataKeys"
-    }
-
-    internal fun deepKeySummary(json: JSONObject): String {
-        fun keys(obj: JSONObject, limit: Int = 40) = obj.keys().asSequence().filter(schemaKey::matches)
-            .sorted().take(limit).joinToString(",", "[", "]")
-
-        val data = json.optJSONObject("data") ?: return keySummary(json)
-        val parts = mutableListOf("data=${keys(data)}")
-        for (sub in listOf("identity", "member_info", "config")) {
-            when (val child = data.opt(sub)) {
-                is JSONObject -> parts += "$sub=${keys(child, 20)}"
-                is JSONArray -> parts += "$sub=array(${child.length()})"
-                else -> if (data.has(sub)) parts += "$sub=scalar"
-            }
-        }
-        return parts.joinToString(" ")
     }
 
     fun page(json: JSONObject, number: Int, size: Int): Page {

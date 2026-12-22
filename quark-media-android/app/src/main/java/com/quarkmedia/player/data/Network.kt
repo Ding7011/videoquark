@@ -102,12 +102,6 @@ internal class SessionCookies(
         return !closed && cookies.values.any { it.expiresAt > time }
     }
 
-    @Synchronized fun cookieNames(): List<String> {
-        val time = now()
-        if (closed) return emptyList()
-        return cookies.values.filter { it.expiresAt > time }.map { it.name }.distinct().sorted()
-    }
-
     @Synchronized fun close() {
         closed = true
         cookies.clear()

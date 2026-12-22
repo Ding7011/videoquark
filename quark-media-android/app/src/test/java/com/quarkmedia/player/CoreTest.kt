@@ -349,6 +349,21 @@ class CoreTest {
         assertEquals("", drive.lastIdentitySchema())
     }
 
+    @Test fun authorizeUsesMemberUhx6AndCreatedAtCompositeIdentity() = runTest {
+        val drive = authorizationDrive { url ->
+            response(url, json = """{"data":{"uhx6":"a1b2c3","created_at":1700000000000,"nickname":"ignored"}}""")
+        }
+        try {
+            val first = drive.authorize(confirmed)
+            assertEquals("member:a1b2c3:1700000000000", first.storageId())
+            assertTrue(first.sameAs(Responses.identity(JSONObject("""{"data":{"uhx6":"a1b2c3","created_at":"1700000000000"}}"""))))
+            assertThrows(CloudError::class.java) { Responses.identity(JSONObject("""{"data":{"uhx6":"a1b2c3"}}""")) }
+            assertThrows(CloudError::class.java) { Responses.identity(JSONObject("""{"data":{"created_at":1700000000000}}""")) }
+        } finally {
+            drive.close()
+        }
+    }
+
     @Test fun authorizeSkipsMemberWhenSessionIsUnconfirmed() = runTest {
         val drive = authorizationDrive(withSession = false) { throw IOException("Unexpected member request") }
         try {
