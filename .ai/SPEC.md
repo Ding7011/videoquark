@@ -137,7 +137,7 @@
   # .\gradlew.bat --no-daemon :app:connectedDebugAndroidTest
   ```
 
-### Step 6：实现 Android Keystore 加密存储、会话持久化桥接、D2D 排除与官方夸克唤起
+### [x] Step 6：实现 Android Keystore 加密存储、会话持久化桥接、D2D 排除与官方夸克唤起
 - **任务目标**：基于 Android Keystore（AES-GCM）实现夸克账号会话 Cookie 与设备级个人 TMDB 令牌的加密存储（同时为 `QuarkDrive` 实现 `SessionCookieStore`、为 `TmdbClient` 提供受限内部令牌读取接口），补齐 Android 12+ 云备份与 D2D 迁移排除规则，以及官方夸克 `<queries>` 和限定包名唤起。
 - **执行方标记**：`[派发Astra]`
 - **允许改动的文件白名单**：
