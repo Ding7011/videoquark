@@ -198,7 +198,7 @@
   .\gradlew.bat --no-daemon :app:testDebugUnitTest --tests "com.quarkmedia.player.MediaRecoveryTest"
   ```
 
-### Step 9：实现当前集优先、临近片尾单次预取与播放协调器
+### [x] Step 9：实现当前集优先、临近片尾单次预取与播放协调器
 - **任务目标**：基于 Step 8 已锁定的播放器错误/恢复/生命周期契约，实现“首帧前只请求当前集”、临近片尾单次预取下一集播放信息（纯内存）及统一统筹选集/换画质/进度持久化的 `PlaybackCoordinator`。
 - **执行方标记**：`[派发Astra]`
 - **允许改动的文件白名单**：
