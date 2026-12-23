@@ -2,6 +2,10 @@ package com.quarkmedia.player.ui.player
 
 import android.media.AudioManager
 import android.view.accessibility.AccessibilityManager
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -17,11 +21,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -31,6 +37,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import com.quarkmedia.player.ui.theme.QuarkIcons
 import com.quarkmedia.player.ui.theme.QuarkInsets
+import com.quarkmedia.player.ui.theme.rememberReducedMotion
+import com.quarkmedia.player.ui.theme.tabular
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -70,12 +78,18 @@ internal fun PlayerGestureOverlay(
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val foreground = lifecycle.isAtLeast(Lifecycle.State.STARTED)
     val talkBack = touchExplorationEnabled()
+    val reducedMotion = rememberReducedMotion()
+    val fadeMs = if (reducedMotion) 0 else 180
     var visible by remember(fullscreen, enabled, foreground) { mutableStateOf(true) }
     var pressed by remember { mutableStateOf(false) }
     var qualityOpen by remember(fullscreen) { mutableStateOf(false) }
     var speedOpen by remember(fullscreen) { mutableStateOf(false) }
     var hud by remember { mutableStateOf<String?>(null) }
     var hint by remember { mutableStateOf<String?>(null) }
+    var lastBoostText by remember { mutableStateOf("") }
+    var lastHudText by remember { mutableStateOf("") }
+    if (longPressSpeed != null) lastBoostText = "▶▶ ${formatPlaybackSpeed(longPressSpeed)} 倍速播放中"
+    (hud ?: hint)?.let { lastHudText = it }
     val timeout = LocalAccessibilityManager.current?.calculateRecommendedTimeoutMillis(
         originalTimeoutMillis = 4_000L, containsIcons = true, containsText = true, containsControls = true
     ) ?: 4_000L
@@ -128,28 +142,42 @@ internal fun PlayerGestureOverlay(
                 onHud = { hud = it }
             )
         }
-        if (visible || talkBack || !enabled) {
-            if (fullscreen) {
-                FullscreenBar(
-                    title, qualities, qualityIndex, qualityOpen, { qualityOpen = it },
-                    onSelectQuality, selectedSpeed, speedOpen, { speedOpen = it }, onSelectSpeed,
-                    onNextEpisode, onToggleFullscreen,
-                    Modifier.align(Alignment.TopCenter).then(barTouch)
-                )
-            }
-            if (enabled && foreground) {
-                TransportBar(
-                    progress, fullscreen, onTogglePlayback, onSeekTo, onToggleFullscreen,
-                    Modifier.align(Alignment.BottomCenter).then(barTouch)
-                )
-            }
+        val showChrome = visible || talkBack || !enabled
+        AnimatedVisibility(
+            visible = showChrome && fullscreen,
+            enter = fadeIn(tween(fadeMs)),
+            exit = fadeOut(tween(fadeMs)),
+            modifier = Modifier.align(Alignment.TopCenter)
+        ) {
+            FullscreenBar(
+                title, qualities, qualityIndex, qualityOpen, { qualityOpen = it },
+                onSelectQuality, selectedSpeed, speedOpen, { speedOpen = it }, onSelectSpeed,
+                onNextEpisode, onToggleFullscreen,
+                Modifier.then(barTouch)
+            )
         }
-        if (enabled && longPressSpeed != null) {
+        AnimatedVisibility(
+            visible = showChrome && enabled && foreground,
+            enter = fadeIn(tween(fadeMs)),
+            exit = fadeOut(tween(fadeMs)),
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            TransportBar(
+                progress, fullscreen, onTogglePlayback, onSeekTo, onToggleFullscreen,
+                Modifier.then(barTouch)
+            )
+        }
+        AnimatedVisibility(
+            visible = enabled && longPressSpeed != null,
+            enter = fadeIn(tween(fadeMs)),
+            exit = fadeOut(tween(fadeMs)),
+            modifier = Modifier.align(Alignment.TopCenter)
+        ) {
             Text(
-                "▶▶ ${formatPlaybackSpeed(longPressSpeed)} 倍速播放中",
+                lastBoostText,
                 color = Color.White,
-                style = MaterialTheme.typography.labelLarge,
-                modifier = Modifier.align(Alignment.TopCenter)
+                style = MaterialTheme.typography.labelLarge.tabular,
+                modifier = Modifier
                     .then(if (fullscreen) Modifier.windowInsetsPadding(QuarkInsets.TopBar) else Modifier)
                     .padding(top = if (fullscreen && (visible || talkBack)) 56.dp else 12.dp)
                     .semantics { liveRegion = LiveRegionMode.Polite }
@@ -157,16 +185,19 @@ internal fun PlayerGestureOverlay(
                     .padding(horizontal = 16.dp, vertical = 7.dp)
             )
         }
-        if (enabled) {
-            (hud ?: hint)?.let { message ->
-                Text(
-                    message, color = Color.White, style = MaterialTheme.typography.titleSmall,
-                    modifier = Modifier.align(Alignment.Center)
-                        .semantics { liveRegion = LiveRegionMode.Polite }
-                        .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(12.dp))
-                        .padding(horizontal = 18.dp, vertical = 10.dp)
-                )
-            }
+        AnimatedVisibility(
+            visible = enabled && (hud != null || hint != null),
+            enter = fadeIn(tween(fadeMs)),
+            exit = fadeOut(tween(fadeMs)),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            Text(
+                lastHudText, color = Color.White, style = MaterialTheme.typography.titleSmall.tabular,
+                modifier = Modifier
+                    .semantics { liveRegion = LiveRegionMode.Polite }
+                    .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 18.dp, vertical = 10.dp)
+            )
         }
     }
 }
@@ -199,6 +230,7 @@ private fun VideoGestures(
     val isPlaying by rememberUpdatedState(playing)
     val currentSpeed by rememberUpdatedState(selectedSpeed)
     val setBoost by rememberUpdatedState(onLongPressSpeedChange)
+    val haptic = LocalHapticFeedback.current
     val context = LocalContext.current.applicationContext
     val volume = remember(context) { MusicVolume(context.getSystemService(AudioManager::class.java)) }
 
@@ -242,6 +274,7 @@ private fun VideoGestures(
                         if (drag == null && isPlaying) {
                             drag = Drag.LONG_PRESS_SPEED
                             val boost = if (currentSpeed < 2.0f) 2.0f else 3.0f
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             setBoost(boost)
                         }
                     }
@@ -445,34 +478,23 @@ private fun TransportBar(
     progress: PlayerProgress, fullscreen: Boolean, onTogglePlayback: () -> Unit,
     onSeekTo: (Long) -> Unit, onToggleFullscreen: () -> Unit, modifier: Modifier
 ) {
-    Row(
+    val duration = progress.durationMs
+    val position = progress.previewMs ?: progress.positionMs
+    val readout = "${time(position)} / ${time(duration)}"
+    Column(
         modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE6000000))))
             .then(if (fullscreen) Modifier.windowInsetsPadding(QuarkInsets.BottomBar) else Modifier)
-            .padding(horizontal = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(horizontal = 8.dp, vertical = 2.dp)
     ) {
-        SkipButton(false, progress, onSeekTo)
-        IconButton(
-            onClick = onTogglePlayback,
-            modifier = Modifier.size(48.dp).semantics { contentDescription = if (progress.playRequested) "暂停" else "播放" }
+        // Dedicated scrubber row prevents 200% font clipping and nearly doubles scrub width on phones.
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (progress.playRequested) {
-                Canvas(Modifier.size(24.dp)) {
-                    for (x in listOf(0.33f, 0.67f)) {
-                        drawLine(Color.White, Offset(size.width * x, size.height * 0.18f),
-                            Offset(size.width * x, size.height * 0.82f), 4.dp.toPx(), StrokeCap.Round)
-                    }
-                }
-            } else Icon(QuarkIcons.Play, null, tint = Color.White)
-        }
-        SkipButton(true, progress, onSeekTo)
-        val duration = progress.durationMs
-        val position = progress.previewMs ?: progress.positionMs
-        val readout = "${time(position)} / ${time(duration)}"
-        Box(Modifier.weight(1f).height(62.dp)) {
             Text(
-                readout, Modifier.align(Alignment.TopCenter).clearAndSetSemantics {},
-                color = Color.White, style = MaterialTheme.typography.labelSmall, maxLines = 1
+                time(position), Modifier.clearAndSetSemantics {},
+                color = Color.White, style = MaterialTheme.typography.bodySmall.tabular, maxLines = 1
             )
             Slider(
                 value = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f,
@@ -482,7 +504,7 @@ private fun TransportBar(
                     progress.previewMs = null
                 },
                 enabled = progress.seekable,
-                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().heightIn(min = 48.dp)
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                     .semantics {
                         contentDescription = "播放进度"
                         stateDescription = readout
@@ -492,18 +514,42 @@ private fun TransportBar(
                     inactiveTrackColor = Color.White.copy(alpha = 0.4f)
                 )
             )
+            Text(
+                time(duration), Modifier.clearAndSetSemantics {},
+                color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodySmall.tabular, maxLines = 1
+            )
         }
-        IconButton(
-            onClick = onToggleFullscreen,
-            modifier = Modifier.size(48.dp).semantics { contentDescription = if (fullscreen) "退出全屏" else "进入全屏" }
-        ) {
-            Canvas(Modifier.size(24.dp)) {
-                val corner = size.width * if (fullscreen) 0.36f else 0.12f
-                val end = size.width * if (fullscreen) 0.12f else 0.36f
-                repeat(4) {
-                    rotate(90f * it) {
-                        drawLine(Color.White, Offset(corner, corner), Offset(end, corner), 2.dp.toPx(), StrokeCap.Round)
-                        drawLine(Color.White, Offset(corner, corner), Offset(corner, end), 2.dp.toPx(), StrokeCap.Round)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(
+                onClick = onTogglePlayback,
+                modifier = Modifier.size(48.dp).semantics { contentDescription = if (progress.playRequested) "暂停" else "播放" }
+            ) {
+                if (progress.playRequested) {
+                    Canvas(Modifier.size(22.dp)) {
+                        for (x in listOf(0.33f, 0.67f)) {
+                            drawLine(Color.White, Offset(size.width * x, size.height * 0.18f),
+                                Offset(size.width * x, size.height * 0.82f), 3.6.dp.toPx(), StrokeCap.Round)
+                        }
+                    }
+                } else Icon(QuarkIcons.Play, null, tint = Color.White)
+            }
+            Spacer(Modifier.width(4.dp))
+            SkipButton(false, progress, onSeekTo)
+            Spacer(Modifier.width(4.dp))
+            SkipButton(true, progress, onSeekTo)
+            Spacer(Modifier.weight(1f))
+            IconButton(
+                onClick = onToggleFullscreen,
+                modifier = Modifier.size(48.dp).semantics { contentDescription = if (fullscreen) "退出全屏" else "进入全屏" }
+            ) {
+                Canvas(Modifier.size(22.dp)) {
+                    val corner = size.width * if (fullscreen) 0.36f else 0.12f
+                    val end = size.width * if (fullscreen) 0.12f else 0.36f
+                    repeat(4) {
+                        rotate(90f * it) {
+                            drawLine(Color.White, Offset(corner, corner), Offset(end, corner), 2.dp.toPx(), StrokeCap.Round)
+                            drawLine(Color.White, Offset(corner, corner), Offset(corner, end), 2.dp.toPx(), StrokeCap.Round)
+                        }
                     }
                 }
             }

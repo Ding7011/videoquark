@@ -49,6 +49,7 @@ import com.quarkmedia.player.player.PlaybackSession
 import com.quarkmedia.player.player.PlaybackStatus
 import com.quarkmedia.player.ui.theme.QuarkIcons
 import com.quarkmedia.player.ui.theme.QuarkTheme
+import com.quarkmedia.player.ui.theme.tabular
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
@@ -453,65 +454,68 @@ private fun QualityAndSpeedBar(
     LaunchedEffect(labels, selected) {
         if (selected in labels.indices) scroll.scrollToItem(selected)
     }
-    Row(
-        Modifier.fillMaxWidth().background(palette.card).padding(start = 16.dp, end = 8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        if (labels.isNotEmpty()) {
-            Text("画质", color = palette.sub, style = MaterialTheme.typography.labelLarge)
-            LazyRow(
-                state = scroll,
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                itemsIndexed(labels) { index, label ->
-                    FilterChip(
-                        selected = index == selected, onClick = { if (index != selected) onSelect(index) },
-                        label = { Text(label) },
-                        leadingIcon = if (index == selected) {
-                            { Icon(QuarkIcons.Check, null, Modifier.size(16.dp)) }
-                        } else null,
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = palette.well, labelColor = palette.sub,
-                            selectedContainerColor = palette.brand, selectedLabelColor = palette.onBrand,
-                            selectedLeadingIconColor = palette.onBrand
-                        ),
-                        border = null
-                    )
+    Column(Modifier.fillMaxWidth().background(palette.card)) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (labels.isNotEmpty()) {
+                Text("画质", color = palette.sub, style = MaterialTheme.typography.labelLarge)
+                LazyRow(
+                    state = scroll,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    itemsIndexed(labels) { index, label ->
+                        FilterChip(
+                            selected = index == selected, onClick = { if (index != selected) onSelect(index) },
+                            label = { Text(label) },
+                            leadingIcon = if (index == selected) {
+                                { Icon(QuarkIcons.Check, null, Modifier.size(16.dp)) }
+                            } else null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = palette.well, labelColor = palette.sub,
+                                selectedContainerColor = palette.brand, selectedLabelColor = palette.onBrand,
+                                selectedLeadingIconColor = palette.onBrand
+                            ),
+                            border = null
+                        )
+                    }
                 }
+            } else {
+                Spacer(Modifier.weight(1f))
             }
-        } else {
-            Spacer(Modifier.weight(1f))
+            Box {
+                val activeSpeed = selectedSpeed != 1.0f
+                val speedText = if (activeSpeed) formatPlaybackSpeed(selectedSpeed) else "倍速"
+                FilterChip(
+                    selected = activeSpeed,
+                    onClick = { speedMenuOpen = true },
+                    modifier = Modifier.semantics {
+                        contentDescription = "播放倍速，当前 ${formatPlaybackSpeed(selectedSpeed)}"
+                    },
+                    label = { Text(speedText, style = MaterialTheme.typography.labelLarge.tabular) },
+                    trailingIcon = { Icon(QuarkIcons.Down, null, Modifier.size(16.dp)) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = palette.well, labelColor = palette.sub,
+                        iconColor = palette.sub,
+                        selectedContainerColor = palette.brand, selectedLabelColor = palette.onBrand,
+                        selectedTrailingIconColor = palette.onBrand
+                    ),
+                    border = null
+                )
+                SpeedDropdownMenu(
+                    expanded = speedMenuOpen,
+                    selectedSpeed = selectedSpeed,
+                    onDismiss = { speedMenuOpen = false },
+                    onSelect = {
+                        speedMenuOpen = false
+                        onSelectSpeed(it)
+                    }
+                )
+            }
         }
-        Box {
-            val activeSpeed = selectedSpeed != 1.0f
-            val speedText = if (activeSpeed) formatPlaybackSpeed(selectedSpeed) else "倍速"
-            FilterChip(
-                selected = activeSpeed,
-                onClick = { speedMenuOpen = true },
-                modifier = Modifier.semantics {
-                    contentDescription = "播放倍速，当前 ${formatPlaybackSpeed(selectedSpeed)}"
-                },
-                label = { Text(speedText) },
-                trailingIcon = { Icon(QuarkIcons.Down, null, Modifier.size(16.dp)) },
-                colors = FilterChipDefaults.filterChipColors(
-                    containerColor = palette.well, labelColor = palette.sub,
-                    iconColor = palette.sub,
-                    selectedContainerColor = palette.brand, selectedLabelColor = palette.onBrand,
-                    selectedTrailingIconColor = palette.onBrand
-                ),
-                border = null
-            )
-            SpeedDropdownMenu(
-                expanded = speedMenuOpen,
-                selectedSpeed = selectedSpeed,
-                onDismiss = { speedMenuOpen = false },
-                onSelect = {
-                    speedMenuOpen = false
-                    onSelectSpeed(it)
-                }
-            )
-        }
+        HorizontalDivider(thickness = 0.5.dp, color = palette.rule)
     }
 }

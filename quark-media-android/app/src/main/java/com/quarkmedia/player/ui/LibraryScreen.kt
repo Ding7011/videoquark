@@ -1,7 +1,17 @@
 package com.quarkmedia.player.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.*
@@ -13,9 +23,11 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -50,6 +62,7 @@ private const val RESUME_KEY = 0
 private val posterShape = RoundedCornerShape(15.dp)
 private val polite = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @UnstableApi
 @Composable
 fun LibraryScreen(
@@ -78,6 +91,16 @@ fun LibraryScreen(
     }
     val clear = { model.changeKeyword("") }
     val palette = QuarkTheme.palette
+    val reducedMotion = rememberReducedMotion()
+    val scrolledAway by remember(grid) {
+        derivedStateOf { grid.firstVisibleItemIndex > 0 || grid.firstVisibleItemScrollOffset > 0 }
+    }
+    val dividerAlpha by animateFloatAsState(
+        targetValue = if (scrolledAway) 1f else 0f,
+        animationSpec = tween(if (reducedMotion) 0 else 160),
+        label = "headerDivider"
+    )
+    val fadeMs = if (reducedMotion) 0 else 180
     BoxWithConstraints(Modifier.fillMaxSize().background(palette.paper), contentAlignment = Alignment.TopCenter) {
         val wide = maxWidth >= 600.dp
         val padding = QuarkSpacing.horizontalPadding(maxWidth)
@@ -98,12 +121,21 @@ fun LibraryScreen(
                     }
                 }
             }
-            Box(Modifier.weight(1f).fillMaxWidth()) {
+            HorizontalDivider(
+                modifier = Modifier.alpha(dividerAlpha),
+                thickness = 0.5.dp,
+                color = palette.rule
+            )
+            PullToRefreshBox(
+                isRefreshing = state.syncing && state.hasCache,
+                onRefresh = refresh,
+                modifier = Modifier.weight(1f).fillMaxWidth()
+            ) {
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(minSize = if (wide) 156.dp else 112.dp),
                     state = grid,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(top = 5.dp, bottom = 24.dp),
+                    contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(if (wide) 26.dp else 20.dp),
                     horizontalArrangement = Arrangement.spacedBy(if (wide) 20.dp else 15.dp)
                 ) {
@@ -122,7 +154,7 @@ fun LibraryScreen(
                                         Modifier.weight(1f).semantics { heading() },
                                         style = MaterialTheme.typography.titleLarge, color = palette.ink)
                                     Text("${state.items.size} 部", color = palette.sub,
-                                        style = MaterialTheme.typography.bodyMedium)
+                                        style = MaterialTheme.typography.bodyMedium.tabular)
                                 }
                             }
                             items(state.items, key = { it.fid }) { item ->
@@ -130,7 +162,7 @@ fun LibraryScreen(
                             }
                         }
                         state.searching || (state.loading && !state.hasCache) ->
-                            items(6) { index -> SkeletonPoster(index == 0) }
+                            items(6) { index -> SkeletonPoster(index == 0, reducedMotion) }
                         else -> item(span = { GridItemSpan(maxLineSpan) }) {
                             LibraryEmpty(state, label, keyword.isNotBlank(), refresh, clear,
                                 openSettings, sessionModel::logout)
@@ -138,9 +170,18 @@ fun LibraryScreen(
                     }
                 }
                 // Overlay the notice so its arrival cannot move the user's current row.
-                if (state.pendingNewCount > 0) {
-                    Surface(shape = RoundedCornerShape(QuarkSpacing.CardRadius),
-                        color = palette.tint, shadowElevation = 3.dp) {
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = state.pendingNewCount > 0,
+                    enter = fadeIn(tween(fadeMs)),
+                    exit = fadeOut(tween(fadeMs)),
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp, start = 4.dp, end = 4.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(QuarkSpacing.CardRadius),
+                        color = palette.tint,
+                        shadowElevation = 3.dp,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, palette.brand.copy(alpha = 0.22f))
+                    ) {
                         LibraryNotice("发现 ${state.pendingNewCount} 部新$label", "刷新展示") {
                             grid.requestScrollToItem(0)
                             model.applyPending()
@@ -268,7 +309,8 @@ private fun Poster(item: LibraryItemEntity, modifier: Modifier) {
     AsyncImage(
         model = item.posterUrl,
         contentDescription = null,
-        modifier = modifier.aspectRatio(2f / 3f).clip(posterShape),
+        modifier = modifier.aspectRatio(2f / 3f).clip(posterShape)
+            .border(0.5.dp, QuarkTheme.palette.posterBorder, posterShape),
         contentScale = ContentScale.Crop,
         placeholder = fallback,
         error = fallback,
@@ -283,7 +325,9 @@ private fun ContinueWatching(item: LibraryItemEntity, progress: WatchProgressEnt
         Text("继续观看", Modifier.semantics { heading() },
             style = MaterialTheme.typography.titleLarge, color = palette.ink)
         Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(palette.card)
+            Modifier.widthIn(max = 520.dp).fillMaxWidth().clip(RoundedCornerShape(18.dp))
+                .background(palette.card)
+                .border(0.5.dp, palette.rule, RoundedCornerShape(18.dp))
                 .clickable(role = Role.Button, onClickLabel = "继续观看", onClick = open).padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp)
@@ -293,13 +337,17 @@ private fun ContinueWatching(item: LibraryItemEntity, progress: WatchProgressEnt
                 LibraryTitle(item)
                 val duration = progress.durationMs
                 val elapsed = formatPosition(progress.positionMs)
-                Text(if (duration > 0) "$elapsed / ${formatPosition(duration)}" else elapsed,
-                    style = MaterialTheme.typography.bodyMedium, color = palette.sub)
+                val summary = if (duration > 0) {
+                    val remainingMinutes = ((duration - progress.positionMs).coerceAtLeast(0L) / 60_000L)
+                    if (remainingMinutes > 0) "已看 $elapsed · 剩 $remainingMinutes 分钟"
+                    else "已看 $elapsed / ${formatPosition(duration)}"
+                } else "已看 $elapsed"
+                Text(summary, style = MaterialTheme.typography.bodyMedium.tabular, color = palette.sub)
                 if (duration > 0) {
                     LinearProgressIndicator(
                         progress = { (progress.positionMs.toFloat() / duration).coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth().height(4.dp),
-                        color = palette.brand, trackColor = palette.well
+                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                        color = palette.brand, trackColor = palette.well, strokeCap = StrokeCap.Round
                     )
                 }
             }
@@ -352,7 +400,7 @@ private fun LibraryCard(item: LibraryItemEntity, open: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (!tv) Icon(QuarkIcons.Star, "评分", Modifier.size(12.dp), tint = Color(0xFFFFDE97))
-                    Text(badge, color = Color.White, style = MaterialTheme.typography.labelMedium)
+                    Text(badge, color = Color.White, style = MaterialTheme.typography.labelMedium.tabular)
                 }
             }
         }
@@ -360,15 +408,24 @@ private fun LibraryCard(item: LibraryItemEntity, open: () -> Unit) {
         LibraryTitle(item)
         val subtitle = remember(item.rawName, item.seasonNumber, item.year, item.mediaType) { item.subtitle() }
         if (subtitle.isNotEmpty()) {
-            Text(subtitle, Modifier.padding(top = 2.dp), style = MaterialTheme.typography.bodyMedium,
+            Text(subtitle, Modifier.padding(top = 2.dp), style = MaterialTheme.typography.bodyMedium.tabular,
                 color = QuarkTheme.palette.sub)
         }
     }
 }
 
 @Composable
-private fun SkeletonPoster(announce: Boolean) {
-    val color = QuarkTheme.palette.rule
+private fun SkeletonPoster(announce: Boolean, reducedMotion: Boolean) {
+    val pulse = if (reducedMotion) 0.72f else {
+        val transition = rememberInfiniteTransition(label = "skeleton")
+        transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 0.85f,
+            animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+            label = "skeletonAlpha"
+        ).value
+    }
+    val color = QuarkTheme.palette.rule.copy(alpha = pulse)
     Column(if (announce) polite.semantics { contentDescription = "正在读取片库" } else Modifier) {
         Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).background(color, posterShape))
         Spacer(Modifier.height(10.dp))

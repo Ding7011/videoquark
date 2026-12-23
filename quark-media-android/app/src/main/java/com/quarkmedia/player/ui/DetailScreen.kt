@@ -1,9 +1,11 @@
 package com.quarkmedia.player.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -165,9 +167,11 @@ private fun MediaHeader(fid: String, info: TmdbDetail, wide: Boolean) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        val posterShape = RoundedCornerShape(10.dp)
         AsyncImage(
             model = info.posterUrl, contentDescription = null, contentScale = ContentScale.Crop,
-            modifier = Modifier.size(66.dp, 94.dp).clip(RoundedCornerShape(10.dp)),
+            modifier = Modifier.size(66.dp, 94.dp).clip(posterShape)
+                .border(0.5.dp, palette.posterBorder, posterShape),
             placeholder = fallback, error = fallback, fallback = fallback
         )
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -180,9 +184,9 @@ private fun MediaHeader(fid: String, info: TmdbDetail, wide: Boolean) {
                     if (rating != null) {
                         Icon(QuarkIcons.Star, "评分", Modifier.size(16.dp), tint = palette.gold)
                         Text(rating, Modifier.padding(start = 5.dp, end = 12.dp),
-                            style = MaterialTheme.typography.labelLarge, color = palette.gold)
+                            style = MaterialTheme.typography.labelLarge.tabular, color = palette.gold)
                     }
-                    if (year != null) Text(year, style = MaterialTheme.typography.bodyMedium, color = palette.sub)
+                    if (year != null) Text(year, style = MaterialTheme.typography.bodyMedium.tabular, color = palette.sub)
                 }
             }
             if (info.genres.isNotEmpty()) {
@@ -212,12 +216,24 @@ private fun DetailNotice(message: String) {
         style = MaterialTheme.typography.bodyMedium, color = QuarkTheme.palette.sub)
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SeriesChoices(source: ResolvedSource.Series, playback: CoordinatorState, select: (Int) -> Unit) {
     val plan = source.plan
     val episodes = plan.items
+    var showAllSheet by rememberSaveable { mutableStateOf(false) }
     SectionHeader("选集") {
-        Text("共 ${episodes.size} 集", color = QuarkTheme.palette.sub, style = MaterialTheme.typography.bodyMedium)
+        if (episodes.size > 1) {
+            TextButton(
+                onClick = { showAllSheet = true },
+                modifier = Modifier.heightIn(min = QuarkSpacing.MinTouchTarget)
+            ) {
+                Text("共 ${episodes.size} 集 · 全部 ›", style = MaterialTheme.typography.bodyMedium.tabular)
+            }
+        } else {
+            Text("共 ${episodes.size} 集", color = QuarkTheme.palette.sub,
+                style = MaterialTheme.typography.bodyMedium.tabular)
+        }
     }
     if (playback.missingPreviousFile) DetailNotice("上次观看的文件已不存在，请重新选集")
     if (plan.fallbackToNaturalOrder) DetailNotice("无法可靠识别集数，已按文件名自然排序")
@@ -234,22 +250,65 @@ private fun SeriesChoices(source: ResolvedSource.Series, playback: CoordinatorSt
                 (it.displayLabel != it.shortName || it.displayLabel == "第${it.episode}集")
         }
     }
-    val grid = rememberLazyGridState()
+    val row = rememberLazyListState()
     val current = playback.currentIndex
-    LaunchedEffect(grid, current) {
-        if (current in episodes.indices && grid.layoutInfo.visibleItemsInfo.none { it.index == current }) {
-            grid.scrollToItem(current)
+    LaunchedEffect(row, current) {
+        if (current in episodes.indices && row.layoutInfo.visibleItemsInfo.none { it.index == current }) {
+            row.scrollToItem(current)
         }
     }
-    LazyVerticalGrid(
-        columns = GridCells.Adaptive(if (numbersOnly) 60.dp else 128.dp), state = grid,
-        modifier = Modifier.fillMaxWidth().padding(bottom = 18.dp).heightIn(max = 180.dp),
-        verticalArrangement = Arrangement.spacedBy(9.dp),
+    // Horizontal strip avoids vertical nested-scroll fighting; full grid opens cleanly in a sheet.
+    LazyRow(
+        state = row,
+        modifier = Modifier.fillMaxWidth().padding(bottom = 18.dp),
         horizontalArrangement = Arrangement.spacedBy(9.dp)
     ) {
         itemsIndexed(episodes, key = { _, episode -> episode.entry.fid }) { index, episode ->
             val label = if (numbersOnly) episode.episode.toString() else episode.displayLabel
-            VideoChoice(label, episode.displayLabel, current == index, centered = true) { select(index) }
+            VideoChoice(
+                label = label,
+                description = episode.displayLabel,
+                current = current == index,
+                centered = true,
+                modifier = Modifier.widthIn(min = if (numbersOnly) 58.dp else 112.dp, max = 210.dp)
+            ) { select(index) }
+        }
+    }
+    if (showAllSheet) {
+        val sheetGrid = rememberLazyGridState(initialFirstVisibleItemIndex = current.coerceAtLeast(0))
+        ModalBottomSheet(
+            onDismissRequest = { showAllSheet = false },
+            containerColor = QuarkTheme.palette.card
+        ) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
+                Row(Modifier.fillMaxWidth().padding(bottom = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("全部选集", Modifier.weight(1f).semantics { heading() },
+                        style = MaterialTheme.typography.titleLarge, color = QuarkTheme.palette.ink)
+                    Text("共 ${episodes.size} 集", color = QuarkTheme.palette.sub,
+                        style = MaterialTheme.typography.bodyMedium.tabular)
+                }
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(if (numbersOnly) 62.dp else 132.dp),
+                    state = sheetGrid,
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    itemsIndexed(episodes, key = { _, episode -> episode.entry.fid }) { index, episode ->
+                        val label = if (numbersOnly) episode.episode.toString() else episode.displayLabel
+                        VideoChoice(
+                            label = label,
+                            description = episode.displayLabel,
+                            current = current == index,
+                            centered = true,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            select(index)
+                            showAllSheet = false
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -276,37 +335,41 @@ private fun MovieChoices(source: ResolvedSource.MovieFolder, selected: Int, sele
 @Composable
 private fun VersionList(entries: List<Entry>, selected: Int, select: (Int) -> Unit) {
     if (entries.isEmpty()) return
-    val list = rememberLazyListState()
-    LaunchedEffect(list, selected) {
-        if (selected in entries.indices && list.layoutInfo.visibleItemsInfo.none { it.index == selected }) {
-            list.scrollToItem(selected)
-        }
-    }
-    LazyColumn(
-        modifier = Modifier.fillMaxWidth().padding(bottom = 18.dp).heightIn(max = 240.dp),
-        state = list, verticalArrangement = Arrangement.spacedBy(8.dp)
+    // Non-scrolling column eliminates nested vertical scroll conflict on movie detail screens.
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        itemsIndexed(entries, key = { _, entry -> entry.fid }) { index, entry ->
-            VideoChoice(entry.name, entry.name, selected == index, centered = false) { select(index) }
+        entries.forEachIndexed { index, entry ->
+            VideoChoice(
+                label = entry.name,
+                description = entry.name,
+                current = selected == index,
+                centered = false,
+                modifier = Modifier.fillMaxWidth()
+            ) { select(index) }
         }
     }
 }
 
 @Composable
-private fun VideoChoice(label: String, description: String, current: Boolean, centered: Boolean, onClick: () -> Unit) {
+private fun VideoChoice(
+    label: String, description: String, current: Boolean, centered: Boolean,
+    modifier: Modifier = Modifier, onClick: () -> Unit
+) {
     val palette = QuarkTheme.palette
     val color = if (current) palette.onBrand else palette.ink
     Row(
-        Modifier.fillMaxWidth().heightIn(min = QuarkSpacing.MinTouchTarget).clip(RoundedCornerShape(12.dp))
+        modifier.heightIn(min = QuarkSpacing.MinTouchTarget).clip(RoundedCornerShape(12.dp))
             .background(if (current) palette.brand else palette.well)
             .selectable(selected = current, role = Role.RadioButton, onClick = onClick)
-            .padding(horizontal = if (centered) 5.dp else 14.dp, vertical = 7.dp),
+            .padding(horizontal = if (centered) 12.dp else 14.dp, vertical = 7.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp, if (centered) Alignment.CenterHorizontally else Alignment.Start),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (current) Icon(QuarkIcons.Sound, null, Modifier.size(16.dp), tint = color)
         Text(label, Modifier.clearAndSetSemantics { contentDescription = description },
-            style = MaterialTheme.typography.labelLarge, color = color, maxLines = 3,
+            style = MaterialTheme.typography.labelLarge.tabular, color = color, maxLines = if (centered) 2 else 3,
             textAlign = if (centered) TextAlign.Center else TextAlign.Start, overflow = TextOverflow.Ellipsis)
     }
 }
@@ -315,6 +378,12 @@ private fun VideoChoice(label: String, description: String, current: Boolean, ce
 private fun Overview(text: String) {
     val collapsible = text.length > 48
     var expanded by rememberSaveable { mutableStateOf(false) }
+    val reducedMotion = rememberReducedMotion()
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(if (reducedMotion) 0 else 200),
+        label = "overviewChevron"
+    )
     SectionHeader("剧情简介") {
         if (collapsible) {
             TextButton(
@@ -325,7 +394,7 @@ private fun Overview(text: String) {
                 }
             ) {
                 Text(if (expanded) "收起" else "展开")
-                Icon(QuarkIcons.Down, null, Modifier.padding(start = 4.dp).size(16.dp).rotate(if (expanded) 180f else 0f))
+                Icon(QuarkIcons.Down, null, Modifier.padding(start = 4.dp).size(16.dp).rotate(chevronRotation))
             }
         }
     }

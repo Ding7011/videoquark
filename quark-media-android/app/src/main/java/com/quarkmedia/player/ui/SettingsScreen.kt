@@ -99,7 +99,7 @@ private class SettingsForm(
                 val input = token.trim()
                 val success = withContext(Dispatchers.IO) {
                     if (remove) vault.clearTmdbToken() else vault.saveTmdbToken(input)
-                    vault.tmdbTokenConfigured.value == !remove
+                    vault.customTmdbTokenConfigured.value == !remove
                 }
                 if (!success) {
                     feedback = "个人令牌保存失败，请重试"
@@ -145,12 +145,19 @@ private enum class Confirmation(val title: String, val confirm: String, val desc
 fun SettingsScreen(model: AppSessionViewModel, onBack: () -> Unit) {
     val active by model.sessionScope.collectAsStateWithLifecycle()
     val session = active ?: return
-    val configured by model.secretVault.tmdbTokenConfigured.collectAsStateWithLifecycle()
+    val hasCustom by model.secretVault.customTmdbTokenConfigured.collectAsStateWithLifecycle()
+    val hasDefault = model.secretVault.hasDefaultTmdbToken
     val form = remember(session) { SettingsForm(session, model.accountStore, model.secretVault) }
     val tasks = rememberCoroutineScope()
     val focus = LocalFocusManager.current
+    val snackbarHostState = remember { SnackbarHostState() }
     var confirmation by remember(session) { mutableStateOf<Confirmation?>(null) }
     LaunchedEffect(form) { form.load() }
+    LaunchedEffect(form.feedback) {
+        val message = form.feedback ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message = message, duration = SnackbarDuration.Short)
+        if (form.feedback == message) form.feedback = null
+    }
 
     val back: () -> Unit = {
         if (!form.busy) {
@@ -160,48 +167,63 @@ fun SettingsScreen(model: AppSessionViewModel, onBack: () -> Unit) {
     BackHandler(onBack = back)
 
     val palette = QuarkTheme.palette
-    BoxWithConstraints(
-        Modifier.fillMaxSize().background(palette.paper).imePadding().windowInsetsPadding(QuarkInsets.SafeDrawing),
-        contentAlignment = Alignment.TopCenter
-    ) {
-        val padding = QuarkSpacing.horizontalPadding(maxWidth)
-        Column(Modifier.widthIn(max = 660.dp).fillMaxWidth()) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 58.dp).padding(horizontal = padding - 10.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) {
-                    IconButton(onClick = back, enabled = !form.busy) {
-                        Icon(QuarkIcons.Back, contentDescription = "返回片库")
+    Scaffold(
+        containerColor = palette.paper,
+        contentWindowInsets = QuarkInsets.Zero,
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.imePadding().windowInsetsPadding(QuarkInsets.BottomBar)
+            )
+        }
+    ) { _ ->
+        BoxWithConstraints(
+            Modifier.fillMaxSize().background(palette.paper).imePadding().windowInsetsPadding(QuarkInsets.SafeDrawing),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            val padding = QuarkSpacing.horizontalPadding(maxWidth)
+            val canSave = form.dirty && form.warning == null && !form.busy
+            Column(Modifier.widthIn(max = 660.dp).fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 58.dp).padding(horizontal = padding - 10.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        IconButton(onClick = back, enabled = !form.busy) {
+                            Icon(QuarkIcons.Back, contentDescription = "返回片库")
+                        }
+                    }
+                    Text("设置", style = MaterialTheme.typography.titleLarge, color = palette.ink)
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                        if (canSave) {
+                            Button(
+                                onClick = {
+                                    focus.clearFocus()
+                                    tasks.launch { form.save() }
+                                },
+                                shape = RoundedCornerShape(20.dp),
+                                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
+                                modifier = Modifier.heightIn(min = 40.dp)
+                            ) { Text("保存") }
+                        } else {
+                            TextButton(enabled = false, onClick = {}) { Text("保存") }
+                        }
                     }
                 }
-                Text("设置", style = MaterialTheme.typography.titleLarge, color = palette.ink)
-                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                    TextButton(
-                        enabled = form.dirty && form.warning == null && !form.busy,
-                        onClick = {
-                            focus.clearFocus()
-                            tasks.launch { form.save() }
-                        }
-                    ) { Text("保存") }
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                    .padding(horizontal = padding).padding(bottom = 30.dp)) {
+                    DirectorySection(form, retry = { tasks.launch { form.load() } })
+                    TokenSection(form, hasCustom, hasDefault)
+                    HistorySection(form, confirm = { confirmation = it })
+                    LogoutSection(form, confirm = { confirmation = it })
+                    Text("夸克影视仓 · v${BuildConfig.VERSION_NAME}",
+                        Modifier.fillMaxWidth().padding(top = 34.dp), color = palette.sub,
+                        style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center)
                 }
-            }
-            form.feedback?.let {
-                Text(it, Modifier.fillMaxWidth().padding(horizontal = padding, vertical = 6.dp)
-                    .semantics { liveRegion = LiveRegionMode.Polite },
-                    color = palette.brand, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
-            }
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
-                .padding(horizontal = padding).padding(bottom = 30.dp)) {
-                DirectorySection(form, retry = { tasks.launch { form.load() } })
-                TokenSection(form, configured)
-                AccountSection(form, confirm = { confirmation = it })
-                Text("夸克影视仓 · ${BuildConfig.VERSION_NAME}",
-                    Modifier.fillMaxWidth().padding(top = 34.dp), color = palette.sub,
-                    style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center)
             }
         }
     }
 
     confirmation?.let { action ->
+        val destructive = action != Confirmation.Discard
         AlertDialog(
             onDismissRequest = { confirmation = null },
             title = { Text(action.title) },
@@ -218,7 +240,7 @@ fun SettingsScreen(model: AppSessionViewModel, onBack: () -> Unit) {
                             model.logout()
                         }
                     }
-                }) { Text(action.confirm, color = palette.alert) }
+                }) { Text(action.confirm, color = if (destructive) palette.alert else palette.brand) }
             },
             dismissButton = {
                 TextButton(onClick = { confirmation = null }) {
@@ -317,7 +339,7 @@ private fun DirectoryField(
 }
 
 @Composable
-private fun TokenSection(form: SettingsForm, configured: Boolean) {
+private fun TokenSection(form: SettingsForm, hasCustom: Boolean, hasDefault: Boolean) {
     val palette = QuarkTheme.palette
     SettingsGroup("海报与简介") {
         Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 16.dp),
@@ -325,9 +347,10 @@ private fun TokenSection(form: SettingsForm, configured: Boolean) {
             SettingMark(QuarkIcons.Key, accent = true)
             Text("TMDB", Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.titleMedium)
             val status = when {
-                form.removing -> "等待移除"
+                form.removing -> if (hasDefault) "等待恢复内置令牌" else "等待移除"
                 form.token.isNotBlank() -> "待保存"
-                configured -> "已配置个人令牌"
+                hasCustom -> "使用个人令牌"
+                hasDefault -> "使用内置令牌"
                 else -> "未配置"
             }
             Text(status, Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
@@ -347,10 +370,10 @@ private fun TokenSection(form: SettingsForm, configured: Boolean) {
             visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password,
                 autoCorrectEnabled = false, imeAction = ImeAction.Done),
-            placeholder = { Text(if (configured) "输入新令牌以替换" else "粘贴个人只读令牌（可选）") },
+            placeholder = { Text(if (hasCustom) "输入新令牌以替换" else "粘贴个人只读令牌（可选）") },
             colors = fieldColors()
         )
-        if (configured) {
+        if (hasCustom) {
             HorizontalDivider(Modifier.padding(horizontal = 16.dp))
             TextButton(
                 modifier = Modifier.fillMaxWidth().heightIn(min = QuarkSpacing.MinTouchTarget),
@@ -360,18 +383,29 @@ private fun TokenSection(form: SettingsForm, configured: Boolean) {
                     form.removing = !form.removing
                     form.feedback = null
                 }
-            ) { Text(if (form.removing) "撤销移除" else "移除个人令牌") }
+            ) {
+                Text(when {
+                    form.removing -> "撤销操作"
+                    hasDefault -> "恢复内置令牌"
+                    else -> "移除个人令牌"
+                })
+            }
         }
     }
-    Note("个人 TMDB 只读令牌用于获取海报与简介，在本设备加密保存，同一设备上的账号共享。退出夸克账号不会自动清除，可随时替换或主动移除。")
+    Note(if (hasDefault) {
+        "从 TMDB 获取海报、评分和演员信息。已内置默认只读令牌，开箱即可使用；如需使用个人令牌可在此覆盖，个人令牌仅加密保存在本机，可随时恢复内置令牌。"
+    } else {
+        "个人 TMDB 只读令牌用于获取海报与简介，在本设备加密保存，同一设备上的账号共享。退出夸克账号不会自动清除，可随时替换或主动移除。"
+    })
 }
 
 @Composable
-private fun AccountSection(form: SettingsForm, confirm: (Confirmation) -> Unit) {
+private fun HistorySection(form: SettingsForm, confirm: (Confirmation) -> Unit) {
     val palette = QuarkTheme.palette
-    SettingsGroup("观看记录与账号") {
+    SettingsGroup("观看记录") {
         TextButton(
             modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp),
+            colors = ButtonDefaults.textButtonColors(contentColor = palette.ink),
             enabled = form.scope.persistent && !form.busy,
             onClick = { confirm(Confirmation.ClearHistory) }
         ) {
@@ -379,10 +413,16 @@ private fun AccountSection(form: SettingsForm, confirm: (Confirmation) -> Unit) 
             Spacer(Modifier.width(9.dp))
             Text("清除当前账号观看记录", textAlign = TextAlign.Center)
         }
-        if (!form.scope.persistent) {
-            Note("临时游客会话不会保存观看记录，无需清除。")
-        }
-        HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+    }
+    if (!form.scope.persistent) {
+        Note("临时游客会话不会保存观看记录，无需清除。")
+    }
+}
+
+@Composable
+private fun LogoutSection(form: SettingsForm, confirm: (Confirmation) -> Unit) {
+    val palette = QuarkTheme.palette
+    SettingsGroup("账号") {
         TextButton(
             modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp),
             colors = ButtonDefaults.textButtonColors(contentColor = palette.alert),

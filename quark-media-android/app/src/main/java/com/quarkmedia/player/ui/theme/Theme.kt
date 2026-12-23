@@ -1,5 +1,6 @@
 package com.quarkmedia.player.ui.theme
 
+import android.provider.Settings
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.WindowInsets
@@ -14,8 +15,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -42,7 +45,28 @@ data class QuarkPalette(
     val rose: Color,
     val gold: Color,
     val isDark: Boolean
-)
+) {
+    /** Subtle 0.5dp hairline separating posters from both light and dark surfaces. */
+    val posterBorder: Color
+        get() = if (isDark) Color.White.copy(alpha = 0.10f) else ink.copy(alpha = 0.08f)
+}
+
+/** Tabular numerals (`tnum`) prevent horizontal jitter on live timers, ratings, and counts. */
+val TextStyle.tabular: TextStyle
+    get() = copy(fontFeatureSettings = "tnum")
+
+/** Honors system "Remove animations" (animator duration scale == 0). */
+@Composable
+fun rememberReducedMotion(): Boolean {
+    val context = LocalContext.current
+    return remember(context) {
+        try {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
 
 val LightQuarkPalette = QuarkPalette(
     paper = Color(0xFFF6F7FC),

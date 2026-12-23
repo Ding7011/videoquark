@@ -6,6 +6,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -370,40 +372,47 @@ fun AppNavHost(
         { session, route, back -> DetailScreen(session, route, back) }
 ) {
     val startup by model.startupState.collectAsStateWithLifecycle()
+    val reducedMotion = rememberReducedMotion()
     // Keep the pending route through restoration and retries, but never across a new login.
     var nav by rememberSaveable(stateSaver = navigationSaver) { mutableStateOf(Navigation()) }
-    val route = when (val state = startup) {
-        StartupState.Restoring -> return CenteredPage {
-            CircularProgressIndicator()
-            Text("正在恢复登录…")
+    Crossfade(
+        targetState = startup,
+        animationSpec = tween(durationMillis = if (reducedMotion) 0 else 200),
+        label = "startup"
+    ) { state ->
+        val route = when (state) {
+            StartupState.Restoring -> return@Crossfade CenteredPage {
+                CircularProgressIndicator()
+                Text("正在恢复登录…")
+            }
+            is StartupState.RestoreError -> return@Crossfade CenteredPage {
+                Text(state.issue.message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    color = QuarkTheme.palette.alert, textAlign = TextAlign.Center)
+                Button(onClick = model::retryRestore) { Text("重试") }
+                TextButton(onClick = model::logout) { Text("重新登录") }
+            }
+            StartupState.NeedLogin -> AppRoute.Login
+            StartupState.Authenticated -> nav.current
         }
-        is StartupState.RestoreError -> return CenteredPage {
-            Text(state.issue.message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                color = QuarkTheme.palette.alert, textAlign = TextAlign.Center)
-            Button(onClick = model::retryRestore) { Text("重试") }
-            TextButton(onClick = model::logout) { Text("重新登录") }
-        }
-        StartupState.NeedLogin -> AppRoute.Login
-        StartupState.Authenticated -> nav.current
-    }
-    val back: () -> Unit = { nav = Navigation(nav.tab) }
-    when (route) {
-        AppRoute.Login -> {
-            SideEffect { nav = Navigation() }
-            LoginScreen(model)
-        }
-        AppRoute.Settings -> SettingsScreen(model, onBack = back)
-        is AppRoute.Detail -> detail(model, route) {
-            model.detailOwner.viewModelStore.clear()
-            back()
-        }
-        AppRoute.TvLibrary, AppRoute.MovieLibrary -> Scaffold(
-            contentWindowInsets = QuarkInsets.TopBar,
-            bottomBar = { LibraryTabs(nav.tab) { nav = Navigation(it) } }
-        ) { padding ->
-            Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
-                library(model, nav.tab, { nav = Navigation(nav.tab, AppRoute.Settings) }) { page ->
-                    nav = Navigation(if (page is AppRoute.TvDetail) MediaType.TV else MediaType.MOVIE, page)
+        val back: () -> Unit = { nav = Navigation(nav.tab) }
+        when (route) {
+            AppRoute.Login -> {
+                SideEffect { nav = Navigation() }
+                LoginScreen(model)
+            }
+            AppRoute.Settings -> SettingsScreen(model, onBack = back)
+            is AppRoute.Detail -> detail(model, route) {
+                model.detailOwner.viewModelStore.clear()
+                back()
+            }
+            AppRoute.TvLibrary, AppRoute.MovieLibrary -> Scaffold(
+                contentWindowInsets = QuarkInsets.TopBar,
+                bottomBar = { LibraryTabs(nav.tab) { nav = Navigation(it) } }
+            ) { padding ->
+                Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+                    library(model, nav.tab, { nav = Navigation(nav.tab, AppRoute.Settings) }) { page ->
+                        nav = Navigation(if (page is AppRoute.TvDetail) MediaType.TV else MediaType.MOVIE, page)
+                    }
                 }
             }
         }
@@ -413,24 +422,27 @@ fun AppNavHost(
 @Composable
 private fun LibraryTabs(tab: String, select: (String) -> Unit) {
     val palette = QuarkTheme.palette
-    NavigationBar(containerColor = palette.card, windowInsets = QuarkInsets.BottomBar) {
-        for (type in listOf(MediaType.TV, MediaType.MOVIE)) {
-            val selected = tab == type
-            val icon = when (type) {
-                MediaType.TV -> if (selected) QuarkIcons.TvFill else QuarkIcons.Tv
-                else -> if (selected) QuarkIcons.MovieFill else QuarkIcons.Movie
-            }
-            NavigationBarItem(
-                selected = selected,
-                onClick = { select(type) },
-                icon = { Icon(icon, null, Modifier.size(25.dp)) },
-                label = { Text(if (type == MediaType.TV) "剧集" else "电影") },
-                colors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = palette.brand, selectedTextColor = palette.brand,
-                    unselectedIconColor = palette.sub, unselectedTextColor = palette.sub,
-                    indicatorColor = palette.tint
+    Column {
+        HorizontalDivider(thickness = 0.5.dp, color = palette.rule)
+        NavigationBar(containerColor = palette.card, windowInsets = QuarkInsets.BottomBar) {
+            for (type in listOf(MediaType.TV, MediaType.MOVIE)) {
+                val selected = tab == type
+                val icon = when (type) {
+                    MediaType.TV -> if (selected) QuarkIcons.TvFill else QuarkIcons.Tv
+                    else -> if (selected) QuarkIcons.MovieFill else QuarkIcons.Movie
+                }
+                NavigationBarItem(
+                    selected = selected,
+                    onClick = { select(type) },
+                    icon = { Icon(icon, null, Modifier.size(25.dp)) },
+                    label = { Text(if (type == MediaType.TV) "剧集" else "电影") },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = palette.brand, selectedTextColor = palette.brand,
+                        unselectedIconColor = palette.sub, unselectedTextColor = palette.sub,
+                        indicatorColor = palette.tint
+                    )
                 )
-            )
+            }
         }
     }
 }

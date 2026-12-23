@@ -80,8 +80,9 @@ private fun qrBitmap(link: String): ImageBitmap {
     val matrix = QRCodeWriter().encode(link, BarcodeFormat.QR_CODE, 768, 768,
         mapOf(EncodeHintType.MARGIN to 4, EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M))
     val width = matrix.width
+    // Draw dark modules over transparent so the container adapts cleanly between light and dark mode.
     val pixels = IntArray(width * matrix.height) { index ->
-        if (matrix[index % width, index / width]) 0xFF101525.toInt() else 0xFFFFFFFF.toInt()
+        if (matrix[index % width, index / width]) 0xFF101525.toInt() else 0x00000000
     }
     return Bitmap.createBitmap(pixels, width, matrix.height, Bitmap.Config.ARGB_8888).asImageBitmap()
 }
@@ -108,7 +109,7 @@ fun LoginScreen(model: AppSessionViewModel) {
     BoxWithConstraints(Modifier.fillMaxSize().drawWithCache {
         val base = Brush.linearGradient(
             if (palette.isDark) listOf(Color(0xFF17294D), palette.paper, palette.paper)
-            else listOf(Color(0xFFDCE5FF), Color(0xFFF8F7FF), Color(0xFFFFEEF4))
+            else listOf(Color(0xFFD5E1FF), Color(0xFFF5F6FF), Color(0xFFFFE8F0))
         )
         val glow = Brush.radialGradient(
             listOf(if (palette.isDark) Color(0xFF432842) else Color(0xFFFFDFEB), Color.Transparent),
@@ -234,8 +235,10 @@ private fun ScanStatus(state: LoginState, qrSize: Dp) {
     Box(Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
         contentAlignment = Alignment.Center) {
         if (state is LoginState.Waiting) {
+            // Soften white in Dark Mode to prevent glare while maintaining 15.4:1 scan contrast.
+            val qrSurface = if (palette.isDark) Color(0xFFE8EDF8) else Color.White
             Image(state.qr, "夸克登录二维码，等待扫码",
-                Modifier.size(qrSize).background(Color.White, frame).border(1.dp, palette.rule, frame).padding(5.dp),
+                Modifier.size(qrSize).background(qrSurface, frame).border(1.dp, palette.rule, frame).padding(5.dp),
                 filterQuality = FilterQuality.None)
         } else {
             Column(Modifier.widthIn(max = 280.dp).heightIn(min = qrSize)
