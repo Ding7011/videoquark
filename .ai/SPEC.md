@@ -235,7 +235,7 @@
   .\gradlew.bat --no-daemon :app:compileDebugKotlin :app:testDebugUnitTest
   ```
 
-### Step 11：收敛调试入口生命周期至协调器并补齐本机唤起官方夸克 UI
+### [x] Step 11：收敛调试入口生命周期至协调器并补齐本机唤起官方夸克 UI
 - **任务目标**：消除 `MainActivity` 直接绕过协调器调用播放器和退出的路径，并在调试登录页补齐限定包名的本机唤起官方夸克与用户主动复制链接回退入口。
 - **执行方标记**：`[Neon自改]`
 - **允许改动的文件白名单**：

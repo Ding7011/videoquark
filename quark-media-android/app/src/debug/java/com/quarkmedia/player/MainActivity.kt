@@ -46,8 +46,8 @@ class MainActivity : ComponentActivity() {
                 BackHandler(enabled = current != Screen.Welcome, onBack = back)
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     when (current) {
-                        Screen.Welcome -> Ticket(null, { model.login() }, model::sample, back)
-                        is Screen.Login -> Ticket(current, { model.login() }, model::sample, back)
+                        Screen.Welcome -> Ticket(null, { model.login() }, model::sample, back) { model.openQuark(this@MainActivity, it) }
+                        is Screen.Login -> Ticket(current, { model.login() }, model::sample, back) { model.openQuark(this@MainActivity, it) }
                         is Screen.Browser -> Browser(current, model, back, { dialog = "again" }, { dialog = "logout" })
                         is Screen.Watch -> Watch(current, model, back)
                     }
@@ -57,10 +57,10 @@ class MainActivity : ComponentActivity() {
                     AlertDialog(onDismissRequest = { dialog = "" },
                         title = { Text(if (again) "重新扫码核对账号？" else "退出测试账号？") },
                         text = { Text(if (again) "本次会话将结束。再次登录后，仅在本机比较两次账号标识是否一致。"
-                            else "本机的临时登录信息会被清除，网盘文件会保留。") },
+                            else "将先保存播放进度并清除本机当前登录凭证，网盘文件与本机账号历史会保留。") },
                         confirmButton = { TextButton(onClick = {
                             dialog = ""
-                            if (again) model.login(compare = true) else model.reset()
+                            if (again) model.login(compare = true) else model.logout()
                         }) { Text(if (again) "重新扫码" else "退出") } },
                         dismissButton = { TextButton(onClick = { dialog = "" }) { Text("取消") } })
                 }
@@ -68,8 +68,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onStart() { super.onStart(); model.playback.foreground() }
-    override fun onStop() { model.playback.background(); super.onStop() }
+    override fun onStart() { super.onStart(); model.onForeground() }
+    override fun onStop() { model.onBackground(); super.onStop() }
 }
 
 @Composable

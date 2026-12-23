@@ -1,5 +1,7 @@
 package com.quarkmedia.player
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.graphics.Bitmap
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -11,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
@@ -90,7 +93,10 @@ private fun ScanMark() {
 }
 
 @Composable
-fun Ticket(state: Screen.Login?, login: () -> Unit, sample: () -> Unit, back: () -> Unit) {
+fun Ticket(
+    state: Screen.Login?, login: () -> Unit, sample: () -> Unit, back: () -> Unit,
+    openQuark: (String) -> Boolean
+) {
     val night = isSystemInDarkTheme()
     val colors = MaterialTheme.colorScheme
     val background = if (night) listOf(Color(0xFF202D51), colors.background, Color(0xFF292037))
@@ -133,11 +139,35 @@ fun Ticket(state: Screen.Login?, login: () -> Unit, sample: () -> Unit, back: ()
                                 Primary("重新获取二维码", login)
                             }
                             waiting -> {
+                                val link = state.code!!.link
+                                val context = LocalContext.current
+                                var actionNote by remember(link) { mutableStateOf("") }
                                 Text("扫码登录", fontSize = 21.sp, fontWeight = FontWeight.Bold)
-                                Notice("请用另一台设备打开夸克「扫一扫」")
-                                Code(state.code!!.link)
+                                Notice("请用另一台设备打开夸克「扫一扫」，或在本机打开官方夸克确认")
+                                Code(link)
                                 Notice("等待确认 · 仅本人扫码")
-                                OutlinedButton(onClick = login, modifier = Modifier.heightIn(min = 48.dp)) { Text("刷新二维码") }
+                                Primary("本机打开夸克登录") {
+                                    actionNote = if (openQuark(link)) "已尝试打开官方夸克，请在夸克中确认登录"
+                                    else "未检测到官方夸克或无法唤起，请改用另一台设备扫码，或手动复制登录链接"
+                                }
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(onClick = {
+                                        val copied = context.getSystemService(ClipboardManager::class.java)?.let {
+                                            it.setPrimaryClip(ClipData.newPlainText("quark-login", link))
+                                            true
+                                        } ?: false
+                                        actionNote = if (copied) "登录链接已复制，请前往官方夸克粘贴打开"
+                                        else "剪贴板不可用，请改用扫码登录"
+                                    }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                                        Text("复制登录链接", textAlign = TextAlign.Center)
+                                    }
+                                    OutlinedButton(onClick = login, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                                        Text("刷新二维码", textAlign = TextAlign.Center)
+                                    }
+                                }
+                                if (actionNote.isNotBlank()) {
+                                    Notice(actionNote, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                                }
                             }
                             else -> {
                                 CircularProgressIndicator()
@@ -173,7 +203,7 @@ fun Ticket(state: Screen.Login?, login: () -> Unit, sample: () -> Unit, back: ()
                 }
             } else TextButton(onClick = back) { Text("返回首页") }
             Spacer(Modifier.height(22.dp))
-            Notice("原生测试版  1A  ·  登录状态仅在本次运行有效")
+            Notice("原生测试版  1B  ·  按账号隔离保存进度")
         }
     }
 }
