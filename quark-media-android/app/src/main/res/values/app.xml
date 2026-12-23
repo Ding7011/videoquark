@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">夸克影视仓·原生</string>
+    <string name="app_name">Kino</string>
     <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">#F6F7FC</item>
         <item name="android:fontFamily">sans</item>

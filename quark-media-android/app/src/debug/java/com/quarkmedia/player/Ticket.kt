@@ -64,7 +64,7 @@ private fun TicketHeader() {
                 Text(" 私人影院", color = Blue, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.height(8.dp))
-            Text("夸克影视仓", color = Navy, fontSize = 26.sp, fontWeight = FontWeight.Bold, lineHeight = 33.sp)
+            Text("Kino", color = Navy, fontSize = 26.sp, fontWeight = FontWeight.Bold, lineHeight = 33.sp)
             Spacer(Modifier.height(4.dp))
             Text("连接你的夸克网盘", color = Slate, fontSize = 14.sp)
         }

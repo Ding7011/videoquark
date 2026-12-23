@@ -214,7 +214,7 @@ fun SettingsScreen(model: AppSessionViewModel, onBack: () -> Unit) {
                     TokenSection(form, hasCustom, hasDefault)
                     HistorySection(form, confirm = { confirmation = it })
                     LogoutSection(form, confirm = { confirmation = it })
-                    Text("夸克影视仓 · v${BuildConfig.VERSION_NAME}",
+                    Text("Kino · v${BuildConfig.VERSION_NAME}",
                         Modifier.fillMaxWidth().padding(top = 34.dp), color = palette.sub,
                         style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center)
                 }

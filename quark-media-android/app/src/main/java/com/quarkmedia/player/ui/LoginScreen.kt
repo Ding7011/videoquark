@@ -210,7 +210,7 @@ private fun TicketHeader(compact: Boolean) {
                 Text("私人影院", Modifier.padding(start = 7.dp), style = MaterialTheme.typography.labelMedium,
                     letterSpacing = 1.4.sp, color = palette.brand)
             }
-            Text("夸克影视仓", Modifier.padding(top = 8.dp, bottom = 4.dp),
+            Text("Kino", Modifier.padding(top = 8.dp, bottom = 4.dp),
                 style = MaterialTheme.typography.headlineMedium, color = palette.ink)
             Text("连接你的夸克网盘", style = MaterialTheme.typography.bodyMedium, color = palette.sub)
         }

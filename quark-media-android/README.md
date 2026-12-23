@@ -1,4 +1,4 @@
-# 夸克影视仓 · Kotlin 原生版（2.0.0）
+# Kino · Kotlin 原生版（2.0.0）
 
 基于 Kotlin、Jetpack Compose、Material 3、Room、Coil、OkHttp 与 Media3 构建的夸克网盘私人影院原生 Android 客户端。
 
@@ -6,8 +6,8 @@
 
 | 变体 | `applicationId` | 版本 | 桌面名称 | 唯一入口 Activity | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| Release（正式/长期试用） | `com.quarkmedia.player.next` | `2.0.0 (200)` | 夸克影视仓·原生 | `com.quarkmedia.player.ui.AppActivity` | 与旧版 1.0.2 (`com.quarkmedia.player`) 独立签名并存 |
-| Debug（开发调试） | `com.quarkmedia.player.next.dev` | `2.0.0 (200)` | 夸克影视仓·测试 | `com.quarkmedia.player.ui.AppActivity` | 独立数据目录，旧调试 `MainActivity` 已取消 LAUNCHER 避免双图标 |
+| Release（正式/长期试用） | `com.quarkmedia.player.next` | `2.0.0 (200)` | Kino | `com.quarkmedia.player.ui.AppActivity` | 与旧版 1.0.2 (`com.quarkmedia.player`) 独立签名并存 |
+| Debug（开发调试） | `com.quarkmedia.player.next.dev` | `2.0.0 (200)` | Kino Dev | `com.quarkmedia.player.ui.AppActivity` | 独立数据目录，旧调试 `MainActivity` 已取消 LAUNCHER 避免双图标 |
 | 旧版 1.0.2（冻结） | `com.quarkmedia.player` | `1.0.2 (102)` | 夸克影视仓 | 旧入口 | 互不覆盖、互不读写彼此数据 |
 
 ## 干净目录构建

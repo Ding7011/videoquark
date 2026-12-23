@@ -253,7 +253,7 @@ class PlaybackSession(
         } else {
             val http = mediaClient(stream)
             client = http
-            OkHttpDataSource.Factory(http).setUserAgent("QuarkMedia/2.0 Android")
+            OkHttpDataSource.Factory(http).setUserAgent("Kino/2.0 Android")
         }
         val item = MediaItem.Builder().setUri(stream.uri)
         if (stream.hls) item.setMimeType(MimeTypes.APPLICATION_M3U8)
