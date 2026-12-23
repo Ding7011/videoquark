@@ -34,154 +34,109 @@ private class DirectoryDrive(
 class EpisodeAndSourceTest {
     @RunWith(Parameterized::class)
     class EpisodeSamples(private val sample: Sample) {
-        class Expected(val index: Int, val episode: Int? = null, val season: Int? = null)
-        class Sample(
-            val title: String,
-            val input: List<Entry>,
-            val expected: List<Expected>,
-            val fallback: Boolean
-        ) {
+        class Sample(val title: String, val input: List<Entry>, val expectedIndices: List<Int>) {
             override fun toString() = title
         }
 
         companion object {
-            private fun single(name: String, episode: Int? = null, season: Int? = null) =
-                Sample(name, files(name), listOf(Expected(0, episode, season)), episode == null)
-
             @JvmStatic
             @Parameterized.Parameters(name = "{0}")
             fun samples() = listOf(
-                single("三体.2023.1080p.H265.mp4"),
-                single("Movie.2024.2160p.x265.10bit.mkv"),
-                single("三体.第０２集.2023.1080p.mp4", 2),
-                single("Show.S01E02.2023.WEB-DL.mkv", 2, 1),
-                single("Show.E2.H264.mkv", 2),
-                single("[字幕组] 星海 [第12集] [1080p][HEVC].mkv", 12),
-                single("[Fansub] 星海 [1080p][A12BC345].mkv"),
+                Sample("bare numbers", files("10.mp4", "1.mp4", "2.mp4"), listOf(1, 2, 0)),
                 Sample(
-                    "bare numbers with a year and resolution",
-                    files("10.mp4", "1.mp4", "2.mp4", "2023.mp4", "1080p.mkv"),
-                    listOf(Expected(1, 1), Expected(2, 2), Expected(0, 10), Expected(4), Expected(3)),
-                    false
+                    "seasons and gaps do not affect numbering",
+                    files("Show.S02E03.mkv", "Show.S01E01.mkv", "Show.S02E01.mkv"),
+                    listOf(1, 2, 0)
                 ),
                 Sample(
-                    "duplicate episodes keep all four files in natural order",
-                    files("B.E01.mp4", "D.E02.mp4", "C.E01.mp4", "A.E02.mp4"),
-                    listOf(Expected(3, 2), Expected(0, 1), Expected(2, 1), Expected(1, 2)),
-                    true
+                    "title sorts before embedded episode markers",
+                    files("Z.S01E01.mp4", "A.S02E03.mp4", "B.S01E01.mp4", "C.mkv"),
+                    listOf(1, 2, 3, 0)
+                ),
+                Sample("offset episodes", files("E14.mp4", "E13.mp4"), listOf(1, 0)),
+                Sample(
+                    "zero, negative, year and unnumbered titles",
+                    files("第-2集.mkv", "E14.mp4", "无编号.mp4", "0.mp4", "E00.mkv", "2023.mp4",
+                        "E13.mp4", "Bonus.mkv"),
+                    listOf(3, 5, 7, 4, 6, 1, 2, 0)
+                ),
+                Sample("Chinese labels", files("第10集.mp4", "第2集.mp4", "第１集.mp4"), listOf(2, 1, 0)),
+                Sample("mixed case", files("EP10.mp4", "ep02.MKV", "Ep1.mp4"), listOf(2, 1, 0)),
+                Sample(
+                    "full-width punctuation and digits",
+                    files("Show.10.mkv", "show．２.mp4", "show.１.mkv"),
+                    listOf(2, 1, 0)
                 ),
                 Sample(
-                    "separate seasons and a gap",
-                    files("Show.S02E03.mkv", "Show.S01E01.mkv", "Show.S02E01.mkv",
-                        "Show.S02E03.srt", "Show.S01E01.jpg", "说明.txt") + folder("S02E02.mkv"),
-                    listOf(Expected(1, 1, 1), Expected(2, 1, 2), Expected(0, 3, 2)),
-                    false
+                    "digit runs beyond Long range",
+                    files("cut100000000000000000000.mkv", "cut99999999999999999999.mkv",
+                        "cut92233720368547758080.mkv", "cut9.mkv"),
+                    listOf(3, 2, 1, 0)
                 ),
-                single("Anime.E1080.1080p.mkv", 1080),
-                single("动漫.第1080集.1080p.mkv", 1080),
-                single("Show.S1.E2.mkv", 2, 1),
-                single("Show.S01_E02.mkv", 2, 1),
-                single("Show.S01-E02.mkv", 2, 1),
-                single("E9.Show.s０１．e０２.mkv", 2, 1),
-                single("剧名第1季第2集.mp4", 2, 1),
-                single("第二季第一千零八十话.mp4", 1080, 2),
-                single("Show.E02.mkv", 2),
-                single("Show.EP02.mkv", 2),
-                single("Show.ep.2.MKV", 2),
-                single("【第　２ 集】.mkv", 2),
-                single("（第12话）.mkv", 12),
-                single("［Ｅ组］　［第 2 集］.mkv", 2),
-                single("　０２ .mp4", 2),
-                single("E2023.mp4", 2023),
-                single("1900.mp4"),
-                single("2030.mp4"),
-                single("2031.mp4", 2031),
-                single("20230501.mp4"),
-                single("2023-05-01.mp4"),
-                single("480p.720p.4K.8K.8bit.H.264.H.265.x264.AV1.mkv"),
-                single("LOVE2.NEP02.E02x.S01E03x.mkv"),
-                single("007.1080p.mkv"),
-                single("[Group E12] 星海 [E1234567].mkv"),
-                single("0.mp4"),
-                single("99999999999999999999999.mp4")
+                Sample(
+                    "only videos in this directory",
+                    files("10.mp4", "1.srt", "3.jpg", "2.mkv", "说明.txt") + folder("1.mp4"),
+                    listOf(3, 0)
+                ),
+                Sample("no candidates", files("cover.jpg", "E01.ass", "info.nfo") + folder("1.mkv"), emptyList()),
+                Sample("empty directory", emptyList(), emptyList()),
+                Sample("blank stems", files(".mp4", "　.mkv"), listOf(0, 1))
             )
         }
 
         @Test fun parseCandidates() {
-            val names = sample.input.map { it.name }
+            val original = sample.input.toList()
             val plan = EpisodeParser.parse(sample.input)
-            assertEquals(sample.fallback, plan.fallbackToNaturalOrder)
-            assertEquals(sample.expected.size, plan.candidateCount)
-            assertEquals(names, sample.input.map { it.name })
-            assertEquals(plan.candidateCount, plan.items.map { it.displayLabel }.distinct().size)
-            for ((expected, actual) in sample.expected.zip(plan.items)) {
-                assertSame(sample.input[expected.index], actual.entry)
-                assertEquals(expected.episode, actual.episode)
-                assertEquals(expected.season, actual.season)
-                assertTrue(actual.shortName.isNotBlank())
-                if (sample.fallback || expected.episode == null) {
-                    assertEquals(actual.shortName, actual.displayLabel)
-                } else {
-                    val prefix = expected.season?.let { "第${it}季" }.orEmpty()
-                    assertEquals("${prefix}第${expected.episode}集", actual.displayLabel)
-                }
+            assertEquals(original, sample.input)
+            assertFalse(plan.fallbackToNaturalOrder)
+            assertEquals(sample.expectedIndices.size, plan.candidateCount)
+            assertEquals(plan.candidateCount, plan.items.map { it.shortName }.toSet().size)
+            plan.items.forEachIndexed { index, item ->
+                assertSame(original[sample.expectedIndices[index]], item.entry)
+                assertNull(item.season)
+                assertEquals(index + 1, item.episode)
+                assertEquals("第${index + 1}集", item.displayLabel)
+                assertTrue(item.shortName.isNotBlank())
             }
         }
     }
 
     class ConfidenceAndLabels {
-        @Test fun halfIsEnoughButFewerFallsBackForEveryItem() {
-            val pair = files("Z.E03.mp4", "A.mkv")
-            val half = EpisodeParser.parse(pair)
-            assertFalse(half.fallbackToNaturalOrder)
-            assertEquals(listOf("第3集", "A"), half.items.map { it.displayLabel })
-            val low = EpisodeParser.parse(pair + file("B.mkv"))
-            assertTrue(low.fallbackToNaturalOrder)
-            assertEquals(listOf("A", "B", "Z.E03"), low.items.map { it.displayLabel })
-        }
-
-        @Test fun duplicateThresholdIsInclusiveAndLocalToEachSeason() {
-            val repeated = files("B.S01E01.mp4", "A.S01E01.mp4", "S01E02.mp4", "S01E03.mp4")
-            val other = file("S02E01.mp4")
-            assertTrue(EpisodeParser.parse(repeated + other).fallbackToNaturalOrder)
-            val plan = EpisodeParser.parse(repeated + file("S01E04.mp4") + other)
-            assertFalse(plan.fallbackToNaturalOrder)
-            assertEquals(listOf("A.S01E01", "B.S01E01"), plan.items.take(2).map { it.displayLabel })
-            assertEquals("第2季第1集", plan.items.last().displayLabel)
-        }
-
-        @Test fun nonPositiveNumbersForceFallbackEvenWhenMostFilesParse() {
-            for (invalid in listOf("E00.mkv", "第-2集.mp4", "0.mp4", "-1.mp4", "S01E00.mkv")) {
-                val plan = EpisodeParser.parse(files("Z.E01.mp4", "A.E02.mp4", invalid))
-                assertTrue(invalid, plan.fallbackToNaturalOrder)
-                assertNull(plan.items.single { it.entry.name == invalid }.episode)
-                assertTrue(plan.items.all { it.shortName == it.displayLabel })
+        @Test fun naturalOrderUsesOriginalNameThenIdForTies() {
+            val entries = listOf(
+                file("cut2.mp4", fid = "a"), file("cut2.mkv", fid = "z"), file("cut02.mkv"),
+                file("cut2.mkv", fid = "b"), file("Cut2.mkv"), file("cut２.mkv"), file("cut10.mkv")
+            )
+            val expected = listOf("Cut2.mkv", "cut02.mkv", "b", "z", "a", "cut２.mkv", "cut10.mkv")
+            for (order in listOf(entries, entries.reversed(), entries.shuffled(kotlin.random.Random(42)))) {
+                val plan = EpisodeParser.parse(order)
+                assertFalse(plan.fallbackToNaturalOrder)
+                assertEquals(expected, plan.items.map { it.entry.fid })
+                assertEquals((1..entries.size).toList(), plan.items.map { it.episode })
+                assertEquals(entries.size, plan.items.map { it.shortName }.toSet().size)
             }
         }
 
-        @Test fun shortNamesRemoveTechnicalTagsAndAvoidExistingSuffixes() {
-            val entries = files("[Fansub] 星海 [1080p][A12BC345].mkv", "[Fansub] 星海 (1).mp4",
-                "[Fansub] 星海.WEB-DL.2160p.x265.10bit.mkv", "[Fansub] 星海.H.264.mkv")
+        @Test fun shortNamesRemoveTechnicalTagsAndChecksums() {
+            val entries = files("[Fansub] 星海 [1080p][A12BC345].mkv", "[Fansub] 星海.WEB-DL.2160p.x265.10bit.mkv")
             val plan = EpisodeParser.parse(entries)
-            val labels = plan.items.map { it.displayLabel }
-            assertEquals(4, labels.toSet().size)
-            assertTrue(labels.all { it.matches(Regex("""\[Fansub] 星海 \([0-9]+\)""")) })
-            assertEquals(labels, EpisodeParser.parse(entries.reversed()).items.map { it.displayLabel })
+            assertEquals(listOf("[Fansub] 星海 (1)", "[Fansub] 星海 (2)"), plan.items.map { it.shortName })
+            assertEquals(listOf("第1集", "第2集"), plan.items.map { it.displayLabel })
         }
 
-        @Test fun naturalOrderUsesOriginalNameThenIdForTies() {
-            val entries = listOf(file("cut10.mkv"), file("cut2.mkv", fid = "z"), file("cut02.mkv"),
-                file("cut2.mkv", fid = "a"), file("cut９９９９９９９９９９９９９９９９９９９９.mkv", fid = "big"))
+        @Test fun duplicateShortNamesSkipExistingSuffixes() {
+            val entries = files("星海.H.264.mkv", "星海 (1).mp4", "星海.HEVC.mkv")
             for (order in listOf(entries, entries.reversed())) {
                 val plan = EpisodeParser.parse(order)
-                assertEquals(listOf("cut02.mkv", "a", "z", "cut10.mkv", "big"), plan.items.map { it.entry.fid })
-                assertEquals(entries.size, plan.items.map { it.shortName }.toSet().size)
+                assertEquals(listOf("星海 (1)", "星海 (2)", "星海 (3)"), plan.items.map { it.shortName })
+                assertEquals(listOf("第1集", "第2集", "第3集"), plan.items.map { it.displayLabel })
             }
         }
 
         @Test fun emptySeriesHasNoInventedEpisodes() {
             val series = SourceResolver.resolveSeries(files("cover.jpg", "E01.ass", "info.nfo"))
             assertEquals(0, series.plan.candidateCount)
+            assertFalse(series.plan.fallbackToNaturalOrder)
             assertFalse(series.hasDeepSubfolders)
         }
     }
@@ -291,7 +246,8 @@ class EpisodeAndSourceTest {
             assertTrue(listing.hasDeepSubfolders)
             val series = SourceResolver.resolveSeries(listing.entries, listing.subfolders)
             assertTrue(series.hasDeepSubfolders)
-            assertEquals(listOf(1, 3), series.plan.items.map { it.episode })
+            assertEquals(listOf(first, third), series.plan.items.map { it.entry })
+            assertEquals(listOf(1, 2), series.plan.items.map { it.episode })
         }
 
         @Test fun listingDistinguishesEmptyInterruptedAndCancelled() = runTest {

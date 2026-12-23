@@ -221,8 +221,7 @@ private fun DetailNotice(message: String) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SeriesChoices(source: ResolvedSource.Series, playback: CoordinatorState, select: (Int) -> Unit) {
-    val plan = source.plan
-    val episodes = plan.items
+    val episodes = source.plan.items
     var showAllSheet by rememberSaveable { mutableStateOf(false) }
     SectionHeader("选集") {
         if (episodes.size > 1) {
@@ -238,20 +237,12 @@ private fun SeriesChoices(source: ResolvedSource.Series, playback: CoordinatorSt
         }
     }
     if (playback.missingPreviousFile) DetailNotice("上次观看的文件已不存在，请重新选集")
-    if (plan.fallbackToNaturalOrder) DetailNotice("无法可靠识别集数，已按文件名自然排序")
     if (source.hasDeepSubfolders) DetailNotice(DEEP_FOLDERS)
     if (episodes.isEmpty()) {
         DetailNotice("当前目录没有可播放的剧集")
         return
     }
 
-    // Only shorten unambiguous labels from a single season. Keep the parser's disambiguated names.
-    val numbersOnly = remember(plan) {
-        !plan.fallbackToNaturalOrder && episodes.all {
-            it.episode != null && it.season == episodes.first().season &&
-                (it.displayLabel != it.shortName || it.displayLabel == "第${it.episode}集")
-        }
-    }
     val row = rememberLazyListState()
     val current = playback.currentIndex
     LaunchedEffect(row, current) {
@@ -266,13 +257,12 @@ private fun SeriesChoices(source: ResolvedSource.Series, playback: CoordinatorSt
         horizontalArrangement = Arrangement.spacedBy(9.dp)
     ) {
         itemsIndexed(episodes, key = { _, episode -> episode.entry.fid }) { index, episode ->
-            val label = if (numbersOnly) episode.episode.toString() else episode.displayLabel
             VideoChoice(
-                label = label,
+                label = (episode.episode ?: (index + 1)).toString(),
                 description = episode.displayLabel,
                 current = current == index,
                 centered = true,
-                modifier = Modifier.widthIn(min = if (numbersOnly) 58.dp else 112.dp, max = 210.dp)
+                modifier = Modifier.widthIn(min = 58.dp, max = 210.dp)
             ) { select(index) }
         }
     }
@@ -290,16 +280,15 @@ private fun SeriesChoices(source: ResolvedSource.Series, playback: CoordinatorSt
                         style = MaterialTheme.typography.bodyMedium.tabular)
                 }
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(if (numbersOnly) 62.dp else 132.dp),
+                    columns = GridCells.Adaptive(62.dp),
                     state = sheetGrid,
                     modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     itemsIndexed(episodes, key = { _, episode -> episode.entry.fid }) { index, episode ->
-                        val label = if (numbersOnly) episode.episode.toString() else episode.displayLabel
                         VideoChoice(
-                            label = label,
+                            label = (episode.episode ?: (index + 1)).toString(),
                             description = episode.displayLabel,
                             current = current == index,
                             centered = true,
