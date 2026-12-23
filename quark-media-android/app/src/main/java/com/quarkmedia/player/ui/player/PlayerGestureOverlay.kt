@@ -40,6 +40,13 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
+internal val SPEED_OPTIONS = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+
+internal fun formatPlaybackSpeed(speed: Float): String {
+    val text = String.format(Locale.ROOT, "%.2f", speed).trimEnd('0').trimEnd('.')
+    return if ('.' in text) "${text}x" else "${text}.0x"
+}
+
 @Composable
 internal fun PlayerGestureOverlay(
     title: String,
@@ -51,6 +58,10 @@ internal fun PlayerGestureOverlay(
     qualities: List<String>,
     qualityIndex: Int,
     onSelectQuality: (Int) -> Unit,
+    selectedSpeed: Float,
+    longPressSpeed: Float?,
+    onSelectSpeed: (Float) -> Unit,
+    onLongPressSpeedChange: (Float?) -> Unit,
     onTogglePlayback: () -> Unit,
     onSeekTo: (Long) -> Unit,
     onToggleFullscreen: () -> Unit,
@@ -62,12 +73,13 @@ internal fun PlayerGestureOverlay(
     var visible by remember(fullscreen, enabled, foreground) { mutableStateOf(true) }
     var pressed by remember { mutableStateOf(false) }
     var qualityOpen by remember(fullscreen) { mutableStateOf(false) }
+    var speedOpen by remember(fullscreen) { mutableStateOf(false) }
     var hud by remember { mutableStateOf<String?>(null) }
     var hint by remember { mutableStateOf<String?>(null) }
     val timeout = LocalAccessibilityManager.current?.calculateRecommendedTimeoutMillis(
         originalTimeoutMillis = 4_000L, containsIcons = true, containsText = true, containsControls = true
     ) ?: 4_000L
-    val idle = !pressed && !progress.scrubbing && hud == null && !qualityOpen
+    val idle = !pressed && !progress.scrubbing && hud == null && longPressSpeed == null && !qualityOpen && !speedOpen
     LaunchedEffect(playing, foreground, talkBack) {
         if (!playing || talkBack || !foreground) visible = true
     }
@@ -101,16 +113,17 @@ internal fun PlayerGestureOverlay(
     Box(Modifier.fillMaxSize()) {
         if (enabled && foreground) {
             DisposableEffect(progress) {
-                onDispose { progress.previewMs = null }
+                onDispose {
+                    progress.previewMs = null
+                    onLongPressSpeedChange(null)
+                }
             }
             VideoGestures(
-                progress, brightness, fullscreen, talkBack,
+                progress, brightness, fullscreen, talkBack, playing, selectedSpeed,
                 onTap = { visible = !visible },
-                onDoubleTap = {
-                    hint = if (progress.playRequested) "已暂停" else "播放"
-                    onTogglePlayback()
-                },
+                onDoubleTap = onTogglePlayback,
                 onSeekTo = onSeekTo,
+                onLongPressSpeedChange = onLongPressSpeedChange,
                 onHint = { hint = it },
                 onHud = { hud = it }
             )
@@ -119,7 +132,8 @@ internal fun PlayerGestureOverlay(
             if (fullscreen) {
                 FullscreenBar(
                     title, qualities, qualityIndex, qualityOpen, { qualityOpen = it },
-                    onSelectQuality, onNextEpisode, onToggleFullscreen,
+                    onSelectQuality, selectedSpeed, speedOpen, { speedOpen = it }, onSelectSpeed,
+                    onNextEpisode, onToggleFullscreen,
                     Modifier.align(Alignment.TopCenter).then(barTouch)
                 )
             }
@@ -129,6 +143,19 @@ internal fun PlayerGestureOverlay(
                     Modifier.align(Alignment.BottomCenter).then(barTouch)
                 )
             }
+        }
+        if (enabled && longPressSpeed != null) {
+            Text(
+                "▶▶ ${formatPlaybackSpeed(longPressSpeed)} 倍速播放中",
+                color = Color.White,
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.align(Alignment.TopCenter)
+                    .then(if (fullscreen) Modifier.windowInsetsPadding(QuarkInsets.TopBar) else Modifier)
+                    .padding(top = if (fullscreen && (visible || talkBack)) 56.dp else 12.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite }
+                    .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(20.dp))
+                    .padding(horizontal = 16.dp, vertical = 7.dp)
+            )
         }
         if (enabled) {
             (hud ?: hint)?.let { message ->
@@ -156,17 +183,22 @@ private fun touchExplorationEnabled(): Boolean {
     return enabled
 }
 
-private enum class Drag { SEEK, BRIGHTNESS, VOLUME }
+private enum class Drag { SEEK, BRIGHTNESS, VOLUME, LONG_PRESS_SPEED }
 
 @Composable
 private fun VideoGestures(
     progress: PlayerProgress, brightness: WindowBrightness, fullscreen: Boolean, talkBack: Boolean,
+    playing: Boolean, selectedSpeed: Float,
     onTap: () -> Unit, onDoubleTap: () -> Unit, onSeekTo: (Long) -> Unit,
+    onLongPressSpeedChange: (Float?) -> Unit,
     onHint: (String) -> Unit, onHud: (String?) -> Unit
 ) {
     val tap by rememberUpdatedState(onTap)
     val doubleTap by rememberUpdatedState(onDoubleTap)
     val seek by rememberUpdatedState(onSeekTo)
+    val isPlaying by rememberUpdatedState(playing)
+    val currentSpeed by rememberUpdatedState(selectedSpeed)
+    val setBoost by rememberUpdatedState(onLongPressSpeedChange)
     val context = LocalContext.current.applicationContext
     val volume = remember(context) { MusicVolume(context.getSystemService(AudioManager::class.java)) }
 
@@ -185,6 +217,7 @@ private fun VideoGestures(
         val edge = 24.dp.toPx()
         val slop = viewConfiguration.touchSlop
         val timeout = viewConfiguration.doubleTapTimeoutMillis
+        val longPressDelay = minOf(viewConfiguration.longPressTimeoutMillis, 380L)
         coroutineScope {
             var pendingTap: Job? = null
             var lastUp = 0L
@@ -193,21 +226,34 @@ private fun VideoGestures(
                 val start = down.position
                 val nearEdge = start.x <= edge || start.x >= size.width - edge ||
                     start.y <= edge || start.y >= size.height - edge
-                // Reserve the second press before waiting for its release. A drag cancels both taps.
+                // Reserve the second press before waiting for its release. A drag or long press cancels both taps.
                 val second = pendingTap?.isActive == true && down.uptimeMillis - lastUp <= timeout
                 pendingTap?.cancel()
                 pendingTap = null
                 var drag: Drag? = null
+                var longPressJob: Job? = null
                 val origin = progress.currentPosition()
                 val duration = progress.durationMs
                 var previousY = start.y
                 var volumeLevel = 0f
+                if (!nearEdge && !progress.scrubbing && isPlaying) {
+                    longPressJob = launch {
+                        delay(longPressDelay)
+                        if (drag == null && isPlaying) {
+                            drag = Drag.LONG_PRESS_SPEED
+                            val boost = if (currentSpeed < 2.0f) 2.0f else 3.0f
+                            setBoost(boost)
+                        }
+                    }
+                }
                 try {
                     while (true) {
                         val change = awaitPointerEvent().changes.singleOrNull() ?: break
                         if (change.id != down.id || change.isConsumed) break
                         val delta = change.position - start
                         if (drag == null && delta.getDistance() > slop) {
+                            longPressJob?.cancel()
+                            longPressJob = null
                             if (nearEdge || progress.scrubbing) break
                             drag = when {
                                 abs(delta.x) >= abs(delta.y) -> Drag.SEEK
@@ -218,9 +264,10 @@ private fun VideoGestures(
                             if (drag == Drag.VOLUME) volumeLevel = volume.current()
                         }
                         if (drag != null) {
-                            val up = change.changedToUp()
+                            val up = change.changedToUp() || !change.pressed
                             change.consume()
                             when (drag) {
+                                Drag.LONG_PRESS_SPEED -> Unit
                                 Drag.SEEK -> {
                                     val span = minOf(duration, 120_000L)
                                     val offset = (delta.x / size.width * span).roundToLong()
@@ -244,6 +291,8 @@ private fun VideoGestures(
                             }
                             if (up) break
                         } else if (change.changedToUp()) {
+                            longPressJob?.cancel()
+                            longPressJob = null
                             change.consume()
                             if (change.uptimeMillis - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis) {
                                 if (second) doubleTap() else {
@@ -258,6 +307,8 @@ private fun VideoGestures(
                         }
                     }
                 } finally {
+                    longPressJob?.cancel()
+                    if (drag == Drag.LONG_PRESS_SPEED) setBoost(null)
                     if (drag == Drag.SEEK) progress.previewMs = null
                     onHud(null)
                 }
@@ -297,7 +348,8 @@ private class MusicVolume(private val audio: AudioManager?) {
 @Composable
 private fun FullscreenBar(
     title: String, labels: List<String>, selected: Int, expanded: Boolean, setExpanded: (Boolean) -> Unit,
-    onSelect: (Int) -> Unit, onNextEpisode: (() -> Unit)?, onExit: () -> Unit, modifier: Modifier
+    onSelect: (Int) -> Unit, selectedSpeed: Float, speedExpanded: Boolean, setSpeedExpanded: (Boolean) -> Unit,
+    onSelectSpeed: (Float) -> Unit, onNextEpisode: (() -> Unit)?, onExit: () -> Unit, modifier: Modifier
 ) {
     Row(
         modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color(0xD9000000), Color.Transparent)))
@@ -311,6 +363,27 @@ private fun FullscreenBar(
             title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
             color = Color.White, style = MaterialTheme.typography.titleMedium
         )
+        Box {
+            val speedLabel = if (selectedSpeed == 1.0f) "倍速" else formatPlaybackSpeed(selectedSpeed)
+            TextButton(
+                onClick = { setSpeedExpanded(true) },
+                modifier = Modifier.heightIn(min = 48.dp).semantics {
+                    contentDescription = "播放倍速，当前 ${formatPlaybackSpeed(selectedSpeed)}"
+                }
+            ) {
+                Text(speedLabel, color = Color.White)
+                Icon(QuarkIcons.Down, null, Modifier.size(18.dp), tint = Color.White)
+            }
+            SpeedDropdownMenu(
+                expanded = speedExpanded,
+                selectedSpeed = selectedSpeed,
+                onDismiss = { setSpeedExpanded(false) },
+                onSelect = {
+                    setSpeedExpanded(false)
+                    onSelectSpeed(it)
+                }
+            )
+        }
         if (labels.isNotEmpty()) {
             Box {
                 TextButton(
@@ -341,6 +414,28 @@ private fun FullscreenBar(
             IconButton(onClick = onNextEpisode, modifier = Modifier.size(48.dp)) {
                 Icon(QuarkIcons.Next, "下一集", tint = Color.White)
             }
+        }
+    }
+}
+
+@Composable
+internal fun SpeedDropdownMenu(
+    expanded: Boolean,
+    selectedSpeed: Float,
+    onDismiss: () -> Unit,
+    onSelect: (Float) -> Unit
+) {
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        SPEED_OPTIONS.forEach { option ->
+            val current = option == selectedSpeed
+            DropdownMenuItem(
+                text = { Text(formatPlaybackSpeed(option)) },
+                modifier = Modifier.semantics { selected = current },
+                trailingIcon = if (current) {
+                    { Icon(QuarkIcons.Check, null, Modifier.size(18.dp)) }
+                } else null,
+                onClick = { onSelect(option) }
+            )
         }
     }
 }
