@@ -218,7 +218,7 @@
   .\gradlew.bat --no-daemon :app:testDebugUnitTest --tests "com.quarkmedia.player.PrefetchAndPlaybackTest"
   ```
 
-### Step 10：在 1B 调试模型与浏览/播放壳中接入核心层全链路
+### [x] Step 10：在 1B 调试模型与浏览/播放壳中接入核心层全链路
 - **任务目标**：将 Step 5–9 的 Room 账号隔离、加密会话持久化/恢复、`SourceResolver`、`EpisodeParser`、`PlaybackCoordinator` 接入调试层，并在调试播放界面支持全屏重绑、亮度 `-1f` 恢复与 1B 矩阵验收。
 - **执行方标记**：`[派发Astra]`
 - **允许改动的文件白名单**：
