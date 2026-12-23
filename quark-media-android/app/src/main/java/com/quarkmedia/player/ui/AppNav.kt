@@ -3,7 +3,6 @@ package com.quarkmedia.player.ui
 import android.app.Application
 import android.os.Bundle
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
@@ -22,6 +21,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.util.UnstableApi
@@ -82,6 +83,10 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
     val tmdbClient by lazy { TmdbClient(secretVault) }
     val syncManager by lazy { LibrarySyncManager(accountStore, tmdbClient) }
     val playbackSession = PlaybackSession(app)
+    // Retain the active detail through rotation, but never cache a closed player per film.
+    internal val detailOwner = object : ViewModelStoreOwner {
+        override val viewModelStore = ViewModelStore()
+    }
 
     private val activeDrive = MutableStateFlow<QuarkDrive?>(null)
     private val guest = MutableStateFlow(false)
@@ -230,6 +235,7 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
             // A failed progress write must not leave the player or account active.
         } finally {
             coordinator = null
+            detailOwner.viewModelStore.clear()
             playbackSession.stop()
         }
         accountStore.deactivate()
@@ -333,7 +339,7 @@ private val navigationSaver = Saver<Navigation, Bundle>(
             "settings" -> AppRoute.Settings
             "detail" -> with(saved) {
                 val fid = getString("fid")?.takeIf { it.isNotBlank() } ?: return@with null
-                val dir = getString("dirFid")?.takeIf { it.isNotBlank() } ?: return@with null
+                val dir = getString("dirFid") ?: return@with null
                 val title = getString("title") ?: return@with null
                 val raw = getString("rawName") ?: return@with null
                 val folder = getBoolean("folder")
@@ -358,11 +364,10 @@ fun AppNavHost(
     library: @Composable (
         model: AppSessionViewModel, mediaType: String, openSettings: () -> Unit, openDetail: (AppRoute.Detail) -> Unit
     ) -> Unit = { session, type, settings, detail ->
-        val guest by session.guestSession.collectAsStateWithLifecycle()
-        LibraryPlaceholder(type, guest, settings, detail)
+        LibraryScreen(session, type, settings, detail)
     },
     detail: @Composable (model: AppSessionViewModel, route: AppRoute.Detail, goBack: () -> Unit) -> Unit =
-        { _, route, back -> DetailPlaceholder(route, back) }
+        { session, route, back -> DetailScreen(session, route, back) }
 ) {
     val startup by model.startupState.collectAsStateWithLifecycle()
     // Keep the pending route through restoration and retries, but never across a new login.
@@ -388,9 +393,9 @@ fun AppNavHost(
             LoginScreen(model)
         }
         AppRoute.Settings -> SettingsScreen(model, onBack = back)
-        is AppRoute.Detail -> {
-            BackHandler(onBack = back)
-            detail(model, route, back)
+        is AppRoute.Detail -> detail(model, route) {
+            model.detailOwner.viewModelStore.clear()
+            back()
         }
         AppRoute.TvLibrary, AppRoute.MovieLibrary -> Scaffold(
             contentWindowInsets = QuarkInsets.TopBar,
@@ -431,48 +436,14 @@ private fun LibraryTabs(tab: String, select: (String) -> Unit) {
 }
 
 @Composable
-private fun CenteredPage(
-    insets: WindowInsets = QuarkInsets.SafeDrawing,
-    content: @Composable ColumnScope.() -> Unit
-) {
+private fun CenteredPage(content: @Composable ColumnScope.() -> Unit) {
     Surface(Modifier.fillMaxSize(), color = QuarkTheme.palette.paper) {
         Column(
-            Modifier.windowInsetsPadding(insets)
+            Modifier.windowInsetsPadding(QuarkInsets.SafeDrawing)
                 .verticalScroll(rememberScrollState()).padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
             content = content
         )
-    }
-}
-
-@Composable
-private fun LibraryPlaceholder(
-    type: String, guest: Boolean, openSettings: () -> Unit, openDetail: (AppRoute.Detail) -> Unit
-) {
-    val tv = type == MediaType.TV
-    val label = if (tv) "剧集" else "电影"
-    CenteredPage(QuarkInsets.Zero) {
-        Text("${label}片库", style = MaterialTheme.typography.headlineMedium)
-        if (guest) Text("临时游客会话，观看记录不会保存", color = QuarkTheme.palette.sub)
-        Button(onClick = {
-            val title = "示例$label"
-            openDetail(if (tv) AppRoute.TvDetail("demo-tv", title, title, true, "0")
-                else AppRoute.MovieDetail("demo-movie", title, title, false, "0"))
-        }) { Text("查看示例详情") }
-        TextButton(onClick = openSettings) {
-            Icon(QuarkIcons.Gear, null)
-            Spacer(Modifier.width(8.dp))
-            Text("设置")
-        }
-    }
-}
-
-@Composable
-private fun DetailPlaceholder(route: AppRoute.Detail, goBack: () -> Unit) {
-    CenteredPage {
-        Text(if (route is AppRoute.TvDetail) "剧集详情" else "电影详情", style = MaterialTheme.typography.titleLarge)
-        Text(route.title, textAlign = TextAlign.Center)
-        Button(onClick = goBack) { Text("返回片库") }
     }
 }

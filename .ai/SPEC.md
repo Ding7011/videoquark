@@ -353,7 +353,7 @@
   .\gradlew.bat --no-daemon :app:compileDebugKotlin :app:testDebugUnitTest
   ```
 
-### Step 17：实现正式剧集/电影详情页并完成六页正式导航全量接线
+### [x] Step 17：实现正式剧集/电影详情页并完成六页正式导航全量接线
 - **任务目标**：完成对照 `tv-info.vue` / `movie-info.vue` / `DetailView.vue` 的正式详情与播放页面，并将片库页与详情页全部接入 `AppNav.kt`，打通六页完整端到端导航与阶段 2 真机验收闭环。
 - **执行方标记**：`[派发Astra]`
 - **允许改动的文件白名单**：
