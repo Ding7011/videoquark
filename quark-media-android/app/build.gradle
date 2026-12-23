@@ -3,6 +3,29 @@ apply plugin: 'org.jetbrains.kotlin.android'
 apply plugin: 'org.jetbrains.kotlin.plugin.compose'
 apply plugin: 'com.google.devtools.ksp'
 
+def releaseSigningProps = new Properties()
+def signingFilePath = findProperty('QUARK_SIGNING_FILE') ?: System.getenv('QUARK_SIGNING_FILE')
+def signingFile = signingFilePath ? file(signingFilePath)
+    : new File(new File(System.getProperty('user.home'), '.quark-signing'), 'signing.properties')
+if (signingFile.isFile()) {
+    signingFile.withInputStream { releaseSigningProps.load(it) }
+}
+
+def releaseStorePath = System.getenv('QUARK_KEYSTORE_PATH') ?: releaseSigningProps.getProperty('storeFile')
+def releaseStorePass = System.getenv('QUARK_KEYSTORE_PASSWORD') ?: releaseSigningProps.getProperty('storePassword')
+def releaseKeyAlias = System.getenv('QUARK_KEY_ALIAS') ?: releaseSigningProps.getProperty('keyAlias')
+def releaseKeyPass = System.getenv('QUARK_KEY_PASSWORD') ?: releaseSigningProps.getProperty('keyPassword')
+
+def releaseKeystoreFile = releaseStorePath ? file(releaseStorePath) : null
+if (releaseKeystoreFile != null) {
+    def repoRoot = rootProject.projectDir.parentFile ?: rootProject.projectDir
+    if (releaseKeystoreFile.canonicalPath.startsWith(repoRoot.canonicalPath)) {
+        throw new GradleException('Release keystore must live outside the repository directory.')
+    }
+}
+def hasReleaseSigning = releaseKeystoreFile != null && releaseKeystoreFile.isFile() &&
+    releaseStorePass?.trim() && releaseKeyAlias?.trim() && releaseKeyPass?.trim()
+
 android {
     namespace 'com.quarkmedia.player'
     compileSdk {
@@ -11,20 +34,32 @@ android {
         }
     }
     defaultConfig {
-        // 仅调试包供 1A 验证，发布身份在阶段 2 结束前确定。
-        applicationId 'com.quarkmedia.player'
+        applicationId 'com.quarkmedia.player.next'
         minSdk 26
         targetSdk 36
-        versionCode 1
-        versionName '2.0.0-1a'
+        versionCode 200
+        versionName '2.0.0'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    }
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile releaseKeystoreFile
+                storePassword releaseStorePass
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPass
+            }
+        }
     }
     buildTypes {
         debug {
             applicationIdSuffix '.dev'
         }
         release {
-            applicationIdSuffix '.next'
+            minifyEnabled false
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
         }
     }
     buildFeatures {

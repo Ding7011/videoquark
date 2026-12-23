@@ -378,7 +378,7 @@
 
 ## 阶段 D：发布身份锁定、消除双入口冲突与 Release 验签交付
 
-### Step 18：锁定正式发布身份、外部签名配置、同步清理 Debug 双 LAUNCHER 与 Release APK 验签
+### [x] Step 18：锁定正式发布身份、外部签名配置、同步清理 Debug 双 LAUNCHER 与 Release APK 验签
 - **任务目标**：完成 `Kotlin原生重写方案.md` 第 8 节的发布准备——正式将 `AppActivity` 设为 `main` 唯一 LAUNCHER 并同步调整 `debug/AndroidManifest.xml` 防止产生双桌面图标，锁定正式 `applicationId` 与版本号（规划 `com.quarkmedia.player.next`、`2.0.0 (200)`），接入项目外安全签名配置，并补齐干净构建与并装/升级交付说明。
 - **执行方标记**：`[Neon自改]`
 - **允许改动的文件白名单**：
