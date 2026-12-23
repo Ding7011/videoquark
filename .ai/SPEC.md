@@ -278,7 +278,7 @@
   .\gradlew.bat --no-daemon :app:compileDebugKotlin :app:testDebugUnitTest
   ```
 
-### Step 13：实现片库增量同步协调器与 TMDB 元数据适配层
+### [x] Step 13：实现片库增量同步协调器与 TMDB 元数据适配层
 - **任务目标**：实现“缓存先显、后台增量同步、严格校验后末页事务清理”的片库同步协调器，以及通过 `SecretVault` 受限接口读取令牌、并发上限 3、24 小时无匹配冷却与故障隔离的 TMDB 适配层。
 - **执行方标记**：`[派发Astra]`
 - **允许改动的文件白名单**：
