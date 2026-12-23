@@ -298,7 +298,7 @@
   .\gradlew.bat --no-daemon :app:testDebugUnitTest --tests "com.quarkmedia.player.TmdbAndSyncTest"
   ```
 
-### Step 14：建立可运行的正式调试入口、导航壳与登录页、设置页
+### [x] Step 14：建立可运行的正式调试入口、导航壳与登录页、设置页
 - **任务目标**：在 `main` 源集搭建可立即编译运行的正式单 Activity 导航宿主（先接通真实登录页、设置页与双 Tab 槽位，避免前置依赖尚未实现的片库/详情页），完成对照 `login.vue` 与 `settings.vue` 的正式 Compose 页面。
 - **执行方标记**：`[派发Astra]`
 - **允许改动的文件白名单**：
