@@ -1,0 +1,345 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 1,
+    "identityHash": "dd1f9eb94911adc0e9013a5c4bafad16",
+    "entities": [
+      {
+        "tableName": "account_prefs",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`accountId` TEXT NOT NULL, `tvDirName` TEXT NOT NULL, `movieDirName` TEXT NOT NULL, `tvDirFid` TEXT, `movieDirFid` TEXT, PRIMARY KEY(`accountId`))",
+        "fields": [
+          {
+            "fieldPath": "accountId",
+            "columnName": "accountId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "tvDirName",
+            "columnName": "tvDirName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "movieDirName",
+            "columnName": "movieDirName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "tvDirFid",
+            "columnName": "tvDirFid",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "movieDirFid",
+            "columnName": "movieDirFid",
+            "affinity": "TEXT"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "accountId"
+          ]
+        }
+      },
+      {
+        "tableName": "sync_meta",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`accountId` TEXT NOT NULL, `mediaType` TEXT NOT NULL, `dirFid` TEXT NOT NULL, `latestSyncBatchId` INTEGER NOT NULL, `lastSyncedAt` INTEGER NOT NULL, `lastReachEnd` INTEGER NOT NULL, PRIMARY KEY(`accountId`, `mediaType`, `dirFid`))",
+        "fields": [
+          {
+            "fieldPath": "accountId",
+            "columnName": "accountId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "mediaType",
+            "columnName": "mediaType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dirFid",
+            "columnName": "dirFid",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "latestSyncBatchId",
+            "columnName": "latestSyncBatchId",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastSyncedAt",
+            "columnName": "lastSyncedAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastReachEnd",
+            "columnName": "lastReachEnd",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "accountId",
+            "mediaType",
+            "dirFid"
+          ]
+        }
+      },
+      {
+        "tableName": "library_items",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`accountId` TEXT NOT NULL, `mediaType` TEXT NOT NULL, `dirFid` TEXT NOT NULL, `fid` TEXT NOT NULL, `title` TEXT NOT NULL, `rawName` TEXT NOT NULL, `folder` INTEGER NOT NULL, `fileType` INTEGER NOT NULL, `sizeBytes` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `actualEpisodeCount` INTEGER, `syncBatchId` INTEGER NOT NULL, `tmdbId` TEXT, `seasonNumber` INTEGER NOT NULL, `posterUrl` TEXT, `year` TEXT, `rating` TEXT, `overview` TEXT, `tmdbMatched` INTEGER NOT NULL, `tmdbCheckedAt` INTEGER NOT NULL, `sourceNameHash` TEXT NOT NULL, PRIMARY KEY(`accountId`, `mediaType`, `dirFid`, `fid`))",
+        "fields": [
+          {
+            "fieldPath": "accountId",
+            "columnName": "accountId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "mediaType",
+            "columnName": "mediaType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dirFid",
+            "columnName": "dirFid",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "fid",
+            "columnName": "fid",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "title",
+            "columnName": "title",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "rawName",
+            "columnName": "rawName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "folder",
+            "columnName": "folder",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "fileType",
+            "columnName": "fileType",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sizeBytes",
+            "columnName": "sizeBytes",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAt",
+            "columnName": "updatedAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "actualEpisodeCount",
+            "columnName": "actualEpisodeCount",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "syncBatchId",
+            "columnName": "syncBatchId",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "tmdbId",
+            "columnName": "tmdbId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "seasonNumber",
+            "columnName": "seasonNumber",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "posterUrl",
+            "columnName": "posterUrl",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "year",
+            "columnName": "year",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "rating",
+            "columnName": "rating",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "overview",
+            "columnName": "overview",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "tmdbMatched",
+            "columnName": "tmdbMatched",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "tmdbCheckedAt",
+            "columnName": "tmdbCheckedAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceNameHash",
+            "columnName": "sourceNameHash",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "accountId",
+            "mediaType",
+            "dirFid",
+            "fid"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_library_items_accountId_mediaType_dirFid_updatedAt_fid",
+            "unique": false,
+            "columnNames": [
+              "accountId",
+              "mediaType",
+              "dirFid",
+              "updatedAt",
+              "fid"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_library_items_accountId_mediaType_dirFid_updatedAt_fid` ON `${TABLE_NAME}` (`accountId`, `mediaType`, `dirFid`, `updatedAt`, `fid`)"
+          },
+          {
+            "name": "index_library_items_accountId_mediaType_title",
+            "unique": false,
+            "columnNames": [
+              "accountId",
+              "mediaType",
+              "title"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_library_items_accountId_mediaType_title` ON `${TABLE_NAME}` (`accountId`, `mediaType`, `title`)"
+          }
+        ]
+      },
+      {
+        "tableName": "watch_progress",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`accountId` TEXT NOT NULL, `mediaType` TEXT NOT NULL, `containerFid` TEXT NOT NULL, `fileFid` TEXT NOT NULL, `positionMs` INTEGER NOT NULL, `durationMs` INTEGER NOT NULL, `completed` INTEGER NOT NULL, `preferredQuality` TEXT, `lastWatchedAt` INTEGER NOT NULL, PRIMARY KEY(`accountId`, `mediaType`, `containerFid`, `fileFid`))",
+        "fields": [
+          {
+            "fieldPath": "accountId",
+            "columnName": "accountId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "mediaType",
+            "columnName": "mediaType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "containerFid",
+            "columnName": "containerFid",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "fileFid",
+            "columnName": "fileFid",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "positionMs",
+            "columnName": "positionMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "durationMs",
+            "columnName": "durationMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "completed",
+            "columnName": "completed",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "preferredQuality",
+            "columnName": "preferredQuality",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "lastWatchedAt",
+            "columnName": "lastWatchedAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "accountId",
+            "mediaType",
+            "containerFid",
+            "fileFid"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_watch_progress_accountId_mediaType_lastWatchedAt",
+            "unique": false,
+            "columnNames": [
+              "accountId",
+              "mediaType",
+              "lastWatchedAt"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_watch_progress_accountId_mediaType_lastWatchedAt` ON `${TABLE_NAME}` (`accountId`, `mediaType`, `lastWatchedAt`)"
+          }
+        ]
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'dd1f9eb94911adc0e9013a5c4bafad16')"
+    ]
+  }
+}
