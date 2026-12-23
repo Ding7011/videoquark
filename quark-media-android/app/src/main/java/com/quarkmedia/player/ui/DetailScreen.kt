@@ -39,6 +39,7 @@ import androidx.media3.common.util.UnstableApi
 import coil.compose.AsyncImage
 import com.quarkmedia.player.data.tmdb.TmdbCastMember
 import com.quarkmedia.player.data.tmdb.TmdbDetail
+import com.quarkmedia.player.data.tmdb.TmdbNameParser
 import com.quarkmedia.player.domain.Entry
 import com.quarkmedia.player.domain.ResolvedSource
 import com.quarkmedia.player.player.CoordinatorState
@@ -168,8 +169,9 @@ private fun MediaHeader(fid: String, info: TmdbDetail, wide: Boolean) {
         horizontalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         val posterShape = RoundedCornerShape(10.dp)
+        val posterModel = remember(info.posterUrl) { TmdbNameParser.resolveImageUrl(info.posterUrl) }
         AsyncImage(
-            model = info.posterUrl, contentDescription = null, contentScale = ContentScale.Crop,
+            model = posterModel, contentDescription = null, contentScale = ContentScale.Crop,
             modifier = Modifier.size(66.dp, 94.dp).clip(posterShape)
                 .border(0.5.dp, palette.posterBorder, posterShape),
             placeholder = fallback, error = fallback, fallback = fallback
@@ -414,8 +416,9 @@ private fun CastRow(cast: List<TmdbCastMember>) {
                     val initial = actor.name.ifEmpty { "?" }.let { it.substring(0, it.offsetByCodePoints(0, 1)) }
                     Text(initial, Modifier.clearAndSetSemantics {}, color = palette.brand,
                         style = MaterialTheme.typography.titleLarge)
-                    if (!actor.profileUrl.isNullOrBlank()) {
-                        AsyncImage(model = actor.profileUrl, contentDescription = null,
+                    val profileModel = remember(actor.profileUrl) { TmdbNameParser.resolveImageUrl(actor.profileUrl) }
+                    if (!profileModel.isNullOrBlank()) {
+                        AsyncImage(model = profileModel, contentDescription = null,
                             modifier = Modifier.matchParentSize(), contentScale = ContentScale.Crop)
                     }
                 }

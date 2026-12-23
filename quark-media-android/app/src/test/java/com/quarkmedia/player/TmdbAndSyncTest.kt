@@ -87,6 +87,13 @@ class TmdbAndSyncTest {
             assertNull(TmdbNameParser.imageUrl(path))
         }
         assertNull(TmdbNameParser.imageUrl("/a.jpg", "../evil"))
+        assertEquals("https://proxy.example.com/t/p/w500/a.jpg",
+            TmdbNameParser.resolveImageUrl(image, "proxy.example.com"))
+        assertEquals("https://proxy.example.com/t/p/w500/a.jpg",
+            TmdbNameParser.resolveImageUrl(image, "https://proxy.example.com/"))
+        assertEquals(image, TmdbNameParser.resolveImageUrl(image, "image.tmdb.org"))
+        assertEquals(image, TmdbNameParser.resolveImageUrl(image, "bad host/path"))
+        assertNull(TmdbNameParser.resolveImageUrl("https://evil.example/t/p/w500/a.jpg", "proxy.example.com"))
         var reads = 0
         val client = TmdbClient(TmdbTokenSource { reads++; it("fixture") }, TmdbTransport { fail(); empty })
         for (url in listOf("http://api.tmdb.org/3/search/movie", "https://api.tmdb.org.evil/3/movie",

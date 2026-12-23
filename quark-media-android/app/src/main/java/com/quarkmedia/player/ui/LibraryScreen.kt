@@ -306,8 +306,9 @@ private fun LibraryItemEntity.detail(): AppRoute.Detail = if (mediaType == Media
 @Composable
 private fun Poster(item: LibraryItemEntity, modifier: Modifier) {
     val fallback = painterResource(FallbackPosters.forFid(item.fid))
+    val imageModel = remember(item.posterUrl) { TmdbNameParser.resolveImageUrl(item.posterUrl) }
     AsyncImage(
-        model = item.posterUrl,
+        model = imageModel,
         contentDescription = null,
         modifier = modifier.aspectRatio(2f / 3f).clip(posterShape)
             .border(0.5.dp, QuarkTheme.palette.posterBorder, posterShape),

@@ -30,6 +30,14 @@ if (!defaultTmdbToken) {
     }
 }
 def escapedTmdbToken = defaultTmdbToken.replace('\\', '\\\\').replace('"', '\\"')
+def rawTmdbImageHost = (findProperty('QUARK_TMDB_IMAGE_HOST')
+    ?: System.getenv('QUARK_TMDB_IMAGE_HOST')
+    ?: releaseSigningProps.getProperty('tmdbImageHost')
+    ?: 'image.tmdb.org').toString().trim()
+    .replaceFirst(/^https?:\/\//, '')
+    .replaceFirst(/\/.*$/, '')
+def tmdbImageHost = rawTmdbImageHost ?: 'image.tmdb.org'
+def escapedTmdbImageHost = tmdbImageHost.replace('\\', '\\\\').replace('"', '\\"')
 
 def releaseKeystoreFile = releaseStorePath ? file(releaseStorePath) : null
 if (releaseKeystoreFile != null) {
@@ -55,6 +63,7 @@ android {
         versionCode 200
         versionName '2.0.0'
         buildConfigField 'String', 'DEFAULT_TMDB_TOKEN', "\"${escapedTmdbToken}\""
+        buildConfigField 'String', 'TMDB_IMAGE_HOST', "\"${escapedTmdbImageHost}\""
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
     signingConfigs {

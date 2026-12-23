@@ -1,5 +1,6 @@
 package com.quarkmedia.player.data.tmdb
 
+import com.quarkmedia.player.BuildConfig
 import com.quarkmedia.player.data.local.MediaType
 import com.quarkmedia.player.data.local.SecretVault
 import java.io.IOException
@@ -72,6 +73,15 @@ object TmdbNameParser {
     private val yearSuffix = Regex("""[一-龥a-zA-Z]((?:19|20)\d{2})$""")
     private val titleText = Regex("""[a-zA-Z0-9_一-龥]""")
     private val sizePattern = Regex("""original|[wh][1-9][0-9]*""")
+    private val hostPattern = Regex("""[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+""")
+    private val defaultImageHost: String = BuildConfig.TMDB_IMAGE_HOST
+        .trim()
+        .removePrefix("https://")
+        .removePrefix("http://")
+        .substringBefore('/')
+        .lowercase(Locale.ROOT)
+        .takeIf { hostPattern.matches(it) }
+        ?: "image.tmdb.org"
 
     fun parseLibraryTitle(rawName: String): ParsedLibraryTitle {
         val title = rawName.trim().replace(videoExt, "").trim()
@@ -132,6 +142,22 @@ object TmdbNameParser {
         }
         if (!path.startsWith('/') || uri.rawQuery != null || !sizePattern.matches(size)) return null
         return "https://image.tmdb.org/t/p/$size$path"
+    }
+
+    /**
+     * Rewrites canonical `https://image.tmdb.org/t/p/...` URLs to the configured image proxy host
+     * at display time so Room always stores canonical URLs while cached items adapt immediately.
+     */
+    fun resolveImageUrl(url: String?, host: String = defaultImageHost): String? {
+        val canonical = imageUrl(url) ?: return null
+        val targetHost = host.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore('/')
+            .lowercase(Locale.ROOT)
+        if (targetHost == "image.tmdb.org" || !hostPattern.matches(targetHost)) return canonical
+        if (!canonical.startsWith("https://image.tmdb.org/t/p/")) return canonical
+        return "https://$targetHost" + canonical.removePrefix("https://image.tmdb.org")
     }
 }
 
