@@ -317,7 +317,7 @@
   .\gradlew.bat --no-daemon :app:compileDebugKotlin :app:testDebugUnitTest
   ```
 
-### Step 15：实现正式剧集与电影双片库页
+### [x] Step 15：实现正式剧集与电影双片库页
 - **任务目标**：完成对照 `index.vue` / `movies.vue` / `LibraryView.vue` 的正式片库页面，落地“缓存先显、不因点击置顶、网格按网盘更新时间倒序 + `fid` 稳定排序、后台新条目温和提示、本账号全量搜索”。
 - **执行方标记**：`[派发Astra]`
 - **允许改动的文件白名单**：

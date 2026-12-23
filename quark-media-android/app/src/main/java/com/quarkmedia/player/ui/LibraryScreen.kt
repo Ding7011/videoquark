@@ -1,0 +1,421 @@
+package com.quarkmedia.player.ui
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.media3.common.util.UnstableApi
+import coil.compose.AsyncImage
+import com.quarkmedia.player.data.local.LibraryItemEntity
+import com.quarkmedia.player.data.local.MediaType
+import com.quarkmedia.player.data.local.WatchProgressEntity
+import com.quarkmedia.player.data.tmdb.TmdbNameParser
+import com.quarkmedia.player.domain.Issue
+import com.quarkmedia.player.ui.theme.*
+import java.util.Locale
+
+private const val RESUME_KEY = 0
+private val posterShape = RoundedCornerShape(15.dp)
+private val polite = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+
+@UnstableApi
+@Composable
+fun LibraryScreen(
+    sessionModel: AppSessionViewModel,
+    mediaType: String,
+    openSettings: () -> Unit,
+    openDetail: (AppRoute.Detail) -> Unit
+) {
+    val model = viewModel<LibraryViewModel>(
+        key = "library_$mediaType",
+        factory = remember(sessionModel, mediaType) {
+            viewModelFactory { initializer { LibraryViewModel(sessionModel, mediaType) } }
+        }
+    )
+    val session by sessionModel.sessionScope.collectAsStateWithLifecycle()
+    val state by key(model) { model.uiState.collectAsStateWithLifecycle() }
+    val keyword by key(model) { model.keyword.collectAsStateWithLifecycle() }
+    LaunchedEffect(model) { model.onShown() }
+    if (state.generation != session?.generation) return
+
+    val label = if (mediaType == MediaType.TV) "剧集" else "电影"
+    val grid = key(model, state.position) { rememberLibraryGrid(model, state) }
+    val refresh: () -> Unit = {
+        if (state.pendingNewCount > 0) grid.requestScrollToItem(0)
+        model.refresh()
+    }
+    val clear = { model.changeKeyword("") }
+    val palette = QuarkTheme.palette
+    BoxWithConstraints(Modifier.fillMaxSize().background(palette.paper), contentAlignment = Alignment.TopCenter) {
+        val wide = maxWidth >= 600.dp
+        val padding = QuarkSpacing.horizontalPadding(maxWidth)
+        val headerLimit = maxHeight * 0.65f
+        Column(Modifier.widthIn(max = 1140.dp).fillMaxSize().padding(horizontal = padding)) {
+            // In a short split-screen window the controls can scroll without hiding the whole grid.
+            Column(Modifier.heightIn(max = headerLimit).verticalScroll(rememberScrollState())) {
+                LibraryHeader(label, state, keyword, model::changeKeyword, refresh, openSettings)
+                if (state.guest) {
+                    Text("临时游客会话，仅浏览目录首页，观看记录不会保存",
+                        polite.padding(bottom = 10.dp), color = palette.sub, style = MaterialTheme.typography.bodyMedium)
+                }
+                if (state.hasCache && state.issue != null) {
+                    when (state.issue) {
+                        Issue.SESSION -> LibraryNotice("登录已失效，请重新扫码", "重新登录", sessionModel::logout)
+                        Issue.MISSING -> LibraryNotice("未找到「${state.folderName}」", "设置", openSettings)
+                        else -> LibraryNotice("暂时无法刷新，正在显示缓存", "重试", refresh)
+                    }
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = if (wide) 156.dp else 112.dp),
+                    state = grid,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(top = 5.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (wide) 26.dp else 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (wide) 20.dp else 15.dp)
+                ) {
+                    val recent = state.recent
+                    val progress = state.progress
+                    if (keyword.isBlank() && recent != null && progress != null) {
+                        item(key = RESUME_KEY, span = { GridItemSpan(maxLineSpan) }) {
+                            ContinueWatching(recent, progress) { openDetail(recent.detail()) }
+                        }
+                    }
+                    when {
+                        state.items.isNotEmpty() -> {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(if (keyword.isBlank()) "全部$label" else "搜索结果",
+                                        Modifier.weight(1f).semantics { heading() },
+                                        style = MaterialTheme.typography.titleLarge, color = palette.ink)
+                                    Text("${state.items.size} 部", color = palette.sub,
+                                        style = MaterialTheme.typography.bodyMedium)
+                                }
+                            }
+                            items(state.items, key = { it.fid }) { item ->
+                                LibraryCard(item) { openDetail(item.detail()) }
+                            }
+                        }
+                        state.searching || (state.loading && !state.hasCache) ->
+                            items(6) { index -> SkeletonPoster(index == 0) }
+                        else -> item(span = { GridItemSpan(maxLineSpan) }) {
+                            LibraryEmpty(state, label, keyword.isNotBlank(), refresh, clear,
+                                openSettings, sessionModel::logout)
+                        }
+                    }
+                }
+                // Overlay the notice so its arrival cannot move the user's current row.
+                if (state.pendingNewCount > 0) {
+                    Surface(shape = RoundedCornerShape(QuarkSpacing.CardRadius),
+                        color = palette.tint, shadowElevation = 3.dp) {
+                        LibraryNotice("发现 ${state.pendingNewCount} 部新$label", "刷新展示") {
+                            grid.requestScrollToItem(0)
+                            model.applyPending()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@UnstableApi
+@Composable
+private fun rememberLibraryGrid(model: LibraryViewModel, state: LibraryUiState): LazyGridState {
+    val position = state.position
+    // Detail and tab navigation remove this composition. A new resume card may shift indices.
+    val initialIndex = remember(position) {
+        val card = position.firstFid?.let { fid -> state.items.indexOfFirst { it.fid == fid } } ?: -1
+        if (card < 0) position.index else card + if (state.recent == null) 1 else 2
+    }
+    val grid = rememberLazyGridState(initialIndex, position.offset)
+    val resumeFid by rememberUpdatedState(state.recent?.fid)
+    DisposableEffect(grid) {
+        onDispose {
+            position.index = grid.firstVisibleItemIndex
+            position.offset = grid.firstVisibleItemScrollOffset
+            position.firstFid = grid.layoutInfo.visibleItemsInfo.firstOrNull { it.index == position.index }?.key as? String
+        }
+    }
+    LaunchedEffect(grid) {
+        snapshotFlow {
+            val away = grid.firstVisibleItemIndex > 0 || grid.firstVisibleItemScrollOffset > 0
+            val visible = grid.layoutInfo.visibleItemsInfo.mapNotNull {
+                if (it.key == RESUME_KEY) resumeFid else it.key as? String
+            }
+            away to visible
+        }.collect { (away, fids) ->
+            if (model.uiState.value.position === position) {
+                model.onScrollChanged(away)
+                model.updateVisibleFids(fids)
+            }
+        }
+    }
+    return grid
+}
+
+@Composable
+private fun LibraryHeader(
+    label: String, state: LibraryUiState, keyword: String, changeKeyword: (String) -> Unit,
+    refresh: () -> Unit, openSettings: () -> Unit
+) {
+    val palette = QuarkTheme.palette
+    val focus = LocalFocusManager.current
+    val touch = Modifier.size(QuarkSpacing.MinTouchTarget)
+    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+            Text(label, Modifier.semantics { heading() }, fontSize = 32.sp, lineHeight = 40.sp,
+                fontWeight = FontWeight.ExtraBold, color = palette.ink)
+            Canvas(Modifier.padding(start = 10.dp).size(22.dp, 20.dp)) {
+                val stroke = 5.dp.toPx()
+                drawLine(palette.rose, Offset(3.dp.toPx(), size.height), Offset(10.dp.toPx(), 0f),
+                    stroke, StrokeCap.Round)
+                drawLine(palette.brand, Offset(12.dp.toPx(), size.height), Offset(19.dp.toPx(), 0f),
+                    stroke, StrokeCap.Round)
+            }
+        }
+        IconButton(onClick = refresh, enabled = !state.loading && state.issue != Issue.SESSION,
+            modifier = touch.semantics { contentDescription = "刷新片库" }) {
+            if (state.loading) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+            else Icon(QuarkIcons.Refresh, null, tint = palette.ink)
+        }
+        IconButton(onClick = openSettings, modifier = touch) {
+            Icon(QuarkIcons.Gear, "设置", tint = palette.ink)
+        }
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(bottom = 12.dp).background(palette.well, RoundedCornerShape(16.dp))
+            .padding(start = 15.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(QuarkIcons.Search, null, Modifier.size(21.dp), tint = palette.sub)
+        val hint = "搜索$label"
+        BasicTextField(
+            value = keyword,
+            onValueChange = changeKeyword,
+            modifier = Modifier.weight(1f).padding(horizontal = 10.dp).heightIn(min = 48.dp)
+                .semantics { contentDescription = hint },
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = palette.ink),
+            singleLine = true,
+            cursorBrush = SolidColor(palette.brand),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+            decorationBox = { field ->
+                Box(contentAlignment = Alignment.CenterStart) {
+                    if (keyword.isEmpty()) Text(hint, color = palette.sub, style = MaterialTheme.typography.bodyLarge)
+                    field()
+                }
+            }
+        )
+        if (keyword.isNotEmpty()) {
+            IconButton(onClick = { changeKeyword("") }, modifier = touch) {
+                Icon(QuarkIcons.Clear, "清空搜索", Modifier.size(20.dp), tint = palette.sub)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryNotice(text: String, action: String, onClick: () -> Unit) {
+    Row(polite.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = QuarkTheme.palette.sub)
+        TextButton(onClick = onClick) { Text(action) }
+    }
+}
+
+private fun LibraryItemEntity.detail(): AppRoute.Detail = if (mediaType == MediaType.TV) {
+    AppRoute.TvDetail(fid, title, rawName, folder, dirFid, tmdbId, seasonNumber, posterUrl)
+} else {
+    AppRoute.MovieDetail(fid, title, rawName, folder, dirFid, tmdbId, posterUrl)
+}
+
+@Composable
+private fun Poster(item: LibraryItemEntity, modifier: Modifier) {
+    val fallback = painterResource(FallbackPosters.forFid(item.fid))
+    AsyncImage(
+        model = item.posterUrl,
+        contentDescription = null,
+        modifier = modifier.aspectRatio(2f / 3f).clip(posterShape),
+        contentScale = ContentScale.Crop,
+        placeholder = fallback,
+        error = fallback,
+        fallback = fallback
+    )
+}
+
+@Composable
+private fun ContinueWatching(item: LibraryItemEntity, progress: WatchProgressEntity, open: () -> Unit) {
+    val palette = QuarkTheme.palette
+    Column(verticalArrangement = Arrangement.spacedBy(11.dp)) {
+        Text("继续观看", Modifier.semantics { heading() },
+            style = MaterialTheme.typography.titleLarge, color = palette.ink)
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(palette.card)
+                .clickable(role = Role.Button, onClickLabel = "继续观看", onClick = open).padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Poster(item, Modifier.width(54.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                LibraryTitle(item)
+                val duration = progress.durationMs
+                val elapsed = formatPosition(progress.positionMs)
+                Text(if (duration > 0) "$elapsed / ${formatPosition(duration)}" else elapsed,
+                    style = MaterialTheme.typography.bodyMedium, color = palette.sub)
+                if (duration > 0) {
+                    LinearProgressIndicator(
+                        progress = { (progress.positionMs.toFloat() / duration).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(4.dp),
+                        color = palette.brand, trackColor = palette.well
+                    )
+                }
+            }
+            Box(Modifier.size(40.dp).background(palette.brand, CircleShape), contentAlignment = Alignment.Center) {
+                Icon(QuarkIcons.Play, null, Modifier.size(19.dp), tint = palette.onBrand)
+            }
+        }
+    }
+}
+
+private fun formatPosition(ms: Long): String {
+    val seconds = ms.coerceAtLeast(0) / 1000
+    val time = String.format(Locale.ROOT, "%02d:%02d", seconds / 60 % 60, seconds % 60)
+    return if (seconds < 3600) time else String.format(Locale.ROOT, "%02d:%s", seconds / 3600, time)
+}
+
+@Composable
+private fun LibraryTitle(item: LibraryItemEntity) {
+    Text(item.title.ifBlank { item.rawName }, color = QuarkTheme.palette.ink,
+        style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+}
+
+private val chineseSeason = Regex("""第\s*[零一二三四五六七八九十两0-9]+\s*季""")
+private val numberedSeason = Regex("""(?i)(?<![a-z])s(?:eason)?[ ._-]*(\d{1,3})(?!\d)""")
+
+private fun LibraryItemEntity.subtitle(): String {
+    val season = if (mediaType == MediaType.TV) {
+        seasonNumber.takeIf { it > 1 }
+            ?: chineseSeason.find(rawName)?.let { TmdbNameParser.parseLibraryTitle(it.value).seasonNumber }
+            ?: numberedSeason.find(rawName)?.groupValues?.get(1)?.toIntOrNull()
+    } else null
+    return listOfNotNull(season?.takeIf { it > 0 }?.let { "第 $it 季" }, year?.takeIf { it.isNotBlank() })
+        .joinToString("  ·  ")
+}
+
+@Composable
+private fun LibraryCard(item: LibraryItemEntity, open: () -> Unit) {
+    Column(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "查看详情", onClick = open)) {
+        Box {
+            Poster(item, Modifier.fillMaxWidth())
+            val tv = item.mediaType == MediaType.TV
+            val badge = if (tv) item.actualEpisodeCount?.takeIf { it > 0 }?.let { "$it 集" }
+                else item.rating?.takeIf { it.isNotBlank() }
+            if (badge != null) {
+                Row(
+                    Modifier.align(Alignment.BottomEnd).padding(9.dp)
+                        .background(Color(0xDB0C1124), RoundedCornerShape(7.dp))
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!tv) Icon(QuarkIcons.Star, "评分", Modifier.size(12.dp), tint = Color(0xFFFFDE97))
+                    Text(badge, color = Color.White, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+        Spacer(Modifier.height(9.dp))
+        LibraryTitle(item)
+        val subtitle = remember(item.rawName, item.seasonNumber, item.year, item.mediaType) { item.subtitle() }
+        if (subtitle.isNotEmpty()) {
+            Text(subtitle, Modifier.padding(top = 2.dp), style = MaterialTheme.typography.bodyMedium,
+                color = QuarkTheme.palette.sub)
+        }
+    }
+}
+
+@Composable
+private fun SkeletonPoster(announce: Boolean) {
+    val color = QuarkTheme.palette.rule
+    Column(if (announce) polite.semantics { contentDescription = "正在读取片库" } else Modifier) {
+        Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).background(color, posterShape))
+        Spacer(Modifier.height(10.dp))
+        Box(Modifier.fillMaxWidth(0.7f).height(14.dp).background(color, RoundedCornerShape(6.dp)))
+    }
+}
+
+@Composable
+private fun LibraryEmpty(
+    state: LibraryUiState, label: String, searching: Boolean, refresh: () -> Unit,
+    clear: () -> Unit, openSettings: () -> Unit, login: () -> Unit
+) {
+    val folder = state.folderName
+    when {
+        !state.hasCache && state.issue == Issue.SESSION -> EmptyMessage(QuarkIcons.User,
+            "登录已失效", "请重新扫码登录后查看片库。", "重新登录", login)
+        !state.hasCache && state.issue == Issue.MISSING -> {
+            if (state.guest) EmptyMessage(QuarkIcons.Folder, "找不到「$folder」",
+                "请确认网盘根目录中有这个文件夹。", "重新加载", refresh)
+            else EmptyMessage(QuarkIcons.Folder, "找不到「$folder」",
+                "请确认网盘根目录中有这个文件夹，或在设置里修改目录名。", "修改目录", openSettings)
+        }
+        !state.hasCache && state.issue != null -> EmptyMessage(QuarkIcons.Error, "片库加载失败",
+            "请检查网络连接。如果仍无法读取，请在设置里重新登录。", "重新加载", refresh)
+        searching -> EmptyMessage(QuarkIcons.Search, "没有匹配的$label",
+            if (state.guest) "当前只搜索了已载入的影片。" else "换个关键词，或试试片名中的几个字。", "清空搜索", clear)
+        else -> EmptyMessage(QuarkIcons.Folder, "还没有$label",
+            "把${label}放入网盘的「$folder」目录，再刷新片库。", "刷新片库", refresh)
+    }
+}
+
+@Composable
+private fun EmptyMessage(icon: ImageVector, title: String, note: String, action: String, onClick: () -> Unit) {
+    val palette = QuarkTheme.palette
+    Box(polite.fillMaxWidth().padding(horizontal = 16.dp, vertical = 32.dp), contentAlignment = Alignment.Center) {
+        Column(Modifier.widthIn(max = 380.dp), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Box(Modifier.size(76.dp).background(palette.tint, CircleShape), contentAlignment = Alignment.Center) {
+                Icon(icon, null, Modifier.size(38.dp), tint = palette.brand)
+            }
+            Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge,
+                textAlign = TextAlign.Center, color = palette.ink)
+            Text(note, style = MaterialTheme.typography.bodyLarge, textAlign = TextAlign.Center, color = palette.sub)
+            FilledTonalButton(onClick = onClick, modifier = Modifier.heightIn(min = QuarkSpacing.MinTouchTarget),
+                colors = ButtonDefaults.filledTonalButtonColors(containerColor = palette.tint, contentColor = palette.brand)) {
+                Text(action)
+            }
+        }
+    }
+}
