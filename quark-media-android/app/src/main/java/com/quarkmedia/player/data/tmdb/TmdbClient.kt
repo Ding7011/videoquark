@@ -231,7 +231,7 @@ class TmdbClient internal constructor(
             url.username.isNotEmpty() || url.password.isNotEmpty() || !url.encodedPath.startsWith("/3/")
         ) return null
         return tokenSource.withToken { raw ->
-            val token = raw.trim().replaceFirst(BEARER, "")
+            val token = raw.trim().replaceFirst(BEARER, "").replace(WHITESPACE, "")
             if (token.isBlank()) throw NoToken()
             if (token.any { it !in '!'..'~' }) return@withToken null
             TmdbRequest(url, "Bearer $token")
@@ -363,6 +363,7 @@ class TmdbClient internal constructor(
 
     private companion object {
         val BEARER = Regex("""^Bearer(?:\s+|$)""", RegexOption.IGNORE_CASE)
+        val WHITESPACE = Regex("""\s+""")
         val ID = Regex("[1-9][0-9]*")
     }
 }

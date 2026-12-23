@@ -7,6 +7,7 @@ import android.net.Uri
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import com.quarkmedia.player.BuildConfig
 import com.quarkmedia.player.data.SessionCookieStore
 import com.quarkmedia.player.data.StoredCookie
 import java.io.File
@@ -27,10 +28,13 @@ class SecretVault(context: Context) : SessionCookieStore {
     private val directory = File(context.applicationContext.noBackupFilesDir, "quark_vault")
     private val sessionFile = File(directory, "session_cookies.bin")
     private val tokenFile = File(directory, "tmdb_token.bin")
+    val hasDefaultTmdbToken: Boolean = defaultTmdbToken.isNotEmpty()
+    val customTmdbTokenConfigured: StateFlow<Boolean> = customConfigured.asStateFlow()
     val tmdbTokenConfigured: StateFlow<Boolean> = configured.asStateFlow()
+    val tmdbTokenRevision: StateFlow<Long> = tokenRevision.asStateFlow()
 
     init {
-        synchronized(lock) { configured.value = readToken() != null }
+        synchronized(lock) { updateTokenState(readToken() != null) }
     }
 
     override fun load(): List<StoredCookie> = synchronized(lock) {
@@ -84,19 +88,28 @@ class SecretVault(context: Context) : SessionCookieStore {
     fun saveTmdbToken(raw: String) = synchronized(lock) {
         val token = raw.trim()
         if (token.isEmpty()) return@synchronized clearTmdbToken()
-        configured.value = write(tokenFile, token) || readToken() != null
+        val saved = write(tokenFile, token) || readToken() != null
+        updateTokenState(saved)
+        if (saved) tokenRevision.value++
     }
 
     fun clearTmdbToken() = synchronized(lock) {
         remove(tokenFile)
-        configured.value = false
+        updateTokenState(false)
+        tokenRevision.value++
     }
 
     internal fun <T> withTmdbToken(block: (String) -> T): T? {
-        val token = synchronized(lock) {
-            readToken().also { configured.value = it != null }
-        } ?: return null
-        return block(token)
+        val custom = synchronized(lock) {
+            readToken().also { updateTokenState(it != null) }
+        }
+        val effective = custom ?: defaultTmdbToken.takeIf { it.isNotEmpty() } ?: return null
+        return block(effective)
+    }
+
+    private fun updateTokenState(hasCustom: Boolean) {
+        customConfigured.value = hasCustom
+        configured.value = hasCustom || hasDefaultTmdbToken
     }
 
     private fun readToken(): String? = read(tokenFile) { value ->
@@ -181,7 +194,7 @@ class SecretVault(context: Context) : SessionCookieStore {
         } catch (e: GeneralSecurityException) {
             if (e !is KeyPermanentlyInvalidatedException && e !is UnrecoverableKeyException) throw e
             store.deleteEntry(ALIAS)
-            configured.value = false
+            updateTokenState(false)
             if (iv != null) throw e
             cipher.init(Cipher.ENCRYPT_MODE, generateKey())
         }
@@ -213,8 +226,11 @@ class SecretVault(context: Context) : SessionCookieStore {
         const val MAX_FILE_SIZE = 4L * 1024 * 1024
 
         // All instances in this installation use the same files and Keystore alias.
+        val defaultTmdbToken: String = BuildConfig.DEFAULT_TMDB_TOKEN.trim()
         val lock = Any()
-        val configured = MutableStateFlow(false)
+        val customConfigured = MutableStateFlow(false)
+        val configured = MutableStateFlow(defaultTmdbToken.isNotEmpty())
+        val tokenRevision = MutableStateFlow(0L)
     }
 }
 

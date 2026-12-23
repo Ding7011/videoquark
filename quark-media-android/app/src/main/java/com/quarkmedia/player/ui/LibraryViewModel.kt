@@ -204,14 +204,23 @@ class LibraryViewModel(
     private suspend fun watchEnrichment(
         scope: SessionScope, observedDir: StateFlow<String?>, syncVersion: StateFlow<Long>
     ) {
-        combine(observedDir, sessionModel.secretVault.tmdbTokenConfigured, visibleFids, syncVersion) {
-            fid, configured, visible, _ -> if (configured && fid != null) fid to visible else null
+        var lastTokenRev = sessionModel.secretVault.tmdbTokenRevision.value
+        combine(
+            observedDir,
+            sessionModel.secretVault.tmdbTokenConfigured,
+            sessionModel.secretVault.tmdbTokenRevision,
+            visibleFids,
+            syncVersion
+        ) { fid, configured, tokenRev, visible, _ ->
+            if (configured && fid != null) Triple(fid, visible, tokenRev) else null
         }.collectLatest { request ->
             if (request == null) return@collectLatest
             delay(220)
             if (!store.isCurrent(scope)) return@collectLatest
-            val (dirFid, visible) = request
-            val force = retryNoMatch
+            val (dirFid, visible, tokenRev) = request
+            val tokenChanged = tokenRev != lastTokenRev
+            lastTokenRev = tokenRev
+            val force = retryNoMatch || tokenChanged
             retryNoMatch = false
             try {
                 withContext(Dispatchers.IO) {

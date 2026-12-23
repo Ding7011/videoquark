@@ -16,6 +16,21 @@ def releaseStorePass = System.getenv('QUARK_KEYSTORE_PASSWORD') ?: releaseSignin
 def releaseKeyAlias = System.getenv('QUARK_KEY_ALIAS') ?: releaseSigningProps.getProperty('keyAlias')
 def releaseKeyPass = System.getenv('QUARK_KEY_PASSWORD') ?: releaseSigningProps.getProperty('keyPassword')
 
+def defaultTmdbToken = (findProperty('QUARK_DEFAULT_TMDB_TOKEN')
+    ?: System.getenv('QUARK_DEFAULT_TMDB_TOKEN')
+    ?: releaseSigningProps.getProperty('tmdbDefaultToken')
+    ?: '').toString().trim()
+if (!defaultTmdbToken) {
+    def legacyTokenFile = new File(rootProject.projectDir.parentFile, 'quark-media-source/src/config/tmdb.local.js')
+    if (legacyTokenFile.isFile()) {
+        def matcher = (legacyTokenFile.getText('UTF-8') =~ /['"]([^'"]+)['"]/)
+        if (matcher.find()) {
+            defaultTmdbToken = matcher.group(1).trim()
+        }
+    }
+}
+def escapedTmdbToken = defaultTmdbToken.replace('\\', '\\\\').replace('"', '\\"')
+
 def releaseKeystoreFile = releaseStorePath ? file(releaseStorePath) : null
 if (releaseKeystoreFile != null) {
     def repoRoot = rootProject.projectDir.parentFile ?: rootProject.projectDir
@@ -39,6 +54,7 @@ android {
         targetSdk 36
         versionCode 200
         versionName '2.0.0'
+        buildConfigField 'String', 'DEFAULT_TMDB_TOKEN', "\"${escapedTmdbToken}\""
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
     signingConfigs {
