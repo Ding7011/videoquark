@@ -26,6 +26,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowInsetsCompat
@@ -423,6 +424,7 @@ private fun PlaybackFeedback(
     }
     val busy = status.recovering || (!failure && !state.missingPreviousFile &&
         (state.loading || status.buffering || !hasPlayer && state.items.isEmpty()))
+    val currentFileName = state.items.getOrNull(state.currentIndex)?.name?.takeIf { it.isNotBlank() }
     Column(
         Modifier.fillMaxSize().background(if (busy) Color.Black.copy(alpha = 0.56f) else Color.Black)
             .padding(horizontal = 16.dp, vertical = if (fullscreen) 48.dp else 0.dp)
@@ -432,6 +434,16 @@ private fun PlaybackFeedback(
     ) {
         if (busy) CircularProgressIndicator(Modifier.size(26.dp), color = Color.White, strokeWidth = 3.dp)
         Text(message, color = Color.White, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
+        if (failure && !relogin && currentFileName != null) {
+            Text(
+                "当前文件：$currentFileName",
+                color = Color.White.copy(alpha = 0.72f),
+                textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
         if (relogin) {
             Button(onClick = onRelogin, modifier = Modifier.heightIn(min = 48.dp)) { Text("重新登录") }
         } else if (failure && !forbidden && !status.recovering) {

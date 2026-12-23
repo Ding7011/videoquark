@@ -12,22 +12,27 @@ internal object Responses {
         "union_id", "unionId", "user_uid", "account_uid", "id")
     private val schemaKey = Regex("^[A-Za-z0-9_-]{1,32}$")
 
-    fun checkStatus(httpCode: Int, json: JSONObject? = null) {
+    fun checkStatus(httpCode: Int, json: JSONObject? = null, allowEmptyOnBadRequest: Boolean = false) {
         val status = when {
             httpCode !in 200..299 -> httpCode
             json?.optInt("status") in 400..599 -> json?.optInt("status")
             json?.optInt("code") in 400..599 -> json?.optInt("code")
-            json?.optInt("code") == 21005 -> throw CloudError(Issue.EMPTY)
-            else -> return
+            else -> null
         }
-        throw CloudError(when (status) {
-            401 -> Issue.SESSION
-            403 -> Issue.FORBIDDEN
-            404 -> Issue.MISSING
-            408 -> Issue.TIMEOUT
-            429, in 500..599 -> Issue.BUSY
-            else -> Issue.UNSUPPORTED
-        })
+        if (status != null) {
+            if (status == 400 && (allowEmptyOnBadRequest || json?.optInt("code") == 21005)) {
+                throw CloudError(Issue.EMPTY)
+            }
+            throw CloudError(when (status) {
+                401 -> Issue.SESSION
+                403 -> Issue.FORBIDDEN
+                404 -> Issue.MISSING
+                408 -> Issue.TIMEOUT
+                429, in 500..599 -> Issue.BUSY
+                else -> Issue.UNSUPPORTED
+            })
+        }
+        if (json?.optInt("code") == 21005) throw CloudError(Issue.EMPTY)
     }
 
     fun scan(json: JSONObject): Scan = when (json.optInt("status")) {

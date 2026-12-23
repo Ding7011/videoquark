@@ -195,6 +195,7 @@ private fun Exception.asCloudError(): CloudError = when {
 internal suspend fun OkHttpClient.fetch(
     request: Request,
     now: () -> Long = System::currentTimeMillis,
+    allowEmptyOnBadRequest: Boolean = false,
     onHeaders: (Int, Int, Boolean) -> Unit = { _, _, _ -> }
 ): Payload = suspendCancellableCoroutine { cont ->
     val active = newCall(request)
@@ -210,9 +211,14 @@ internal suspend fun OkHttpClient.fetch(
                     val media = extractMediaCookie(res, now())
                     val redirects = generateSequence(res.priorResponse) { it.priorResponse }.count()
                     onHeaders(res.code, redirects, media.isNotEmpty())
+                    if (res.code == 400) {
+                        val body = try { JSONObject(res.body?.string().orEmpty()) } catch (_: Exception) { null }
+                        Responses.checkStatus(res.code, body, allowEmptyOnBadRequest)
+                        throw CloudError(Issue.UNSUPPORTED)
+                    }
                     Responses.checkStatus(res.code)
                     val body = JSONObject(res.body?.string().orEmpty())
-                    Responses.checkStatus(res.code, body)
+                    Responses.checkStatus(res.code, body, allowEmptyOnBadRequest)
                     Payload(body, media)
                 }
                 cont.resume(payload)

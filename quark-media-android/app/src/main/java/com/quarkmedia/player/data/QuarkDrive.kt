@@ -36,14 +36,19 @@ class QuarkDrive internal constructor(
 
     fun lastIdentitySchema(): String = lastAuthorization?.schema.orEmpty()
 
-    private suspend fun <T> execute(stage: String, request: Request, parse: (Payload) -> T): T {
+    private suspend fun <T> execute(
+        stage: String,
+        request: Request,
+        allowEmptyOnBadRequest: Boolean = false,
+        parse: (Payload) -> T
+    ): T {
         val started = now()
         var statusCode: Int? = null
         var redirects = 0
         var hasMediaCookie = false
         var issue: Issue? = null
         try {
-            val payload = client.fetch(request, now) { code, hops, hasMedia ->
+            val payload = client.fetch(request, now, allowEmptyOnBadRequest) { code, hops, hasMedia ->
                 statusCode = code
                 redirects = hops
                 hasMediaCookie = hasMedia
@@ -134,7 +139,7 @@ class QuarkDrive internal constructor(
         val request = Request.Builder().url("$DRIVE/file/v2/play?pr=ucpro&fr=pc&uc_param_str")
             .post(input.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
-        execute("streams", request) { Responses.streams(it.json, it.mediaCookie) }
+        execute("streams", request, allowEmptyOnBadRequest = true) { Responses.streams(it.json, it.mediaCookie) }
     }
 
     override fun close() {

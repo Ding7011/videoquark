@@ -243,10 +243,43 @@ class CoreTest {
     @Test fun noPlayableStreamCodeRespectsHttpAndStatusErrors() {
         val empty = JSONObject("""{"code":21005}""")
         assertEquals(Issue.EMPTY, assertThrows(CloudError::class.java) { Responses.checkStatus(200, empty) }.issue)
+        assertEquals(Issue.EMPTY, assertThrows(CloudError::class.java) {
+            Responses.checkStatus(200, JSONObject("""{"status":400,"code":21005}"""))
+        }.issue)
+        assertEquals(Issue.EMPTY, assertThrows(CloudError::class.java) {
+            Responses.checkStatus(400, JSONObject("""{"status":400,"code":21005}"""))
+        }.issue)
+        assertEquals(Issue.EMPTY, assertThrows(CloudError::class.java) {
+            Responses.checkStatus(400, JSONObject("""{"status":400,"code":31001}"""), allowEmptyOnBadRequest = true)
+        }.issue)
+        assertEquals(Issue.UNSUPPORTED, assertThrows(CloudError::class.java) {
+            Responses.checkStatus(400, JSONObject("""{"status":400,"code":31001}"""), allowEmptyOnBadRequest = false)
+        }.issue)
         assertEquals(Issue.FORBIDDEN, assertThrows(CloudError::class.java) { Responses.checkStatus(403, empty) }.issue)
         assertEquals(Issue.SESSION, assertThrows(CloudError::class.java) {
             Responses.checkStatus(200, JSONObject("""{"status":401,"code":21005}"""))
         }.issue)
+    }
+
+    @Test fun streamsBadRequestMapsToEmptyWhileListRemainsUnsupported() = runTest {
+        val drive = QuarkDrive { jar ->
+            offlineClient(jar) { request ->
+                val url = request.url.toString()
+                when (request.url.encodedPath.substringAfterLast('/')) {
+                    "play" -> response(url, code = 400, json = """{"status":400,"code":31001}""")
+                    "sort" -> response(url, code = 400, json = """{"status":400,"code":31001}""")
+                    else -> throw IOException("Unexpected request")
+                }
+            }
+        }
+        try {
+            val streamErr = runCatching { drive.streams(Entry("f1", "broken.mp4", false)) }.exceptionOrNull()
+            assertEquals(Issue.EMPTY, (streamErr as CloudError).issue)
+            val listErr = runCatching { drive.list("0", 1) }.exceptionOrNull()
+            assertEquals(Issue.UNSUPPORTED, (listErr as CloudError).issue)
+        } finally {
+            drive.close()
+        }
     }
 
     @Test fun badResponseIsNotAnEmptyDirectory() {

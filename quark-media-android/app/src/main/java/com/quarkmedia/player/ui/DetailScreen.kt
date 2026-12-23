@@ -250,10 +250,11 @@ private fun SeriesChoices(source: ResolvedSource.Series, playback: CoordinatorSt
             row.scrollToItem(current)
         }
     }
+    val activeFileName = episodes.getOrNull(current)?.entry?.name?.takeIf { it.isNotBlank() }
     // Horizontal strip avoids vertical nested-scroll fighting; full grid opens cleanly in a sheet.
     LazyRow(
         state = row,
-        modifier = Modifier.fillMaxWidth().padding(bottom = 18.dp),
+        modifier = Modifier.fillMaxWidth().padding(bottom = if (activeFileName != null) 8.dp else 18.dp),
         horizontalArrangement = Arrangement.spacedBy(9.dp)
     ) {
         itemsIndexed(episodes, key = { _, episode -> episode.entry.fid }) { index, episode ->
@@ -265,6 +266,16 @@ private fun SeriesChoices(source: ResolvedSource.Series, playback: CoordinatorSt
                 modifier = Modifier.widthIn(min = 58.dp, max = 210.dp)
             ) { select(index) }
         }
+    }
+    if (activeFileName != null) {
+        Text(
+            "当前文件：$activeFileName",
+            Modifier.fillMaxWidth().padding(bottom = 16.dp),
+            style = MaterialTheme.typography.bodySmall,
+            color = QuarkTheme.palette.sub,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
     }
     if (showAllSheet) {
         val sheetGrid = rememberLazyGridState(initialFirstVisibleItemIndex = current.coerceAtLeast(0))
