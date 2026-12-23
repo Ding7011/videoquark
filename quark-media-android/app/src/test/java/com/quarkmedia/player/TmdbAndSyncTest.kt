@@ -103,6 +103,24 @@ class TmdbAndSyncTest {
         }
         assertNull(client.fetchDetail(TV, "../other"))
         assertEquals(0, reads)
+        var proxyHostSeen: String? = null
+        val proxyClient = TmdbClient(
+            TmdbTokenSource { it("fixture") },
+            TmdbTransport { proxyHostSeen = it.url.host; hit },
+            apiHost = "https://proxy.example.com/"
+        )
+        assertNull(proxyClient.get("https://api.tmdb.org/3/movie/1".toHttpUrl()))
+        assertNull(proxyClient.get("https://evil.example/3/movie/1".toHttpUrl()))
+        assertTrue(proxyClient.matchMedia(MOVIE, "北风") is TmdbLookupResult.Matched)
+        assertEquals("proxy.example.com", proxyHostSeen)
+        var fallbackHostSeen: String? = null
+        val fallbackClient = TmdbClient(
+            TmdbTokenSource { it("fixture") },
+            TmdbTransport { fallbackHostSeen = it.url.host; hit },
+            apiHost = "bad host/path"
+        )
+        assertTrue(fallbackClient.matchMedia(MOVIE, "北风") is TmdbLookupResult.Matched)
+        assertEquals("api.tmdb.org", fallbackHostSeen)
     }
 
     @Test fun missingTokenSkipsAllNetworkAndBearerIsAppliedOnce() = runTest {

@@ -30,14 +30,24 @@ if (!defaultTmdbToken) {
     }
 }
 def escapedTmdbToken = defaultTmdbToken.replace('\\', '\\\\').replace('"', '\\"')
-def rawTmdbImageHost = (findProperty('QUARK_TMDB_IMAGE_HOST')
-    ?: System.getenv('QUARK_TMDB_IMAGE_HOST')
-    ?: releaseSigningProps.getProperty('tmdbImageHost')
-    ?: 'image.tmdb.org').toString().trim()
-    .replaceFirst(/^https?:\/\//, '')
-    .replaceFirst(/\/.*$/, '')
-def tmdbImageHost = rawTmdbImageHost ?: 'image.tmdb.org'
-def escapedTmdbImageHost = tmdbImageHost.replace('\\', '\\\\').replace('"', '\\"')
+def normalizeHost = { Object raw, String fallback ->
+    def cleaned = (raw ?: fallback).toString().trim()
+        .replaceFirst(/^https?:\/\//, '')
+        .replaceFirst(/\/.*$/, '')
+    return (cleaned ?: fallback).replace('\\', '\\\\').replace('"', '\\"')
+}
+def escapedTmdbImageHost = normalizeHost(
+    findProperty('QUARK_TMDB_IMAGE_HOST')
+        ?: System.getenv('QUARK_TMDB_IMAGE_HOST')
+        ?: releaseSigningProps.getProperty('tmdbImageHost'),
+    'image.tmdb.org'
+)
+def escapedTmdbApiHost = normalizeHost(
+    findProperty('QUARK_TMDB_API_HOST')
+        ?: System.getenv('QUARK_TMDB_API_HOST')
+        ?: releaseSigningProps.getProperty('tmdbApiHost'),
+    'api.tmdb.org'
+)
 
 def releaseKeystoreFile = releaseStorePath ? file(releaseStorePath) : null
 if (releaseKeystoreFile != null) {
@@ -64,6 +74,7 @@ android {
         versionName '2.0.0'
         buildConfigField 'String', 'DEFAULT_TMDB_TOKEN', "\"${escapedTmdbToken}\""
         buildConfigField 'String', 'TMDB_IMAGE_HOST', "\"${escapedTmdbImageHost}\""
+        buildConfigField 'String', 'TMDB_API_HOST', "\"${escapedTmdbApiHost}\""
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
     signingConfigs {

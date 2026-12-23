@@ -74,14 +74,17 @@ object TmdbNameParser {
     private val titleText = Regex("""[a-zA-Z0-9_一-龥]""")
     private val sizePattern = Regex("""original|[wh][1-9][0-9]*""")
     private val hostPattern = Regex("""[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+""")
-    private val defaultImageHost: String = BuildConfig.TMDB_IMAGE_HOST
+    internal fun normalizeHost(raw: String, fallback: String): String = raw
         .trim()
         .removePrefix("https://")
         .removePrefix("http://")
         .substringBefore('/')
         .lowercase(Locale.ROOT)
         .takeIf { hostPattern.matches(it) }
-        ?: "image.tmdb.org"
+        ?: fallback
+
+    private val defaultImageHost: String = normalizeHost(BuildConfig.TMDB_IMAGE_HOST, "image.tmdb.org")
+    internal val defaultApiHost: String = normalizeHost(BuildConfig.TMDB_API_HOST, "api.tmdb.org")
 
     fun parseLibraryTitle(rawName: String): ParsedLibraryTitle {
         val title = rawName.trim().replace(videoExt, "").trim()
@@ -150,12 +153,8 @@ object TmdbNameParser {
      */
     fun resolveImageUrl(url: String?, host: String = defaultImageHost): String? {
         val canonical = imageUrl(url) ?: return null
-        val targetHost = host.trim()
-            .removePrefix("https://")
-            .removePrefix("http://")
-            .substringBefore('/')
-            .lowercase(Locale.ROOT)
-        if (targetHost == "image.tmdb.org" || !hostPattern.matches(targetHost)) return canonical
+        val targetHost = normalizeHost(host, "image.tmdb.org")
+        if (targetHost == "image.tmdb.org") return canonical
         if (!canonical.startsWith("https://image.tmdb.org/t/p/")) return canonical
         return "https://$targetHost" + canonical.removePrefix("https://image.tmdb.org")
     }
@@ -241,19 +240,21 @@ class TmdbClient internal constructor(
     private val transport: TmdbTransport,
     private val clock: () -> Long = System::currentTimeMillis,
     private val delayFn: suspend (Long) -> Unit = { delay(it) },
-    private val context: CoroutineContext = EmptyCoroutineContext
+    private val context: CoroutineContext = EmptyCoroutineContext,
+    apiHost: String = "api.tmdb.org"
 ) {
     constructor(secretVault: SecretVault) : this(
         TmdbTokenSource { block -> secretVault.withTmdbToken(block) },
-        TmdbHttpTransport(), context = Dispatchers.IO
+        TmdbHttpTransport(), context = Dispatchers.IO, apiHost = TmdbNameParser.defaultApiHost
     )
 
+    private val allowedApiHost: String = TmdbNameParser.normalizeHost(apiHost, "api.tmdb.org")
     private val permits = Semaphore(3)
     private val rateLimitedUntilMs = AtomicLong()
     private class NoToken : Exception()
 
     private fun request(url: HttpUrl): TmdbRequest? {
-        if (!url.isHttps || url.host != "api.tmdb.org" || url.port != 443 ||
+        if (!url.isHttps || url.host != allowedApiHost || url.port != 443 ||
             url.username.isNotEmpty() || url.password.isNotEmpty() || !url.encodedPath.startsWith("/3/")
         ) return null
         return tokenSource.withToken { raw ->
@@ -306,7 +307,7 @@ class TmdbClient internal constructor(
         }
     }
 
-    private fun endpoint(path: String) = "https://api.tmdb.org/3/$path".toHttpUrl().newBuilder()
+    private fun endpoint(path: String) = "https://$allowedApiHost/3/$path".toHttpUrl().newBuilder()
         .addQueryParameter("language", "zh-CN")
 
     suspend fun matchMedia(mediaType: String, rawName: String): TmdbLookupResult {
