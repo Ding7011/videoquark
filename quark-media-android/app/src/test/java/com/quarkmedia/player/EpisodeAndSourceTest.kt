@@ -139,6 +139,38 @@ class EpisodeAndSourceTest {
             assertFalse(series.plan.fallbackToNaturalOrder)
             assertFalse(series.hasDeepSubfolders)
         }
+
+        @Test fun filtersFakeAdPlaceholdersWhileKeepingRealEpisodesAndMiniDramas() {
+            val mb = 1024L * 1024L
+            val entries = listOf(
+                file("【更多电视剧集下载请访问 www.DDHDTV.com】【更多剧集打包下载请访问 www.DDHDTV.com】.MKV", bytes = 128L, fid = "ad1"),
+                file("00_空文件占位.mp4", bytes = 0L, fid = "zero"),
+                file("01_微小假视频.mkv", bytes = 512 * 1024L, fid = "tiny"),
+                file("宣传_请访问防失联.mp4", bytes = 12 * mb, fid = "bumper"),
+                file("[更多资源请访问www.example.com]归路.01.mp4", bytes = 520 * mb, fid = "ep1"),
+                file("归路.02.mp4", bytes = 540 * mb, fid = "ep2"),
+                file("归路.03.mp4", bytes = 510 * mb, fid = "ep3")
+            )
+            val plan = EpisodeParser.parse(entries)
+            assertEquals(listOf("ep1", "ep2", "ep3"), plan.items.map { it.entry.fid })
+            assertEquals(listOf(1, 2, 3), plan.items.map { it.episode })
+            assertEquals(listOf("第1集", "第2集", "第3集"), plan.items.map { it.displayLabel })
+
+            // Short mini-dramas whose real episodes are all small (~8 MB) must not be dropped.
+            val miniDrama = listOf(
+                file("短剧.01.mp4", bytes = 8 * mb, fid = "m1"),
+                file("短剧.02.mp4", bytes = 7 * mb, fid = "m2"),
+                file("短剧.03.mp4", bytes = 9 * mb, fid = "m3")
+            )
+            assertEquals(listOf("m1", "m2", "m3"), EpisodeParser.parse(miniDrama).items.map { it.entry.fid })
+
+            // Pure ad placeholder is filtered even when file size is unknown (0).
+            val unknownSize = listOf(
+                file("【更多电视剧集下载请访问 www.DDHDTV.com】.MKV", bytes = 0L, fid = "adOnly"),
+                file("归路.01.mp4", bytes = 0L, fid = "real1")
+            )
+            assertEquals(listOf("real1"), EpisodeParser.parse(unknownSize).items.map { it.entry.fid })
+        }
     }
 
     class DirectoryPaging {
