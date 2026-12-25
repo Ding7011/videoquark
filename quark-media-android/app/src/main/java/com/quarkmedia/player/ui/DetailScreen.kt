@@ -32,6 +32,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -41,8 +42,10 @@ import com.quarkmedia.player.data.tmdb.TmdbCastMember
 import com.quarkmedia.player.data.tmdb.TmdbDetail
 import com.quarkmedia.player.data.tmdb.TmdbNameParser
 import com.quarkmedia.player.domain.Entry
+import com.quarkmedia.player.domain.EpisodeItem
 import com.quarkmedia.player.domain.ResolvedSource
 import com.quarkmedia.player.player.CoordinatorState
+import com.quarkmedia.player.ui.player.PlayerPickerItem
 import com.quarkmedia.player.ui.player.VideoPlayerPanel
 import com.quarkmedia.player.ui.theme.*
 
@@ -82,6 +85,39 @@ fun DetailScreen(
         playback.copy(items = page.items)
     } else playback
 
+    val hasMultipleItems = remember(page.source, route) {
+        when (val source = page.source) {
+            is ResolvedSource.Series -> true
+            is ResolvedSource.MovieFolder ->
+                (source.features.size + source.extras.size) > 1 || source.ambiguous || source.lastFileMissing
+            is ResolvedSource.SingleFile -> false
+            null -> route is AppRoute.TvDetail && route.folder
+        }
+    }
+    val pickerItems = remember(page.source) {
+        when (val source = page.source) {
+            is ResolvedSource.Series -> source.plan.items.mapIndexed { index, ep ->
+                PlayerPickerItem(
+                    id = ep.entry.fid,
+                    shortLabel = (ep.episode ?: (index + 1)).toString(),
+                    fullLabel = ep.displayLabel,
+                    fileName = ep.entry.name
+                )
+            }
+            is ResolvedSource.MovieFolder -> (source.features + source.extras).map { entry ->
+                PlayerPickerItem(
+                    id = entry.fid,
+                    shortLabel = entry.name,
+                    fullLabel = entry.name,
+                    fileName = entry.name
+                )
+            }
+            is ResolvedSource.SingleFile, null -> emptyList()
+        }
+    }
+    val pickerTitle = if (page.source is ResolvedSource.MovieFolder) "版本" else "选集"
+    val pickerCompactGrid = page.source is ResolvedSource.Series
+
     val saved = rememberSaveableStateHolder()
     val insets = if (fullscreen) Modifier else Modifier
         .windowInsetsPadding(QuarkInsets.TopBar).windowInsetsPadding(QuarkInsets.BottomBar)
@@ -89,64 +125,156 @@ fun DetailScreen(
         Modifier.fillMaxSize().background(QuarkTheme.palette.card).then(insets),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        if (!fullscreen) DetailTopBar(heading, playback.hasNextEpisode, back, model::selectNextEpisode)
-        val limit = if (fullscreen) Modifier else Modifier.widthIn(max = 1260.dp)
-        BoxWithConstraints(Modifier.weight(1f).then(limit).fillMaxWidth()) {
-            val wide = !fullscreen && (maxWidth >= 840.dp || (maxWidth >= 600.dp && maxHeight < maxWidth))
-            val padding = if (wide) 28.dp else QuarkSpacing.horizontalPadding(maxWidth)
-            // Pin the video when space permits. Short windows can scroll past the quality bar.
-            val short = !fullscreen && !wide && maxHeight < maxWidth * (9f / 16f) + 200.dp
-            val panelScroll = rememberScrollState()
-            val details: @Composable () -> Unit = {
-                saved.SaveableStateProvider("details") {
-                    val scroll = if (short) Modifier else Modifier.verticalScroll(rememberScrollState())
-                    Column(Modifier.fillMaxWidth().then(scroll).padding(horizontal = padding).padding(bottom = 24.dp)) {
-                        MediaHeader(route.fid, info, wide)
-                        if (warning) DetailNotice("观看进度未能保存")
-                        when (val source = page.source) {
-                            is ResolvedSource.Series -> SeriesChoices(source, playback, model::selectItem)
-                            is ResolvedSource.MovieFolder -> MovieChoices(source, playback.currentIndex, model::selectItem)
-                            is ResolvedSource.SingleFile, null -> Unit
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val mode = AdaptiveLayout.detailLayoutMode(maxWidth, maxHeight, hasMultipleItems)
+            val topBarMaxWidth = when (mode) {
+                DetailLayoutMode.TabletCenteredSingle -> AdaptiveLayout.DetailCenteredMaxWidth
+                DetailLayoutMode.TabletSplitSidebar -> AdaptiveLayout.LibraryMaxContentWidth
+                else -> 1260.dp
+            }
+            val bodyMaxHeight = if (fullscreen) maxHeight else (maxHeight - 54.dp).coerceAtLeast(240.dp)
+            val contentWidth = if (fullscreen) maxWidth else minOf(maxWidth, topBarMaxWidth)
+            val padding = QuarkSpacing.horizontalPadding(contentWidth)
+            val maxPlayerHeight = if (fullscreen) null else AdaptiveLayout.detailMaxPlayerHeight(mode, bodyMaxHeight)
+            val playerCornerRadius = when {
+                fullscreen -> 0.dp
+                mode == DetailLayoutMode.TabletSplitSidebar || mode == DetailLayoutMode.TabletCenteredSingle -> 12.dp
+                else -> 0.dp
+            }
+            val splitSidebar = !fullscreen && mode == DetailLayoutMode.TabletSplitSidebar
+            val centeredSingle = !fullscreen && mode == DetailLayoutMode.TabletCenteredSingle
+            val portraitTablet = !fullscreen && mode == DetailLayoutMode.TabletPortrait
+            val shortStacked = !fullscreen && (
+                (mode == DetailLayoutMode.CompactStacked && bodyMaxHeight < contentWidth * (9f / 16f) + 200.dp) ||
+                    (mode == DetailLayoutMode.TabletPortrait && bodyMaxHeight < 520.dp)
+                )
+            val sidebarWidth = AdaptiveLayout.detailSidebarWidth(contentWidth)
+            val mainScroll = rememberScrollState()
+            val detailsScroll = rememberScrollState()
+
+            Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+                if (!fullscreen) {
+                    DetailTopBar(
+                        title = heading,
+                        hasNext = playback.hasNextEpisode,
+                        maxWidth = topBarMaxWidth,
+                        back = back,
+                        next = model::selectNextEpisode
+                    )
+                }
+                val rowLimit = if (fullscreen) Modifier else Modifier.widthIn(max = topBarMaxWidth)
+                Row(Modifier.weight(1f).then(rowLimit).fillMaxWidth()) {
+                    val leftColumnScroll = when {
+                        fullscreen -> Modifier
+                        splitSidebar || centeredSingle || shortStacked -> Modifier.verticalScroll(mainScroll)
+                        else -> Modifier
+                    }
+                    val leftColumnPadding = when {
+                        fullscreen -> Modifier
+                        splitSidebar -> Modifier.padding(start = 24.dp, end = 20.dp, top = 6.dp, bottom = 24.dp)
+                        centeredSingle -> Modifier.padding(horizontal = 24.dp, vertical = 6.dp)
+                        else -> Modifier
+                    }
+                    Column(Modifier.weight(1f).fillMaxHeight().then(leftColumnScroll).then(leftColumnPadding)) {
+                        // Keep the same AndroidView in the exact same composition slot in every layout & fullscreen state.
+                        VideoPlayerPanel(
+                            title = if (episode == null) title else "$title · $heading",
+                            playbackSession = sessionModel.playbackSession,
+                            coordinatorState = panelState,
+                            sourceError = page.issue,
+                            fullscreen = fullscreen,
+                            onFullscreenChange = model::setFullscreen,
+                            onSelectQuality = model::selectQuality,
+                            onManualRetry = model::manualRetry,
+                            onRelogin = model::relogin,
+                            onProgressTick = model::onProgressTick,
+                            onPaused = model::onPaused,
+                            onEnded = model::onEnded,
+                            hasNextEpisode = playback.hasNextEpisode,
+                            onNextEpisode = model::selectNextEpisode,
+                            maxPlayerHeight = maxPlayerHeight,
+                            playerCornerRadius = playerCornerRadius,
+                            pickerTitle = pickerTitle,
+                            pickerItems = pickerItems,
+                            pickerCurrentIndex = playback.currentIndex,
+                            pickerCompactGrid = pickerCompactGrid,
+                            onSelectPickerItem = if (pickerItems.size > 1) model::selectItem else null
+                        )
+                        if (!fullscreen) {
+                            when {
+                                splitSidebar -> {
+                                    saved.SaveableStateProvider("details") {
+                                        Column(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+                                            MediaHeader(route.fid, info, topPadding = 16.dp)
+                                            if (warning) DetailNotice("观看进度未能保存")
+                                            info.overview?.takeIf { it.isNotBlank() }?.let { Overview(it) }
+                                            if (info.cast.isNotEmpty()) CastRow(info.cast)
+                                        }
+                                    }
+                                }
+                                centeredSingle -> {
+                                    saved.SaveableStateProvider("details") {
+                                        CenteredSingleDetails(route.fid, info, warning)
+                                    }
+                                }
+                                else -> {
+                                    saved.SaveableStateProvider("details") {
+                                        val scrollMod = if (shortStacked) Modifier else Modifier.verticalScroll(detailsScroll)
+                                        Column(
+                                            Modifier.fillMaxWidth()
+                                                .then(scrollMod)
+                                                .padding(horizontal = padding)
+                                                .padding(bottom = 24.dp)
+                                        ) {
+                                            MediaHeader(route.fid, info, topPadding = 20.dp)
+                                            if (warning) DetailNotice("观看进度未能保存")
+                                            when (val source = page.source) {
+                                                is ResolvedSource.Series -> {
+                                                    if (portraitTablet) {
+                                                        TabletPortraitSeriesChoices(
+                                                            source = source,
+                                                            playback = playback,
+                                                            availableWidth = (contentWidth - padding * 2).coerceAtLeast(320.dp),
+                                                            select = model::selectItem
+                                                        )
+                                                    } else {
+                                                        CompactSeriesChoices(source, playback, model::selectItem)
+                                                    }
+                                                }
+                                                is ResolvedSource.MovieFolder ->
+                                                    MovieChoices(source, playback.currentIndex, model::selectItem)
+                                                is ResolvedSource.SingleFile, null -> Unit
+                                            }
+                                            info.overview?.takeIf { it.isNotBlank() }?.let { Overview(it) }
+                                            if (info.cast.isNotEmpty()) CastRow(info.cast)
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        info.overview?.takeIf { it.isNotBlank() }?.let { Overview(it) }
-                        if (info.cast.isNotEmpty()) CastRow(info.cast)
+                    }
+                    if (splitSidebar) {
+                        VerticalDivider(thickness = 0.5.dp, color = QuarkTheme.palette.rule)
+                        Box(Modifier.width(sidebarWidth).fillMaxHeight()) {
+                            SidebarChoicesPanel(
+                                source = page.source,
+                                playback = playback,
+                                select = model::selectItem
+                            )
+                        }
                     }
                 }
-            }
-            Row(Modifier.fillMaxSize()) {
-                val scroll = if (wide || short) Modifier.verticalScroll(panelScroll) else Modifier
-                Column(Modifier.weight(if (wide) 1.48f else 1f).then(scroll)) {
-                    // Keep the same AndroidView in the same composition slot in every layout.
-                    VideoPlayerPanel(
-                        title = if (episode == null) title else "$title · $heading",
-                        playbackSession = sessionModel.playbackSession,
-                        coordinatorState = panelState,
-                        sourceError = page.issue,
-                        fullscreen = fullscreen,
-                        onFullscreenChange = model::setFullscreen,
-                        onSelectQuality = model::selectQuality,
-                        onManualRetry = model::manualRetry,
-                        onRelogin = model::relogin,
-                        onProgressTick = model::onProgressTick,
-                        onPaused = model::onPaused,
-                        onEnded = model::onEnded,
-                        hasNextEpisode = playback.hasNextEpisode,
-                        onNextEpisode = model::selectNextEpisode
-                    )
-                    if (!fullscreen && !wide) details()
-                }
-                if (wide) Box(Modifier.weight(1f)) { details() }
             }
         }
     }
 }
 
 @Composable
-private fun DetailTopBar(title: String, hasNext: Boolean, back: () -> Unit, next: () -> Unit) {
+private fun DetailTopBar(title: String, hasNext: Boolean, maxWidth: Dp, back: () -> Unit, next: () -> Unit) {
     val palette = QuarkTheme.palette
     val touch = Modifier.size(QuarkSpacing.MinTouchTarget)
     Row(
-        Modifier.widthIn(max = 1260.dp).fillMaxWidth().heightIn(min = 54.dp).padding(horizontal = 6.dp),
+        Modifier.widthIn(max = maxWidth).fillMaxWidth().heightIn(min = 54.dp).padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         IconButton(onClick = back, modifier = touch) { Icon(QuarkIcons.Back, "返回片库", tint = palette.ink) }
@@ -160,11 +288,140 @@ private fun DetailTopBar(title: String, hasNext: Boolean, back: () -> Unit, next
 }
 
 @Composable
-private fun MediaHeader(fid: String, info: TmdbDetail, wide: Boolean) {
+private fun CenteredSingleDetails(fid: String, info: TmdbDetail, warning: Boolean) {
+    if (info.cast.isNotEmpty()) {
+        Row(
+            Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(28.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            Column(Modifier.weight(1.25f)) {
+                MediaHeader(fid, info, topPadding = 0.dp)
+                if (warning) DetailNotice("观看进度未能保存")
+                info.overview?.takeIf { it.isNotBlank() }?.let { Overview(it) }
+            }
+            Column(Modifier.weight(1f)) {
+                CastRow(info.cast, showTopDivider = false)
+            }
+        }
+    } else {
+        Column(Modifier.fillMaxWidth().padding(bottom = 20.dp)) {
+            MediaHeader(fid, info, topPadding = 16.dp)
+            if (warning) DetailNotice("观看进度未能保存")
+            info.overview?.takeIf { it.isNotBlank() }?.let { Overview(it) }
+        }
+    }
+}
+
+@Composable
+private fun SidebarChoicesPanel(
+    source: ResolvedSource?,
+    playback: CoordinatorState,
+    select: (Int) -> Unit
+) {
+    val palette = QuarkTheme.palette
+    when (source) {
+        is ResolvedSource.Series -> {
+            val episodes = source.plan.items
+            val current = playback.currentIndex
+            val activeFileName = episodes.getOrNull(current)?.entry?.name?.takeIf { it.isNotBlank() }
+            Column(Modifier.fillMaxSize().padding(horizontal = 18.dp, vertical = 8.dp)) {
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "选集",
+                        Modifier.weight(1f).semantics { heading() },
+                        style = MaterialTheme.typography.titleLarge,
+                        color = palette.ink
+                    )
+                    Text(
+                        "共 ${episodes.size} 集",
+                        style = MaterialTheme.typography.bodyMedium.tabular,
+                        color = palette.sub
+                    )
+                }
+                HorizontalDivider(thickness = 0.5.dp, color = palette.rule)
+                if (playback.missingPreviousFile) {
+                    Spacer(Modifier.height(8.dp))
+                    DetailNotice("上次观看的文件已不存在，请重新选集")
+                }
+                if (source.hasDeepSubfolders) {
+                    Spacer(Modifier.height(8.dp))
+                    DetailNotice(DEEP_FOLDERS)
+                }
+                if (episodes.isEmpty()) {
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        DetailNotice("当前目录没有可播放的剧集")
+                    }
+                } else {
+                    val gridState = rememberLazyGridState(
+                        initialFirstVisibleItemIndex = current.coerceIn(0, (episodes.size - 1).coerceAtLeast(0))
+                    )
+                    LaunchedEffect(gridState, current) {
+                        if (current in episodes.indices &&
+                            gridState.layoutInfo.visibleItemsInfo.none { it.index == current }
+                        ) {
+                            gridState.scrollToItem(current)
+                        }
+                    }
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(58.dp),
+                        state = gridState,
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        contentPadding = PaddingValues(vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(9.dp),
+                        horizontalArrangement = Arrangement.spacedBy(9.dp)
+                    ) {
+                        itemsIndexed(episodes, key = { _, episode -> episode.entry.fid }) { index, episode ->
+                            VideoChoice(
+                                label = (episode.episode ?: (index + 1)).toString(),
+                                description = episode.displayLabel,
+                                current = current == index,
+                                centered = true,
+                                modifier = Modifier.fillMaxWidth()
+                            ) { select(index) }
+                        }
+                    }
+                }
+                if (activeFileName != null) {
+                    HorizontalDivider(thickness = 0.5.dp, color = palette.rule)
+                    Text(
+                        "当前文件：$activeFileName",
+                        Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 6.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.sub,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        is ResolvedSource.MovieFolder -> {
+            Column(
+                Modifier.fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp, vertical = 8.dp)
+            ) {
+                MovieChoices(source, playback.currentIndex, select, showTopDivider = false)
+            }
+        }
+        is ResolvedSource.SingleFile -> Unit
+        null -> {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(Modifier.size(26.dp), strokeWidth = 2.5.dp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaHeader(fid: String, info: TmdbDetail, topPadding: Dp) {
     val palette = QuarkTheme.palette
     val fallback = painterResource(FallbackPosters.forFid(fid))
     Row(
-        Modifier.fillMaxWidth().padding(top = if (wide) 0.dp else 20.dp, bottom = 20.dp),
+        Modifier.fillMaxWidth().padding(top = topPadding, bottom = 20.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp)
     ) {
@@ -200,9 +457,9 @@ private fun MediaHeader(fid: String, info: TmdbDetail, wide: Boolean) {
 }
 
 @Composable
-private fun SectionHeader(title: String, action: @Composable () -> Unit = {}) {
-    HorizontalDivider(color = QuarkTheme.palette.rule)
-    Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 3.dp).heightIn(min = 48.dp),
+private fun SectionHeader(title: String, showDivider: Boolean = true, action: @Composable () -> Unit = {}) {
+    if (showDivider) HorizontalDivider(color = QuarkTheme.palette.rule)
+    Row(Modifier.fillMaxWidth().padding(top = if (showDivider) 8.dp else 0.dp, bottom = 3.dp).heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.weight(1f).semantics { heading() }, color = QuarkTheme.palette.ink,
             style = MaterialTheme.typography.titleLarge)
@@ -220,7 +477,96 @@ private fun DetailNotice(message: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SeriesChoices(source: ResolvedSource.Series, playback: CoordinatorState, select: (Int) -> Unit) {
+private fun TabletPortraitSeriesChoices(
+    source: ResolvedSource.Series,
+    playback: CoordinatorState,
+    availableWidth: Dp,
+    select: (Int) -> Unit
+) {
+    val episodes = source.plan.items
+    var showAllSheet by rememberSaveable { mutableStateOf(false) }
+    val columns = (((availableWidth.value + 9f) / (60f + 9f)).toInt()).coerceIn(6, 12)
+    val maxInline = columns * 3
+    val current = playback.currentIndex
+    SectionHeader("选集") {
+        if (episodes.size > 1) {
+            TextButton(
+                onClick = { showAllSheet = true },
+                modifier = Modifier.heightIn(min = QuarkSpacing.MinTouchTarget)
+            ) {
+                Text("共 ${episodes.size} 集 · 全部 ›", style = MaterialTheme.typography.bodyMedium.tabular)
+            }
+        } else {
+            Text("共 ${episodes.size} 集", color = QuarkTheme.palette.sub,
+                style = MaterialTheme.typography.bodyMedium.tabular)
+        }
+    }
+    if (playback.missingPreviousFile) DetailNotice("上次观看的文件已不存在，请重新选集")
+    if (source.hasDeepSubfolders) DetailNotice(DEEP_FOLDERS)
+    if (episodes.isEmpty()) {
+        DetailNotice("当前目录没有可播放的剧集")
+        return
+    }
+
+    val startIndex = if (episodes.size <= maxInline || current < 0) {
+        0
+    } else {
+        val currentRow = current / columns
+        val startRow = (currentRow - 1).coerceAtLeast(0)
+        (startRow * columns).coerceAtMost((episodes.size - maxInline).coerceAtLeast(0))
+    }
+    val endExclusive = (startIndex + maxInline).coerceAtMost(episodes.size)
+    val activeFileName = episodes.getOrNull(current)?.entry?.name?.takeIf { it.isNotBlank() }
+
+    // Render up to 3 rows inline without nested vertical scroll conflict; sheet covers full long series.
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(bottom = if (activeFileName != null) 8.dp else 18.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp)
+    ) {
+        var rowStart = startIndex
+        while (rowStart < endExclusive) {
+            val rowEnd = (rowStart + columns).coerceAtMost(endExclusive)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(9.dp)
+            ) {
+                for (col in 0 until columns) {
+                    val idx = rowStart + col
+                    if (idx < rowEnd) {
+                        val ep = episodes[idx]
+                        VideoChoice(
+                            label = (ep.episode ?: (idx + 1)).toString(),
+                            description = ep.displayLabel,
+                            current = current == idx,
+                            centered = true,
+                            modifier = Modifier.weight(1f)
+                        ) { select(idx) }
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+            rowStart = rowEnd
+        }
+    }
+    if (activeFileName != null) {
+        Text(
+            "当前文件：$activeFileName",
+            Modifier.fillMaxWidth().padding(bottom = 16.dp),
+            style = MaterialTheme.typography.bodySmall,
+            color = QuarkTheme.palette.sub,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+    if (showAllSheet) {
+        AllEpisodesSheet(episodes, current, select) { showAllSheet = false }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CompactSeriesChoices(source: ResolvedSource.Series, playback: CoordinatorState, select: (Int) -> Unit) {
     val episodes = source.plan.items
     var showAllSheet by rememberSaveable { mutableStateOf(false) }
     SectionHeader("选集") {
@@ -278,36 +624,47 @@ private fun SeriesChoices(source: ResolvedSource.Series, playback: CoordinatorSt
         )
     }
     if (showAllSheet) {
-        val sheetGrid = rememberLazyGridState(initialFirstVisibleItemIndex = current.coerceAtLeast(0))
-        ModalBottomSheet(
-            onDismissRequest = { showAllSheet = false },
-            containerColor = QuarkTheme.palette.card
-        ) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
-                Row(Modifier.fillMaxWidth().padding(bottom = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("全部选集", Modifier.weight(1f).semantics { heading() },
-                        style = MaterialTheme.typography.titleLarge, color = QuarkTheme.palette.ink)
-                    Text("共 ${episodes.size} 集", color = QuarkTheme.palette.sub,
-                        style = MaterialTheme.typography.bodyMedium.tabular)
-                }
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(62.dp),
-                    state = sheetGrid,
-                    modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    itemsIndexed(episodes, key = { _, episode -> episode.entry.fid }) { index, episode ->
-                        VideoChoice(
-                            label = (episode.episode ?: (index + 1)).toString(),
-                            description = episode.displayLabel,
-                            current = current == index,
-                            centered = true,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            select(index)
-                            showAllSheet = false
-                        }
+        AllEpisodesSheet(episodes, current, select) { showAllSheet = false }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AllEpisodesSheet(
+    episodes: List<EpisodeItem>,
+    current: Int,
+    select: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetGrid = rememberLazyGridState(initialFirstVisibleItemIndex = current.coerceAtLeast(0))
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = QuarkTheme.palette.card
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
+            Row(Modifier.fillMaxWidth().padding(bottom = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("全部选集", Modifier.weight(1f).semantics { heading() },
+                    style = MaterialTheme.typography.titleLarge, color = QuarkTheme.palette.ink)
+                Text("共 ${episodes.size} 集", color = QuarkTheme.palette.sub,
+                    style = MaterialTheme.typography.bodyMedium.tabular)
+            }
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(62.dp),
+                state = sheetGrid,
+                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                itemsIndexed(episodes, key = { _, episode -> episode.entry.fid }) { index, episode ->
+                    VideoChoice(
+                        label = (episode.episode ?: (index + 1)).toString(),
+                        description = episode.displayLabel,
+                        current = current == index,
+                        centered = true,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        select(index)
+                        onDismiss()
                     }
                 }
             }
@@ -316,8 +673,13 @@ private fun SeriesChoices(source: ResolvedSource.Series, playback: CoordinatorSt
 }
 
 @Composable
-private fun MovieChoices(source: ResolvedSource.MovieFolder, selected: Int, select: (Int) -> Unit) {
-    SectionHeader("正片版本")
+private fun MovieChoices(
+    source: ResolvedSource.MovieFolder,
+    selected: Int,
+    select: (Int) -> Unit,
+    showTopDivider: Boolean = true
+) {
+    SectionHeader("正片版本", showDivider = showTopDivider)
     if (selected < 0) {
         when {
             source.lastFileMissing -> DetailNotice("上次观看的文件已不存在，请重新选择版本")
@@ -365,13 +727,13 @@ private fun VideoChoice(
         modifier.heightIn(min = QuarkSpacing.MinTouchTarget).clip(RoundedCornerShape(12.dp))
             .background(if (current) palette.brand else palette.well)
             .selectable(selected = current, role = Role.RadioButton, onClick = onClick)
-            .padding(horizontal = if (centered) 12.dp else 14.dp, vertical = 7.dp),
+            .padding(horizontal = if (centered) 6.dp else 14.dp, vertical = 7.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp, if (centered) Alignment.CenterHorizontally else Alignment.Start),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        if (current) Icon(QuarkIcons.Sound, null, Modifier.size(16.dp), tint = color)
+        if (current) Icon(QuarkIcons.Sound, null, Modifier.size(if (centered) 14.dp else 16.dp), tint = color)
         Text(label, Modifier.clearAndSetSemantics { contentDescription = description },
-            style = MaterialTheme.typography.labelLarge.tabular, color = color, maxLines = if (centered) 2 else 3,
+            style = MaterialTheme.typography.labelLarge.tabular, color = color, maxLines = if (centered) 1 else 3,
             textAlign = if (centered) TextAlign.Center else TextAlign.Start, overflow = TextOverflow.Ellipsis)
     }
 }
@@ -406,9 +768,9 @@ private fun Overview(text: String) {
 }
 
 @Composable
-private fun CastRow(cast: List<TmdbCastMember>) {
+private fun CastRow(cast: List<TmdbCastMember>, showTopDivider: Boolean = true) {
     val palette = QuarkTheme.palette
-    SectionHeader("演员")
+    SectionHeader("演员", showDivider = showTopDivider)
     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         items(cast.take(20)) { actor ->
             Column(Modifier.width(82.dp), horizontalAlignment = Alignment.CenterHorizontally) {

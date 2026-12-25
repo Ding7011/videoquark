@@ -15,12 +15,15 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -28,8 +31,11 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.roundToInt
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
@@ -72,7 +78,14 @@ fun VideoPlayerPanel(
     onPaused: () -> Unit,
     onEnded: () -> Unit,
     hasNextEpisode: Boolean = false,
-    onNextEpisode: (() -> Unit)? = null
+    onNextEpisode: (() -> Unit)? = null,
+    maxPlayerHeight: Dp? = null,
+    playerCornerRadius: Dp = 0.dp,
+    pickerTitle: String = "选集",
+    pickerItems: List<PlayerPickerItem> = emptyList(),
+    pickerCurrentIndex: Int = -1,
+    pickerCompactGrid: Boolean = true,
+    onSelectPickerItem: ((Int) -> Unit)? = null
 ) {
     val player = playbackSession.playerFlow.collectAsStateWithLifecycle().value
     val status by playbackSession.status.collectAsStateWithLifecycle()
@@ -127,7 +140,14 @@ fun VideoPlayerPanel(
 
     Column(Modifier.fillMaxWidth()) {
         // Changing bounds must not replace the AndroidView or prepare the media again.
-        val bounds = if (fullscreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(16f / 9)
+        val bounds = if (fullscreen) {
+            Modifier.fillMaxSize()
+        } else {
+            val frameShape = if (playerCornerRadius > 0.dp) RoundedCornerShape(playerCornerRadius) else null
+            Modifier.fillMaxWidth()
+                .videoFrameBounds(maxPlayerHeight)
+                .then(if (frameShape != null) Modifier.clip(frameShape) else Modifier)
+        }
         Box(bounds.background(Color.Black), contentAlignment = Alignment.Center) {
             VideoSurface(player)
             PlaybackFeedback(
@@ -161,7 +181,12 @@ fun VideoPlayerPanel(
                         }
                     },
                     onToggleFullscreen = { if (fullscreen) exitFullscreen() else onFullscreenChange(true) },
-                    onNextEpisode = onNextEpisode.takeIf { hasNextEpisode }
+                    onNextEpisode = onNextEpisode.takeIf { hasNextEpisode },
+                    pickerTitle = pickerTitle,
+                    pickerItems = pickerItems,
+                    pickerCurrentIndex = pickerCurrentIndex,
+                    pickerCompactGrid = pickerCompactGrid,
+                    onSelectPickerItem = onSelectPickerItem
                 )
             }
         }
@@ -175,6 +200,19 @@ fun VideoPlayerPanel(
             )
         }
     }
+}
+
+/**
+ * Sizes the non-fullscreen player box to 16:9 while strictly capping height to [maxHeight]
+ * so controls and TransportBar are never clipped inside a verticalScroll container.
+ */
+private fun Modifier.videoFrameBounds(maxHeight: Dp?): Modifier = layout { measurable, constraints ->
+    val width = constraints.maxWidth
+    val idealHeight = (width * 9f / 16f).roundToInt()
+    val maxAllowed = maxHeight?.roundToPx()?.coerceAtMost(constraints.maxHeight) ?: constraints.maxHeight
+    val height = idealHeight.coerceAtMost(maxAllowed).coerceAtLeast(constraints.minHeight)
+    val placeable = measurable.measure(Constraints.fixed(width, height))
+    layout(width, height) { placeable.placeRelative(0, 0) }
 }
 
 private fun Player.togglePlayback() {
