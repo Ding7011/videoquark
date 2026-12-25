@@ -1,6 +1,5 @@
 package com.quarkmedia.player.ui
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -9,7 +8,6 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,12 +27,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
@@ -42,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -101,14 +100,30 @@ fun LibraryScreen(
         label = "headerDivider"
     )
     val fadeMs = if (reducedMotion) 0 else 180
+    val inRail = LocalNavigationRailActive.current
     BoxWithConstraints(Modifier.fillMaxSize().background(palette.paper), contentAlignment = Alignment.TopCenter) {
-        val wide = maxWidth >= 600.dp
-        val padding = QuarkSpacing.horizontalPadding(maxWidth)
+        val contentWidth = maxWidth
+        val gridSpec = AdaptiveLayout.libraryGridSpec(contentWidth)
+        val wideContent = contentWidth >= 520.dp
+        val padding = QuarkSpacing.horizontalPadding(contentWidth)
         val headerLimit = maxHeight * 0.65f
-        Column(Modifier.widthIn(max = 1140.dp).fillMaxSize().padding(horizontal = padding)) {
+        Column(
+            Modifier.widthIn(max = AdaptiveLayout.LibraryMaxContentWidth)
+                .fillMaxSize()
+                .padding(horizontal = padding)
+        ) {
             // In a short split-screen window the controls can scroll without hiding the whole grid.
             Column(Modifier.heightIn(max = headerLimit).verticalScroll(rememberScrollState())) {
-                LibraryHeader(label, state, keyword, model::changeKeyword, refresh, openSettings)
+                LibraryHeader(
+                    label = label,
+                    state = state,
+                    keyword = keyword,
+                    changeKeyword = model::changeKeyword,
+                    refresh = refresh,
+                    openSettings = openSettings,
+                    inRail = inRail,
+                    contentWidth = contentWidth
+                )
                 if (state.guest) {
                     Text("临时游客会话，仅浏览目录首页，观看记录不会保存",
                         polite.padding(bottom = 10.dp), color = palette.sub, style = MaterialTheme.typography.bodyMedium)
@@ -132,18 +147,18 @@ fun LibraryScreen(
                 modifier = Modifier.weight(1f).fillMaxWidth()
             ) {
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = if (wide) 156.dp else 112.dp),
+                    columns = GridCells.Adaptive(minSize = gridSpec.minCellWidth),
                     state = grid,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(if (wide) 26.dp else 20.dp),
-                    horizontalArrangement = Arrangement.spacedBy(if (wide) 20.dp else 15.dp)
+                    verticalArrangement = Arrangement.spacedBy(gridSpec.verticalSpacing),
+                    horizontalArrangement = Arrangement.spacedBy(gridSpec.horizontalSpacing)
                 ) {
                     val recent = state.recent
                     val progress = state.progress
                     if (keyword.isBlank() && recent != null && progress != null) {
                         item(key = RESUME_KEY, span = { GridItemSpan(maxLineSpan) }) {
-                            ContinueWatching(recent, progress) { openDetail(recent.detail()) }
+                            ContinueWatching(recent, progress, wide = wideContent) { openDetail(recent.detail()) }
                         }
                     }
                     when {
@@ -162,7 +177,7 @@ fun LibraryScreen(
                             }
                         }
                         state.searching || (state.loading && !state.hasCache) ->
-                            items(6) { index -> SkeletonPoster(index == 0, reducedMotion) }
+                            items(gridSpec.skeletonCount) { index -> SkeletonPoster(index == 0, reducedMotion) }
                         else -> item(span = { GridItemSpan(maxLineSpan) }) {
                             LibraryEmpty(state, label, keyword.isNotBlank(), refresh, clear,
                                 openSettings, sessionModel::logout)
@@ -230,36 +245,97 @@ private fun rememberLibraryGrid(model: LibraryViewModel, state: LibraryUiState):
 
 @Composable
 private fun LibraryHeader(
-    label: String, state: LibraryUiState, keyword: String, changeKeyword: (String) -> Unit,
-    refresh: () -> Unit, openSettings: () -> Unit
+    label: String,
+    state: LibraryUiState,
+    keyword: String,
+    changeKeyword: (String) -> Unit,
+    refresh: () -> Unit,
+    openSettings: () -> Unit,
+    inRail: Boolean,
+    contentWidth: Dp
+) {
+    val palette = QuarkTheme.palette
+    val touch = Modifier.size(QuarkSpacing.MinTouchTarget)
+    val singleRow = inRail && contentWidth >= 500.dp && LocalDensity.current.fontScale <= 1.5f
+    if (singleRow) {
+        val searchWidth = (contentWidth * 0.34f).coerceIn(240.dp, 360.dp)
+        Row(
+            Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    label,
+                    Modifier.semantics { heading() },
+                    fontSize = 32.sp,
+                    lineHeight = 40.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = palette.ink,
+                    maxLines = 1
+                )
+                KinoBrandMark(Modifier.padding(start = 10.dp).size(22.dp, 20.dp))
+            }
+            Spacer(Modifier.weight(1f))
+            LibrarySearchField(
+                label = label,
+                keyword = keyword,
+                changeKeyword = changeKeyword,
+                pill = true,
+                modifier = Modifier.width(searchWidth)
+            )
+            LibraryRefreshButton(state, refresh)
+        }
+    } else {
+        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, Modifier.semantics { heading() }, fontSize = 32.sp, lineHeight = 40.sp,
+                    fontWeight = FontWeight.ExtraBold, color = palette.ink)
+                KinoBrandMark(Modifier.padding(start = 10.dp).size(22.dp, 20.dp))
+            }
+            LibraryRefreshButton(state, refresh)
+            if (!inRail) {
+                IconButton(onClick = openSettings, modifier = touch) {
+                    Icon(QuarkIcons.Gear, "设置", tint = palette.ink)
+                }
+            }
+        }
+        LibrarySearchField(
+            label = label,
+            keyword = keyword,
+            changeKeyword = changeKeyword,
+            pill = false,
+            modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+        )
+    }
+}
+
+@Composable
+private fun LibraryRefreshButton(state: LibraryUiState, refresh: () -> Unit) {
+    val palette = QuarkTheme.palette
+    IconButton(
+        onClick = refresh,
+        enabled = !state.loading && state.issue != Issue.SESSION,
+        modifier = Modifier.size(QuarkSpacing.MinTouchTarget).semantics { contentDescription = "刷新片库" }
+    ) {
+        if (state.loading) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+        else Icon(QuarkIcons.Refresh, null, tint = palette.ink)
+    }
+}
+
+@Composable
+private fun LibrarySearchField(
+    label: String,
+    keyword: String,
+    changeKeyword: (String) -> Unit,
+    pill: Boolean,
+    modifier: Modifier = Modifier
 ) {
     val palette = QuarkTheme.palette
     val focus = LocalFocusManager.current
-    val touch = Modifier.size(QuarkSpacing.MinTouchTarget)
-    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-            Text(label, Modifier.semantics { heading() }, fontSize = 32.sp, lineHeight = 40.sp,
-                fontWeight = FontWeight.ExtraBold, color = palette.ink)
-            Canvas(Modifier.padding(start = 10.dp).size(22.dp, 20.dp)) {
-                val stroke = 5.dp.toPx()
-                drawLine(palette.rose, Offset(3.dp.toPx(), size.height), Offset(10.dp.toPx(), 0f),
-                    stroke, StrokeCap.Round)
-                drawLine(palette.brand, Offset(12.dp.toPx(), size.height), Offset(19.dp.toPx(), 0f),
-                    stroke, StrokeCap.Round)
-            }
-        }
-        IconButton(onClick = refresh, enabled = !state.loading && state.issue != Issue.SESSION,
-            modifier = touch.semantics { contentDescription = "刷新片库" }) {
-            if (state.loading) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-            else Icon(QuarkIcons.Refresh, null, tint = palette.ink)
-        }
-        IconButton(onClick = openSettings, modifier = touch) {
-            Icon(QuarkIcons.Gear, "设置", tint = palette.ink)
-        }
-    }
+    val shape = if (pill) RoundedCornerShape(24.dp) else RoundedCornerShape(16.dp)
     Row(
-        Modifier.fillMaxWidth().padding(bottom = 12.dp).background(palette.well, RoundedCornerShape(16.dp))
-            .padding(start = 15.dp),
+        modifier.background(palette.well, shape).padding(start = 15.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(QuarkIcons.Search, null, Modifier.size(21.dp), tint = palette.sub)
@@ -282,7 +358,7 @@ private fun LibraryHeader(
             }
         )
         if (keyword.isNotEmpty()) {
-            IconButton(onClick = { changeKeyword("") }, modifier = touch) {
+            IconButton(onClick = { changeKeyword("") }, modifier = Modifier.size(QuarkSpacing.MinTouchTarget)) {
                 Icon(QuarkIcons.Clear, "清空搜索", Modifier.size(20.dp), tint = palette.sub)
             }
         }
@@ -320,20 +396,26 @@ private fun Poster(item: LibraryItemEntity, modifier: Modifier) {
 }
 
 @Composable
-private fun ContinueWatching(item: LibraryItemEntity, progress: WatchProgressEntity, open: () -> Unit) {
+private fun ContinueWatching(
+    item: LibraryItemEntity,
+    progress: WatchProgressEntity,
+    wide: Boolean,
+    open: () -> Unit
+) {
     val palette = QuarkTheme.palette
     Column(verticalArrangement = Arrangement.spacedBy(11.dp)) {
         Text("继续观看", Modifier.semantics { heading() },
             style = MaterialTheme.typography.titleLarge, color = palette.ink)
         Row(
-            Modifier.widthIn(max = 520.dp).fillMaxWidth().clip(RoundedCornerShape(18.dp))
+            Modifier.widthIn(max = if (wide) 640.dp else 520.dp).fillMaxWidth().clip(RoundedCornerShape(18.dp))
                 .background(palette.card)
                 .border(0.5.dp, palette.rule, RoundedCornerShape(18.dp))
-                .clickable(role = Role.Button, onClickLabel = "继续观看", onClick = open).padding(12.dp),
+                .clickable(role = Role.Button, onClickLabel = "继续观看", onClick = open)
+                .padding(if (wide) 14.dp else 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
+            horizontalArrangement = Arrangement.spacedBy(if (wide) 16.dp else 14.dp)
         ) {
-            Poster(item, Modifier.width(54.dp))
+            Poster(item, Modifier.width(if (wide) 68.dp else 54.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 LibraryTitle(item)
                 val duration = progress.durationMs
@@ -352,8 +434,20 @@ private fun ContinueWatching(item: LibraryItemEntity, progress: WatchProgressEnt
                     )
                 }
             }
-            Box(Modifier.size(40.dp).background(palette.brand, CircleShape), contentAlignment = Alignment.Center) {
-                Icon(QuarkIcons.Play, null, Modifier.size(19.dp), tint = palette.onBrand)
+            if (wide) {
+                Row(
+                    Modifier.background(palette.brand, RoundedCornerShape(22.dp))
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(QuarkIcons.Play, null, Modifier.size(16.dp), tint = palette.onBrand)
+                    Text("继续播放", color = palette.onBrand, style = MaterialTheme.typography.labelLarge)
+                }
+            } else {
+                Box(Modifier.size(40.dp).background(palette.brand, CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(QuarkIcons.Play, null, Modifier.size(19.dp), tint = palette.onBrand)
+                }
             }
         }
     }

@@ -125,9 +125,14 @@ fun LoginScreen(model: AppSessionViewModel) {
             if (!palette.isDark) drawRect(sky)
         }
     }) {
+        val tier = AdaptiveLayout.widthTier(maxWidth)
         val wide = maxWidth >= 720.dp
         val compact = maxHeight <= 720.dp
-        val qrSize = (maxHeight * .25f).coerceIn(168.dp, 224.dp)
+        val qrSize = if (tier == WindowWidthTier.Compact) {
+            (maxHeight * 0.25f).coerceIn(168.dp, 224.dp)
+        } else {
+            (maxHeight * 0.28f).coerceIn(176.dp, 240.dp)
+        }
         val waiting = state as? LoginState.Waiting
         Column(
             Modifier.fillMaxSize().windowInsetsPadding(QuarkInsets.SafeDrawing)
@@ -137,14 +142,17 @@ fun LoginScreen(model: AppSessionViewModel) {
             verticalArrangement = Arrangement.Center
         ) {
             if (wide) {
-                Row(Modifier.widthIn(max = 740.dp).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(36.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.widthIn(max = AdaptiveLayout.LoginWideMaxWidth).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(40.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     LoginTicket(state, qrSize, compact, model::refreshLogin, Modifier.weight(1.3f))
                     LoginActions(waiting, Modifier.weight(1f))
                 }
             } else {
-                val width = Modifier.widthIn(max = 400.dp).fillMaxWidth()
+                val maxCardWidth = if (tier == WindowWidthTier.Compact) 400.dp else 460.dp
+                val width = Modifier.widthIn(max = maxCardWidth).fillMaxWidth()
                 LoginTicket(state, qrSize, compact, model::refreshLogin, width)
                 Spacer(Modifier.height(if (compact) 15.dp else 22.dp))
                 LoginActions(waiting, width)
