@@ -8,6 +8,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -20,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
@@ -395,27 +397,151 @@ fun AppNavHost(
             StartupState.Authenticated -> nav.current
         }
         val back: () -> Unit = { nav = Navigation(nav.tab) }
+        val settingsLeave = remember { SettingsLeaveController() }
         when (route) {
             AppRoute.Login -> {
                 SideEffect { nav = Navigation() }
                 LoginScreen(model)
             }
-            AppRoute.Settings -> SettingsScreen(model, onBack = back)
             is AppRoute.Detail -> detail(model, route) {
                 model.detailOwner.viewModelStore.clear()
                 back()
             }
-            AppRoute.TvLibrary, AppRoute.MovieLibrary -> Scaffold(
-                contentWindowInsets = QuarkInsets.TopBar,
-                bottomBar = { LibraryTabs(nav.tab) { nav = Navigation(it) } }
-            ) { padding ->
-                Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
-                    library(model, nav.tab, { nav = Navigation(nav.tab, AppRoute.Settings) }) { page ->
-                        nav = Navigation(if (page is AppRoute.TvDetail) MediaType.TV else MediaType.MOVIE, page)
+            AppRoute.Settings, AppRoute.TvLibrary, AppRoute.MovieLibrary -> {
+                BoxWithConstraints(Modifier.fillMaxSize()) {
+                    val useRail = AdaptiveLayout.useNavigationRail(maxWidth)
+                    if (useRail) {
+                        val openTab: (String) -> Unit = { targetTab ->
+                            if (route == AppRoute.Settings) {
+                                settingsLeave.requestLeave { nav = Navigation(targetTab) }
+                            } else if (nav.tab != targetTab) {
+                                nav = Navigation(targetTab)
+                            }
+                        }
+                        val openSettings: () -> Unit = {
+                            if (route != AppRoute.Settings) {
+                                nav = Navigation(nav.tab, AppRoute.Settings)
+                            }
+                        }
+                        CompositionLocalProvider(LocalNavigationRailActive provides true) {
+                            Row(Modifier.fillMaxSize().background(QuarkTheme.palette.paper)) {
+                                KinoNavigationRail(
+                                    currentRoute = route,
+                                    onSelectTab = openTab,
+                                    onSelectSettings = openSettings
+                                )
+                                Box(
+                                    Modifier.weight(1f)
+                                        .fillMaxHeight()
+                                        .windowInsetsPadding(QuarkInsets.RailContent)
+                                        .consumeWindowInsets(QuarkInsets.RailContent)
+                                ) {
+                                    when (route) {
+                                        AppRoute.Settings -> SettingsScreen(
+                                            model = model,
+                                            onBack = back,
+                                            embeddedInRail = true,
+                                            leaveController = settingsLeave
+                                        )
+                                        else -> library(model, nav.tab, openSettings) { page ->
+                                            nav = Navigation(
+                                                if (page is AppRoute.TvDetail) MediaType.TV else MediaType.MOVIE,
+                                                page
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        when (route) {
+                            AppRoute.Settings -> SettingsScreen(model, onBack = back)
+                            else -> Scaffold(
+                                contentWindowInsets = QuarkInsets.TopBar,
+                                bottomBar = { LibraryTabs(nav.tab) { nav = Navigation(it) } }
+                            ) { padding ->
+                                Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+                                    library(model, nav.tab, { nav = Navigation(nav.tab, AppRoute.Settings) }) { page ->
+                                        nav = Navigation(
+                                            if (page is AppRoute.TvDetail) MediaType.TV else MediaType.MOVIE,
+                                            page
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun KinoNavigationRail(
+    currentRoute: AppRoute,
+    onSelectTab: (String) -> Unit,
+    onSelectSettings: () -> Unit
+) {
+    val palette = QuarkTheme.palette
+    val itemColors = NavigationRailItemDefaults.colors(
+        selectedIconColor = palette.brand,
+        selectedTextColor = palette.brand,
+        unselectedIconColor = palette.sub,
+        unselectedTextColor = palette.sub,
+        indicatorColor = palette.tint
+    )
+    Row(Modifier.fillMaxHeight()) {
+        NavigationRail(
+            modifier = Modifier.widthIn(min = AdaptiveLayout.NavigationRailWidth),
+            containerColor = palette.card,
+            windowInsets = QuarkInsets.Rail,
+            header = {
+                Column(
+                    modifier = Modifier.padding(top = 14.dp, bottom = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    KinoBrandMark(Modifier.size(24.dp, 22.dp))
+                    Text(
+                        "Kino",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.ink
+                    )
+                }
+            }
+        ) {
+            val tvSelected = currentRoute == AppRoute.TvLibrary
+            NavigationRailItem(
+                selected = tvSelected,
+                onClick = { onSelectTab(MediaType.TV) },
+                icon = { Icon(if (tvSelected) QuarkIcons.TvFill else QuarkIcons.Tv, null, Modifier.size(24.dp)) },
+                label = { Text("剧集") },
+                colors = itemColors
+            )
+            Spacer(Modifier.height(8.dp))
+            val movieSelected = currentRoute == AppRoute.MovieLibrary
+            NavigationRailItem(
+                selected = movieSelected,
+                onClick = { onSelectTab(MediaType.MOVIE) },
+                icon = { Icon(if (movieSelected) QuarkIcons.MovieFill else QuarkIcons.Movie, null, Modifier.size(24.dp)) },
+                label = { Text("电影") },
+                colors = itemColors
+            )
+            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.weight(1f))
+            val settingsSelected = currentRoute == AppRoute.Settings
+            NavigationRailItem(
+                selected = settingsSelected,
+                onClick = onSelectSettings,
+                icon = { Icon(QuarkIcons.Gear, null, Modifier.size(24.dp)) },
+                label = { Text("设置") },
+                colors = itemColors
+            )
+            Spacer(Modifier.height(12.dp))
+        }
+        VerticalDivider(thickness = 0.5.dp, color = palette.rule)
     }
 }
 

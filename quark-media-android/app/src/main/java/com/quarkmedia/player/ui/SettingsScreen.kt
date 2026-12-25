@@ -140,9 +140,24 @@ private enum class Confirmation(val title: String, val confirm: String, val desc
     Logout("退出夸克账号？", "退出登录", "将清除本机的夸克登录信息，未保存的修改会丢失。网盘文件和已保存的个人 TMDB 令牌会保留。")
 }
 
+@Stable
+class SettingsLeaveController {
+    internal var onLeaveRequest: ((proceed: () -> Unit) -> Unit)? = null
+
+    fun requestLeave(proceed: () -> Unit) {
+        val handler = onLeaveRequest
+        if (handler != null) handler(proceed) else proceed()
+    }
+}
+
 @UnstableApi
 @Composable
-fun SettingsScreen(model: AppSessionViewModel, onBack: () -> Unit) {
+fun SettingsScreen(
+    model: AppSessionViewModel,
+    onBack: () -> Unit,
+    embeddedInRail: Boolean = false,
+    leaveController: SettingsLeaveController? = null
+) {
     val active by model.sessionScope.collectAsStateWithLifecycle()
     val session = active ?: return
     val hasCustom by model.secretVault.customTmdbTokenConfigured.collectAsStateWithLifecycle()
@@ -152,6 +167,7 @@ fun SettingsScreen(model: AppSessionViewModel, onBack: () -> Unit) {
     val focus = LocalFocusManager.current
     val snackbarHostState = remember { SnackbarHostState() }
     var confirmation by remember(session) { mutableStateOf<Confirmation?>(null) }
+    var pendingLeave by remember(session) { mutableStateOf<(() -> Unit)?>(null) }
     LaunchedEffect(form) { form.load() }
     LaunchedEffect(form.feedback) {
         val message = form.feedback ?: return@LaunchedEffect
@@ -159,11 +175,31 @@ fun SettingsScreen(model: AppSessionViewModel, onBack: () -> Unit) {
         if (form.feedback == message) form.feedback = null
     }
 
-    val back: () -> Unit = {
+    val requestLeave: (() -> Unit) -> Unit = { proceed ->
         if (!form.busy) {
-            if (form.dirty) confirmation = Confirmation.Discard else onBack()
+            if (form.dirty) {
+                pendingLeave = proceed
+                confirmation = Confirmation.Discard
+            } else {
+                proceed()
+            }
         }
     }
+    val currentRequestLeave by rememberUpdatedState(requestLeave)
+    DisposableEffect(leaveController) {
+        if (leaveController != null) {
+            val handler: (() -> Unit) -> Unit = { proceed -> currentRequestLeave(proceed) }
+            leaveController.onLeaveRequest = handler
+            onDispose {
+                if (leaveController.onLeaveRequest === handler) {
+                    leaveController.onLeaveRequest = null
+                }
+            }
+        } else {
+            onDispose {}
+        }
+    }
+    val back: () -> Unit = { requestLeave(onBack) }
     BackHandler(onBack = back)
 
     val palette = QuarkTheme.palette
@@ -173,38 +209,53 @@ fun SettingsScreen(model: AppSessionViewModel, onBack: () -> Unit) {
         snackbarHost = {
             SnackbarHost(
                 hostState = snackbarHostState,
-                modifier = Modifier.imePadding().windowInsetsPadding(QuarkInsets.BottomBar)
+                modifier = if (embeddedInRail) Modifier.imePadding()
+                else Modifier.imePadding().windowInsetsPadding(QuarkInsets.BottomBar)
             )
         }
     ) { _ ->
+        val containerInsets = if (embeddedInRail) Modifier.imePadding()
+        else Modifier.imePadding().windowInsetsPadding(QuarkInsets.SafeDrawing)
         BoxWithConstraints(
-            Modifier.fillMaxSize().background(palette.paper).imePadding().windowInsetsPadding(QuarkInsets.SafeDrawing),
+            Modifier.fillMaxSize().background(palette.paper).then(containerInsets),
             contentAlignment = Alignment.TopCenter
         ) {
             val padding = QuarkSpacing.horizontalPadding(maxWidth)
             val canSave = form.dirty && form.warning == null && !form.busy
-            Column(Modifier.widthIn(max = 660.dp).fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth().heightIn(min = 58.dp).padding(horizontal = padding - 10.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) {
-                        IconButton(onClick = back, enabled = !form.busy) {
-                            Icon(QuarkIcons.Back, contentDescription = "返回片库")
-                        }
+            val maxWidthLimit = if (embeddedInRail) AdaptiveLayout.SettingsRailMaxWidth
+            else AdaptiveLayout.SettingsCompactMaxWidth
+            val saveAction: () -> Unit = {
+                focus.clearFocus()
+                tasks.launch { form.save() }
+            }
+            Column(Modifier.widthIn(max = maxWidthLimit).fillMaxWidth()) {
+                if (embeddedInRail) {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 64.dp)
+                            .padding(horizontal = padding, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "设置",
+                            Modifier.weight(1f).semantics { heading() },
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = palette.ink
+                        )
+                        SettingsSaveAction(canSave, saveAction)
                     }
-                    Text("设置", style = MaterialTheme.typography.titleLarge, color = palette.ink)
-                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                        if (canSave) {
-                            Button(
-                                onClick = {
-                                    focus.clearFocus()
-                                    tasks.launch { form.save() }
-                                },
-                                shape = RoundedCornerShape(20.dp),
-                                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
-                                modifier = Modifier.heightIn(min = 40.dp)
-                            ) { Text("保存") }
-                        } else {
-                            TextButton(enabled = false, onClick = {}) { Text("保存") }
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 58.dp).padding(horizontal = padding - 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(Modifier.weight(1f)) {
+                            IconButton(onClick = back, enabled = !form.busy) {
+                                Icon(QuarkIcons.Back, contentDescription = "返回片库")
+                            }
+                        }
+                        Text("设置", style = MaterialTheme.typography.titleLarge, color = palette.ink)
+                        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                            SettingsSaveAction(canSave, saveAction)
                         }
                     }
                 }
@@ -225,14 +276,19 @@ fun SettingsScreen(model: AppSessionViewModel, onBack: () -> Unit) {
     confirmation?.let { action ->
         val destructive = action != Confirmation.Discard
         AlertDialog(
-            onDismissRequest = { confirmation = null },
+            onDismissRequest = {
+                confirmation = null
+                pendingLeave = null
+            },
             title = { Text(action.title) },
             text = action.description?.let { description -> { Text(description) } },
             confirmButton = {
                 TextButton(onClick = {
+                    val proceed = pendingLeave
                     confirmation = null
+                    pendingLeave = null
                     when (action) {
-                        Confirmation.Discard -> onBack()
+                        Confirmation.Discard -> (proceed ?: onBack)()
                         Confirmation.ClearHistory -> tasks.launch { form.clearHistory() }
                         Confirmation.Logout -> {
                             form.busy = true
@@ -243,11 +299,28 @@ fun SettingsScreen(model: AppSessionViewModel, onBack: () -> Unit) {
                 }) { Text(action.confirm, color = if (destructive) palette.alert else palette.brand) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmation = null }) {
+                TextButton(onClick = {
+                    confirmation = null
+                    pendingLeave = null
+                }) {
                     Text(if (action == Confirmation.Discard) "继续编辑" else "取消")
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun SettingsSaveAction(canSave: Boolean, onSave: () -> Unit) {
+    if (canSave) {
+        Button(
+            onClick = onSave,
+            shape = RoundedCornerShape(20.dp),
+            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
+            modifier = Modifier.heightIn(min = 40.dp)
+        ) { Text("保存") }
+    } else {
+        TextButton(enabled = false, onClick = {}) { Text("保存") }
     }
 }
 

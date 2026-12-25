@@ -2,11 +2,15 @@ package com.quarkmedia.player.ui.theme
 
 import android.provider.Settings
 import androidx.annotation.DrawableRes
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -17,7 +21,10 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -250,6 +257,39 @@ object QuarkInsets {
 
     val SafeDrawing: WindowInsets
         @Composable get() = WindowInsets.safeDrawing
+
+    /** Left NavigationRail consumes Top + Bottom + Start system bars & cutouts, unaffected by IME. */
+    val Rail: WindowInsets
+        @Composable get() = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+            .only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Start)
+
+    /** Main content beside NavigationRail consumes Top + Bottom + End; screens add imePadding where needed. */
+    val RailContent: WindowInsets
+        @Composable get() = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+            .only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.End)
+}
+
+/** Kino double-slash ticket accent shared by the tablet NavigationRail and library headers. */
+@Composable
+fun KinoBrandMark(modifier: Modifier = Modifier) {
+    val palette = QuarkTheme.palette
+    Canvas(modifier) {
+        val stroke = (size.minDimension * 0.24f).coerceAtLeast(3.dp.toPx())
+        drawLine(
+            color = palette.rose,
+            start = Offset(size.width * 0.14f, size.height),
+            end = Offset(size.width * 0.45f, 0f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = palette.brand,
+            start = Offset(size.width * 0.55f, size.height),
+            end = Offset(size.width * 0.86f, 0f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+    }
 }
 
 /**

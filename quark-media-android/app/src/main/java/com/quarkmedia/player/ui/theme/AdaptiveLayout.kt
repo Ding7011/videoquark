@@ -1,8 +1,12 @@
 package com.quarkmedia.player.ui.theme
 
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+
+/** True when the host shell renders the tablet NavigationRail (which owns the Settings entry). */
+val LocalNavigationRailActive = staticCompositionLocalOf { false }
 
 /**
  * Window width breakpoints aligned with Material 3 canonical classes and tuned for

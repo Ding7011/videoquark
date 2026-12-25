@@ -1,6 +1,7 @@
 package com.quarkmedia.player
 
 import androidx.compose.ui.unit.dp
+import com.quarkmedia.player.ui.SettingsLeaveController
 import com.quarkmedia.player.ui.theme.AdaptiveLayout
 import com.quarkmedia.player.ui.theme.DetailLayoutMode
 import com.quarkmedia.player.ui.theme.WindowWidthTier
@@ -179,5 +180,20 @@ class AdaptiveLayoutTest {
         assertEquals(24.dp, AdaptiveLayout.playerEdgeGuard(412.dp))
         assertEquals(28.dp, AdaptiveLayout.playerEdgeGuard(800.dp))
         assertEquals(28.dp, AdaptiveLayout.playerEdgeGuard(1280.dp))
+    }
+
+    @Test
+    fun settingsLeaveControllerProceedsWhenUnboundAndDefersWhenIntercepted() {
+        val controller = SettingsLeaveController()
+        var target = ""
+        controller.requestLeave { target = "tv" }
+        assertEquals("tv", target)
+
+        var deferred: (() -> Unit)? = null
+        controller.onLeaveRequest = { proceed -> deferred = proceed }
+        controller.requestLeave { target = "movie" }
+        assertEquals("tv", target)
+        deferred?.invoke()
+        assertEquals("movie", target)
     }
 }
