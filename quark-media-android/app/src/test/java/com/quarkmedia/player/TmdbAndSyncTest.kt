@@ -78,6 +78,81 @@ class TmdbAndSyncTest {
         assertNotEquals(hash, TmdbNameParser.sourceNameHash("风.mp4"))
     }
 
+    @Test fun bracketEnclosedMiddleSeasonAndBilingualTitlesGenerateCleanCandidates() = runTest {
+        // Bracket-enclosed Chinese titles (e.g. "[超时空辉夜姬！]", "[字幕组][片名][1080P]")
+        assertEquals(
+            listOf(TmdbQuery("超时空辉夜姬！")),
+            TmdbNameParser.searchCandidates("[超时空辉夜姬！]")
+        )
+        assertEquals(
+            listOf(TmdbQuery("超时空辉夜姬！", "2026"), TmdbQuery("超时空辉夜姬！")),
+            TmdbNameParser.searchCandidates("[超时空辉夜姬！] (2026)")
+        )
+        assertEquals(
+            TmdbQuery("超时空辉夜姬！"),
+            TmdbNameParser.searchCandidates("[字幕组][超时空辉夜姬！][1080P].mkv").first()
+        )
+        assertEquals(
+            listOf(TmdbQuery("超时空辉夜姬！")),
+            TmdbNameParser.searchCandidates("《超时空辉夜姬！》4K.mp4")
+        )
+
+        // Mid-string Chinese/Japanese season markers + bilingual CJK/Kana split + bracket year
+        val ice = TmdbNameParser.parseLibraryTitle("冰之城墙 第2季 氷の城壁 第2期 (2026)")
+        assertEquals(2, ice.seasonNumber)
+        assertEquals("冰之城墙 氷の城壁 (2026)", ice.mainTitle)
+        val iceQueries = TmdbNameParser.searchCandidates(ice.mainTitle)
+        assertTrue(TmdbQuery("氷の城壁", "2026") in iceQueries)
+        assertTrue(TmdbQuery("氷の城壁") in iceQueries)
+        assertTrue(TmdbQuery("冰之城墙", "2026") in iceQueries)
+        assertTrue(TmdbQuery("冰之城墙") in iceQueries)
+
+        // English S02 / Season 2 tokens anywhere in TV names
+        val s4 = TmdbNameParser.parseLibraryTitle("怪奇物语 S04 (2022)")
+        assertEquals(4, s4.seasonNumber)
+        assertEquals("怪奇物语 (2022)", s4.mainTitle)
+        assertEquals(
+            listOf(TmdbQuery("怪奇物语", "2022"), TmdbQuery("怪奇物语")),
+            TmdbNameParser.searchCandidates(s4.mainTitle)
+        )
+        val bear = TmdbNameParser.parseLibraryTitle("The Bear Season 2 4K")
+        assertEquals(2, bear.seasonNumber)
+        assertEquals("The Bear 4K", bear.mainTitle)
+        assertEquals(listOf(TmdbQuery("The Bear")), TmdbNameParser.searchCandidates(bear.mainTitle))
+
+        // Bilingual Chinese + English split
+        val dualEn = TmdbNameParser.searchCandidates("狂飙 The Knockout (2023)")
+        assertEquals(
+            listOf(
+                TmdbQuery("狂飙 The Knockout", "2023"),
+                TmdbQuery("狂飙 The Knockout"),
+                TmdbQuery("狂飙", "2023"),
+                TmdbQuery("狂飙"),
+                TmdbQuery("The Knockout", "2023"),
+                TmdbQuery("The Knockout")
+            ),
+            dualEn
+        )
+
+        // End-to-end matchMedia verifies bilingual season-2 anime hits TMDB and requests season 2
+        val paths = mutableListOf<String>()
+        val client = client { req ->
+            paths.add(req.url.encodedPath)
+            when {
+                req.url.encodedPath == "/3/tv/283428/season/2" ->
+                    TmdbResponse(200, """{"poster_path":"/ice_s2.jpg","overview":"第二季简介"}""")
+                req.url.queryParameter("query") == "氷の城壁" && req.url.queryParameter("first_air_date_year") == null ->
+                    TmdbResponse(200, """{"results":[{"id":283428,"vote_average":8.4,"first_air_date":"2025-04-01","poster_path":"/ice_s1.jpg","overview":"主简介"}]}""")
+                else -> empty
+            }
+        }
+        val matched = client.matchMedia(TV, "冰之城墙 第2季 氷の城壁 第2期 (2026)") as TmdbLookupResult.Matched
+        assertEquals("283428", matched.match.tmdbId)
+        assertEquals(2, matched.match.seasonNumber)
+        assertTrue(matched.match.posterUrl!!.endsWith("/ice_s2.jpg"))
+        assertTrue("/3/tv/283428/season/2" in paths)
+    }
+
     @Test fun onlyTrustedImagesAndApiRequestsAreAccepted() = runTest {
         val image = "https://image.tmdb.org/t/p/w500/a.jpg"
         assertEquals(image, TmdbNameParser.imageUrl("/a.jpg"))

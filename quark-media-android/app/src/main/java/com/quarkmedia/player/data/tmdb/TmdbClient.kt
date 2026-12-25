@@ -53,11 +53,21 @@ object TmdbNameParser {
         """\.(mp4|mkv|avi|mov|wmv|flv|rmvb|rm|ts|m2ts|m4v|mpg|mpeg|webm|iso|3gp|vob|f4v|ogm)$""",
         RegexOption.IGNORE_CASE
     )
-    private val season = Regex("""^(.*?)第(.+?)季$""")
+    private val trailingSeason = Regex("""^(.*?)第(.+?)季$""")
+    private val cjkSeasonToken = Regex("""第\s*([零一二三四五六七八九十两0-9]+)\s*[季期]""")
+    private val englishSeasonToken = Regex("""(?i)(?<![a-z0-9])(?:season[\s._-]*|s)(\d{1,2})(?![a-z0-9])""")
     private val chineseSeason = Regex("""([一二三四五六七八九]?)十([一二三四五六七八九]?)""")
     private val brackets = Regex("""[(（\[【{]([^)）\]】}]*)[)）\]】}]""")
     private val aliasText = Regex("""[a-zA-Z\u3040-\u30ff]""")
     private val kana = Regex("""[\u3040-\u30ff]""")
+    private val hanzi = Regex("""[一-龥]""")
+    private val latin = Regex("""[a-zA-Z]""")
+    private val pureYear = Regex("""^((?:19|20)\d{2})$""")
+    private val multiSpace = Regex("""\s+""")
+    private val bracketNoise = Regex(
+        """^(?:.*?(?:字幕组|压制组|搬运组?|发布组|汉化组)|(?:更新至|全|共)?\d+[集话話]|完结|合集|全集|官中|简中|繁中|简日|繁日|双语|无水印|资源|电影|剧集|番剧|动画|国漫|日漫|美剧|韩剧|日剧)$""",
+        RegexOption.IGNORE_CASE
+    )
     // Use ASCII word boundaries like the original JS, including next to Chinese characters.
     private val tech = Regex(
         """(?<![a-z0-9_])(?:4k|8k|2160p|1080p|720p|480p|bluray|blu-ray|bdrip|webrip|web-dl|webdl|""" +
@@ -68,7 +78,7 @@ object TmdbNameParser {
     private val edition = Regex(
         """国语|粤语|国配|中字|中英字幕|中英双字|双语字幕|双字|高清|超清|蓝光|未删减版?|导演剪辑版?|加长版|修复版?|完整版?"""
     )
-    private val separators = Regex("""[._\s\p{Zs}—–-]+""")
+    private val separators = Regex("""[._\s\p{Zs}—–《》-]+""")
     private val yearToken = Regex("""(?:^|[\s._\-()\[\]【】（）])((?:19|20)\d{2})(?=$|[\s._\-()\[\]【】（）])""")
     private val yearSuffix = Regex("""[一-龥a-zA-Z]((?:19|20)\d{2})$""")
     private val titleText = Regex("""[a-zA-Z0-9_一-龥]""")
@@ -86,43 +96,122 @@ object TmdbNameParser {
     private val defaultImageHost: String = normalizeHost(BuildConfig.TMDB_IMAGE_HOST, "image.tmdb.org")
     internal val defaultApiHost: String = normalizeHost(BuildConfig.TMDB_API_HOST, "api.tmdb.org")
 
-    fun parseLibraryTitle(rawName: String): ParsedLibraryTitle {
-        val title = rawName.trim().replace(videoExt, "").trim()
-        val parts = season.matchEntire(title) ?: return ParsedLibraryTitle(title, title, 1)
-        val number = parts.groupValues[2].trim().replace('两', '二')
+    private fun parseSeasonNumber(raw: String): Int? {
+        val number = raw.trim().replace('两', '二')
         val digits = "零一二三四五六七八九"
         val value = number.toIntOrNull() ?: chineseSeason.matchEntire(number)?.let {
             val (tens, units) = it.destructured
             digits.indexOf(tens.ifEmpty { "一" }) * 10 + digits.indexOf(units.ifEmpty { "零" })
         } ?: number.singleOrNull()?.let { digits.indexOf(it) }
-        return ParsedLibraryTitle(title, parts.groupValues[1].trim(), value?.takeIf { it > 0 } ?: 1)
+        return value?.takeIf { it > 0 }
+    }
+
+    fun parseLibraryTitle(rawName: String): ParsedLibraryTitle {
+        val title = rawName.trim().replace(videoExt, "").trim()
+        val cjkMatches = cjkSeasonToken.findAll(title).toList()
+        if (cjkMatches.isNotEmpty()) {
+            val seasonNum = cjkMatches.firstNotNullOfOrNull { parseSeasonNumber(it.groupValues[1]) } ?: 1
+            val main = title.replace(cjkSeasonToken, " ").replace(multiSpace, " ").trim()
+            return ParsedLibraryTitle(title, main.ifEmpty { title }, seasonNum)
+        }
+        val trailing = trailingSeason.matchEntire(title)
+        if (trailing != null) {
+            val seasonNum = parseSeasonNumber(trailing.groupValues[2]) ?: 1
+            return ParsedLibraryTitle(title, trailing.groupValues[1].trim(), seasonNum)
+        }
+        val engMatch = englishSeasonToken.find(title)
+        if (engMatch != null) {
+            val seasonNum = engMatch.groupValues[1].toIntOrNull()?.takeIf { it > 0 } ?: 1
+            val main = title.replace(englishSeasonToken, " ").replace(multiSpace, " ").trim()
+            return ParsedLibraryTitle(title, main.ifEmpty { title }, seasonNum)
+        }
+        return ParsedLibraryTitle(title, title, 1)
     }
 
     private fun cleanTags(text: String) = text.replace(tech, " ").replace(edition, " ").trim()
 
+    private fun splitBilingualParts(text: String): List<String> {
+        val tokens = text.split(' ').filter { it.isNotEmpty() }
+        if (tokens.size < 2) return emptyList()
+        val parts = linkedSetOf<String>()
+        val hasKanaToken = tokens.any { kana.containsMatchIn(it) }
+        val hasNonKanaToken = tokens.any { !kana.containsMatchIn(it) }
+        if (hasKanaToken && hasNonKanaToken) {
+            val kanaPart = tokens.filter { kana.containsMatchIn(it) }.joinToString(" ").trim()
+            val nonKanaPart = tokens.filterNot { kana.containsMatchIn(it) }.joinToString(" ").trim()
+            if (kanaPart.isNotEmpty()) parts.add(kanaPart)
+            if (nonKanaPart.isNotEmpty() && titleText.containsMatchIn(nonKanaPart)) parts.add(nonKanaPart)
+        }
+        val cjkTokens = tokens.filter { hanzi.containsMatchIn(it) && !latin.containsMatchIn(it) && !kana.containsMatchIn(it) }
+        val latinTokens = tokens.filter { latin.containsMatchIn(it) && !hanzi.containsMatchIn(it) && !kana.containsMatchIn(it) }
+        if (cjkTokens.isNotEmpty() && latinTokens.isNotEmpty()) {
+            val cjkPart = cjkTokens.joinToString(" ").trim()
+            val latinPart = latinTokens.joinToString(" ").trim()
+            if (cjkPart.length >= 2) parts.add(cjkPart)
+            if (latinPart.length >= 3) parts.add(latinPart)
+        }
+        return parts.filter { it != text }
+    }
+
     fun searchCandidates(filename: String): List<TmdbQuery> {
         val aliases = mutableListOf<String>()
-        val name = filename.trim().replace(videoExt, "").replace(brackets) {
-            val alias = cleanTags(it.groupValues[1])
-            if (aliasText.containsMatchIn(alias)) aliases.add(alias)
+        val cjkBrackets = mutableListOf<String>()
+        var bracketYear: String? = null
+        val name = filename.trim().replace(videoExt, "").replace(brackets) { match ->
+            val rawInside = match.groupValues[1].trim()
+            val yearHit = pureYear.matchEntire(rawInside)?.groupValues?.get(1)?.takeIf { it.toInt() in 1900..2030 }
+            if (yearHit != null) {
+                if (bracketYear == null) bracketYear = yearHit
+            } else {
+                val alias = cleanTags(rawInside).replace(cjkSeasonToken, " ").replace(separators, " ").trim()
+                when {
+                    alias.isEmpty() -> Unit
+                    aliasText.containsMatchIn(alias) -> aliases.add(alias)
+                    titleText.containsMatchIn(alias) -> cjkBrackets.add(alias)
+                }
+            }
             " "
         }
-        val title = cleanTags(name).replace(separators, " ").trim()
-        if (title.isEmpty()) return emptyList()
+        val title = cleanTags(name).replace(cjkSeasonToken, " ").replace(separators, " ").trim()
         val candidates = linkedSetOf<TmdbQuery>()
         fun add(query: String, year: String = "") {
             if (query.isNotEmpty()) candidates.add(TmdbQuery(query, year))
         }
+        fun addWithOptionalYear(query: String, year: String?) {
+            if (query.isEmpty()) return
+            if (!year.isNullOrEmpty()) add(query, year)
+            add(query)
+        }
         val (japanese, other) = aliases.sortedByDescending { it.length }.partition(kana::containsMatchIn)
+        if (title.isEmpty()) {
+            val (noiseCjk, meaningfulCjk) = cjkBrackets.partition { bracketNoise.matches(it) }
+            japanese.forEach { addWithOptionalYear(it, bracketYear) }
+            meaningfulCjk.sortedByDescending { it.length }.forEach { addWithOptionalYear(it, bracketYear) }
+            other.filterNot { bracketNoise.matches(it) }.forEach { addWithOptionalYear(it, bracketYear) }
+            noiseCjk.forEach { addWithOptionalYear(it, bracketYear) }
+            return candidates.toList()
+        }
         japanese.forEach { add(it) }
-        add(title)
-        val year = (yearToken.find(title) ?: yearSuffix.find(title))?.groupValues?.get(1)
-        if (year != null && year.toInt() in 1900..2030) {
-            val withoutYear = title.replaceFirst(year, " ").replace(separators, " ").trim()
+        val inlineYear = (yearToken.find(title) ?: yearSuffix.find(title))?.groupValues?.get(1)
+            ?.takeIf { it.toInt() in 1900..2030 }
+        val effectiveYear = inlineYear ?: bracketYear
+        val baseTitle = if (inlineYear != null) {
+            add(title)
+            val withoutYear = title.replaceFirst(inlineYear, " ").replace(separators, " ").trim()
             if (titleText.containsMatchIn(withoutYear)) {
-                add(withoutYear, year)
+                add(withoutYear, inlineYear)
                 add(withoutYear)
+                withoutYear
+            } else title
+        } else {
+            if (bracketYear != null && titleText.containsMatchIn(title)) {
+                add(title, bracketYear)
             }
+            add(title)
+            title
+        }
+        for (part in splitBilingualParts(baseTitle)) {
+            addWithOptionalYear(part, effectiveYear)
         }
         other.forEach { add(it) }
         add(title.substringBefore(':').substringBefore('：').trim())
