@@ -21,6 +21,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
@@ -48,6 +49,7 @@ import com.quarkmedia.player.player.CoordinatorState
 import com.quarkmedia.player.player.PlaybackErrorKind
 import com.quarkmedia.player.player.PlaybackSession
 import com.quarkmedia.player.player.PlaybackStatus
+import com.quarkmedia.player.ui.theme.AdaptiveLayout
 import com.quarkmedia.player.ui.theme.QuarkIcons
 import com.quarkmedia.player.ui.theme.QuarkTheme
 import com.quarkmedia.player.ui.theme.tabular
@@ -340,17 +342,27 @@ private fun PlayerWindow(
         onDispose { player?.removeListener(listener) }
     }
     if (fullscreen) {
+        val configuration = LocalConfiguration.current
+        val forceLandscape = remember(activity, configuration) {
+            AdaptiveLayout.shouldForceLandscapeInFullscreen(activity.isInMultiWindowMode)
+        }
         DisposableEffect(activity, window) {
             val controller = WindowInsetsControllerCompat(window, window.decorView)
             val previousBehavior = controller.systemBarsBehavior
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             onDispose {
                 brightness.restore()
                 controller.show(WindowInsetsCompat.Type.systemBars())
                 controller.systemBarsBehavior = previousBehavior
-                if (!activity.isChangingConfigurations) {
+            }
+        }
+        DisposableEffect(activity, forceLandscape) {
+            if (forceLandscape) {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+            onDispose {
+                if (forceLandscape && !activity.isChangingConfigurations) {
                     activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 }
             }

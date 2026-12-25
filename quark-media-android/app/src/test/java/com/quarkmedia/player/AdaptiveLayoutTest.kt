@@ -1,0 +1,183 @@
+package com.quarkmedia.player
+
+import androidx.compose.ui.unit.dp
+import com.quarkmedia.player.ui.theme.AdaptiveLayout
+import com.quarkmedia.player.ui.theme.DetailLayoutMode
+import com.quarkmedia.player.ui.theme.WindowWidthTier
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AdaptiveLayoutTest {
+
+    @Test
+    fun widthTierAndNavigationRailBreakpoints() {
+        assertEquals(WindowWidthTier.Compact, AdaptiveLayout.widthTier(360.dp))
+        assertEquals(WindowWidthTier.Compact, AdaptiveLayout.widthTier(412.dp))
+        assertEquals(WindowWidthTier.Compact, AdaptiveLayout.widthTier(599.dp))
+        assertFalse(AdaptiveLayout.useNavigationRail(599.dp))
+
+        assertEquals(WindowWidthTier.Medium, AdaptiveLayout.widthTier(600.dp))
+        assertEquals(WindowWidthTier.Medium, AdaptiveLayout.widthTier(640.dp))
+        assertEquals(WindowWidthTier.Medium, AdaptiveLayout.widthTier(800.dp))
+        assertEquals(WindowWidthTier.Medium, AdaptiveLayout.widthTier(839.dp))
+        assertTrue(AdaptiveLayout.useNavigationRail(600.dp))
+
+        assertEquals(WindowWidthTier.Expanded, AdaptiveLayout.widthTier(840.dp))
+        assertEquals(WindowWidthTier.Expanded, AdaptiveLayout.widthTier(853.dp))
+        assertEquals(WindowWidthTier.Expanded, AdaptiveLayout.widthTier(1024.dp))
+        assertEquals(WindowWidthTier.Expanded, AdaptiveLayout.widthTier(1280.dp))
+        assertTrue(AdaptiveLayout.useNavigationRail(1280.dp))
+    }
+
+    @Test
+    fun detailLayoutModeCovers16By10Tablets() {
+        // 2560x1600 @ 2.0x -> 1280x800 landscape & 800x1280 portrait
+        assertEquals(
+            DetailLayoutMode.TabletSplitSidebar,
+            AdaptiveLayout.detailLayoutMode(1280.dp, 800.dp, hasMultipleItems = true)
+        )
+        assertEquals(
+            DetailLayoutMode.TabletCenteredSingle,
+            AdaptiveLayout.detailLayoutMode(1280.dp, 800.dp, hasMultipleItems = false)
+        )
+        assertEquals(
+            DetailLayoutMode.TabletPortrait,
+            AdaptiveLayout.detailLayoutMode(800.dp, 1280.dp, hasMultipleItems = true)
+        )
+        assertEquals(
+            DetailLayoutMode.TabletPortrait,
+            AdaptiveLayout.detailLayoutMode(800.dp, 1280.dp, hasMultipleItems = false)
+        )
+
+        // 2560x1600 @ 2.5x -> 1024x640 landscape & 640x1024 portrait
+        assertEquals(
+            DetailLayoutMode.TabletSplitSidebar,
+            AdaptiveLayout.detailLayoutMode(1024.dp, 640.dp, hasMultipleItems = true)
+        )
+        assertEquals(
+            DetailLayoutMode.TabletCenteredSingle,
+            AdaptiveLayout.detailLayoutMode(1024.dp, 640.dp, hasMultipleItems = false)
+        )
+        assertEquals(
+            DetailLayoutMode.TabletPortrait,
+            AdaptiveLayout.detailLayoutMode(640.dp, 1024.dp, hasMultipleItems = true)
+        )
+    }
+
+    @Test
+    fun detailLayoutModeCovers3By2TabletsWithoutPortraitMisclassification() {
+        // 3:2 landscape -> split or centered
+        assertEquals(
+            DetailLayoutMode.TabletSplitSidebar,
+            AdaptiveLayout.detailLayoutMode(1280.dp, 853.dp, hasMultipleItems = true)
+        )
+        assertEquals(
+            DetailLayoutMode.TabletCenteredSingle,
+            AdaptiveLayout.detailLayoutMode(1280.dp, 853.dp, hasMultipleItems = false)
+        )
+        assertEquals(
+            DetailLayoutMode.TabletSplitSidebar,
+            AdaptiveLayout.detailLayoutMode(1200.dp, 800.dp, hasMultipleItems = true)
+        )
+        assertEquals(
+            DetailLayoutMode.TabletSplitSidebar,
+            AdaptiveLayout.detailLayoutMode(1066.dp, 711.dp, hasMultipleItems = true)
+        )
+
+        // Large 3:2 portrait (853x1280 >= 840dp wide) MUST stay TabletPortrait, never split sidebar
+        assertEquals(
+            DetailLayoutMode.TabletPortrait,
+            AdaptiveLayout.detailLayoutMode(853.dp, 1280.dp, hasMultipleItems = true)
+        )
+        assertEquals(
+            DetailLayoutMode.TabletPortrait,
+            AdaptiveLayout.detailLayoutMode(853.dp, 1280.dp, hasMultipleItems = false)
+        )
+        assertEquals(
+            DetailLayoutMode.TabletPortrait,
+            AdaptiveLayout.detailLayoutMode(800.dp, 1200.dp, hasMultipleItems = true)
+        )
+        assertEquals(
+            DetailLayoutMode.TabletPortrait,
+            AdaptiveLayout.detailLayoutMode(711.dp, 1066.dp, hasMultipleItems = true)
+        )
+    }
+
+    @Test
+    fun detailLayoutModeCoversPhonesAndSplitScreenWindows() {
+        // Phone portrait stays CompactStacked
+        assertEquals(
+            DetailLayoutMode.CompactStacked,
+            AdaptiveLayout.detailLayoutMode(360.dp, 800.dp, hasMultipleItems = true)
+        )
+        assertEquals(
+            DetailLayoutMode.CompactStacked,
+            AdaptiveLayout.detailLayoutMode(412.dp, 915.dp, hasMultipleItems = false)
+        )
+        // Narrow split-screen (< 600dp) stays CompactStacked
+        assertEquals(
+            DetailLayoutMode.CompactStacked,
+            AdaptiveLayout.detailLayoutMode(540.dp, 800.dp, hasMultipleItems = true)
+        )
+        // Half of 1280x800 landscape split (640x800) uses TabletPortrait
+        assertEquals(
+            DetailLayoutMode.TabletPortrait,
+            AdaptiveLayout.detailLayoutMode(640.dp, 800.dp, hasMultipleItems = true)
+        )
+        // Exact square 840x840 is not strictly landscape, stays TabletPortrait
+        assertEquals(
+            DetailLayoutMode.TabletPortrait,
+            AdaptiveLayout.detailLayoutMode(840.dp, 840.dp, hasMultipleItems = true)
+        )
+    }
+
+    @Test
+    fun fullscreenOrientationPolicyRespectsMultiWindow() {
+        assertTrue(AdaptiveLayout.shouldForceLandscapeInFullscreen(inMultiWindow = false))
+        assertFalse(AdaptiveLayout.shouldForceLandscapeInFullscreen(inMultiWindow = true))
+    }
+
+    @Test
+    fun libraryGridSpecScalesWithContentWidthAfterRail() {
+        val compact = AdaptiveLayout.libraryGridSpec(412.dp)
+        assertEquals(112.dp, compact.minCellWidth)
+        assertEquals(15.dp, compact.horizontalSpacing)
+        assertEquals(6, compact.skeletonCount)
+
+        // Portrait 16:10 (640 - 80 = 560dp, 800 - 80 = 720dp) and 3:2 (853 - 80 = 773dp)
+        for (contentWidth in listOf(520.dp, 560.dp, 720.dp, 773.dp)) {
+            val medium = AdaptiveLayout.libraryGridSpec(contentWidth)
+            assertEquals(148.dp, medium.minCellWidth)
+            assertEquals(18.dp, medium.horizontalSpacing)
+            assertEquals(8, medium.skeletonCount)
+        }
+
+        // Landscape 16:10 (1024 - 80 = 944dp, 1280 - 80 = 1200dp) and 3:2 (1066 - 80 = 986dp)
+        for (contentWidth in listOf(840.dp, 944.dp, 986.dp, 1120.dp, 1200.dp)) {
+            val expanded = AdaptiveLayout.libraryGridSpec(contentWidth)
+            assertEquals(164.dp, expanded.minCellWidth)
+            assertEquals(20.dp, expanded.horizontalSpacing)
+            assertEquals(12, expanded.skeletonCount)
+        }
+    }
+
+    @Test
+    fun detailSidebarAndPlayerHeightCapsStayWithinBounds() {
+        assertEquals(320.dp, AdaptiveLayout.detailSidebarWidth(840.dp))
+        assertEquals(390.dp, AdaptiveLayout.detailSidebarWidth(1280.dp))
+        assertTrue(AdaptiveLayout.detailSidebarWidth(1024.dp) in 320.dp..390.dp)
+
+        assertNull(AdaptiveLayout.detailMaxPlayerHeight(DetailLayoutMode.CompactStacked, 800.dp))
+        assertEquals(576.dp, AdaptiveLayout.detailMaxPlayerHeight(DetailLayoutMode.TabletPortrait, 1280.dp))
+        assertEquals(200.dp, AdaptiveLayout.detailMaxPlayerHeight(DetailLayoutMode.TabletPortrait, 360.dp))
+        assertEquals(544.dp, AdaptiveLayout.detailMaxPlayerHeight(DetailLayoutMode.TabletSplitSidebar, 800.dp))
+        assertEquals(220.dp, AdaptiveLayout.detailMaxPlayerHeight(DetailLayoutMode.TabletCenteredSingle, 300.dp))
+
+        assertEquals(24.dp, AdaptiveLayout.playerEdgeGuard(412.dp))
+        assertEquals(28.dp, AdaptiveLayout.playerEdgeGuard(800.dp))
+        assertEquals(28.dp, AdaptiveLayout.playerEdgeGuard(1280.dp))
+    }
+}
