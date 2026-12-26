@@ -6,6 +6,13 @@ import com.quarkmedia.player.data.local.MediaType.MOVIE
 import com.quarkmedia.player.data.local.MediaType.TV
 import com.quarkmedia.player.data.local.SourceModeHint
 import com.quarkmedia.player.domain.*
+import com.quarkmedia.player.ui.LibraryShelfController
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -138,5 +145,79 @@ class LibraryFilterTest {
         assertEquals(listOf(2020, 2010), facets.decades.map { it.value })
         assertEquals(listOf("src:1"), facets.sources.map { it.value })
         assertEquals(1, facets.unmatchedCount)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun quickGenreFilterNeverSticksOnSkeletonUnderImmediateDispatcher() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controller = LibraryShelfController(inlineFilterLimit = 0)
+        val drama = item("w1", "狂飙", mediaType = TV, genreIds = "18", updatedAt = 300L)
+        val anime = item("w2", "魔女之旅", mediaType = TV, genreIds = "16", updatedAt = 200L)
+        val sciFi = item("w3", "三体", mediaType = TV, genreIds = "10765,18", updatedAt = 100L)
+        controller.receiveLibrary(listOf(drama, anime, sciFi))
+
+        var published = 0
+        val job = backgroundScope.launch(dispatcher) {
+            controller.watchFiltered(
+                isCurrent = { true },
+                computeDispatcher = dispatcher,
+                onPublished = { published++ }
+            )
+        }
+
+        // First quick-genre tap: results was null; must never stay stuck in searching=true.
+        assertTrue(controller.updateFilter(LibraryFilterState(selectedGenreIds = setOf(18)), resetViewport = true))
+        runCurrent()
+        assertFalse(controller.searching)
+        assertEquals(listOf("w1", "w3"), controller.current.displayed.map { it.workId })
+        assertTrue(published >= 1)
+
+        // Second quick-genre tap: replaces shelf; must compute against new shelf, not drop results.
+        assertTrue(controller.updateFilter(LibraryFilterState(selectedGenreIds = setOf(16)), resetViewport = true))
+        runCurrent()
+        assertFalse(controller.searching)
+        assertEquals(listOf("w2"), controller.current.displayed.map { it.workId })
+
+        // Re-applying identical filter from the panel must be a no-op and never wipe results to skeleton.
+        assertFalse(controller.updateFilter(LibraryFilterState(selectedGenreIds = setOf(16)), resetViewport = true))
+        assertFalse(controller.searching)
+        assertEquals(listOf("w2"), controller.current.displayed.map { it.workId })
+
+        // Typing a keyword and clearing it back to empty while genre filter remains active.
+        assertTrue(controller.changeKeyword("魔女"))
+        advanceTimeBy(200)
+        runCurrent()
+        assertFalse(controller.searching)
+        assertEquals(listOf("w2"), controller.current.displayed.map { it.workId })
+
+        assertTrue(controller.changeKeyword(""))
+        runCurrent()
+        assertFalse(controller.searching)
+        assertEquals(listOf("w2"), controller.current.displayed.map { it.workId })
+
+        // Clearing filters restores full library.
+        assertTrue(controller.updateFilter(LibraryFilterState(), resetViewport = true))
+        assertNull(controller.results)
+        assertFalse(controller.searching)
+        assertEquals(listOf("w1", "w2", "w3"), controller.current.displayed.map { it.workId })
+
+        job.cancel()
+    }
+
+    @Test fun inlineFilterUpdatesImmediatelyWithoutSkeletonFlash() {
+        val controller = LibraryShelfController()
+        val drama = item("w1", "狂飙", mediaType = TV, genreIds = "18", updatedAt = 300L)
+        val anime = item("w2", "魔女之旅", mediaType = TV, genreIds = "16", updatedAt = 200L)
+        controller.receiveLibrary(listOf(drama, anime))
+
+        // Even before watchFiltered runs, inline filter immediately populates displayed items.
+        assertTrue(controller.updateFilter(LibraryFilterState(selectedGenreIds = setOf(18)), resetViewport = true))
+        assertFalse(controller.searching)
+        assertEquals(listOf("w1"), controller.current.displayed.map { it.workId })
+
+        // Clearing back restores unfiltered list immediately.
+        assertTrue(controller.updateFilter(LibraryFilterState(), resetViewport = true))
+        assertFalse(controller.searching)
+        assertEquals(listOf("w1", "w2"), controller.current.displayed.map { it.workId })
     }
 }

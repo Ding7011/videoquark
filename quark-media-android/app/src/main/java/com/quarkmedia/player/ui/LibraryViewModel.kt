@@ -48,8 +48,10 @@ internal data class LibraryUiState(
     val loading get() = syncing || readingCache
 }
 
+private const val INLINE_FILTER_LIMIT = 2000
+
 // Each search/filter session has its own viewport. Clearing it restores the original shelf.
-private class Shelf {
+internal class Shelf {
     val position = LibraryPosition()
     var away = false
     var latest: List<LibraryItemEntity>? = null
@@ -77,6 +79,144 @@ private class Shelf {
 }
 
 @OptIn(FlowPreview::class)
+internal class LibraryShelfController(
+    private val inlineFilterLimit: Int = INLINE_FILTER_LIMIT
+) {
+    val input = MutableStateFlow("")
+    val filterFlow = MutableStateFlow(LibraryFilterState())
+    private val revision = MutableStateFlow(0L)
+    var rawLibrary: List<LibraryItemEntity> = emptyList()
+        private set
+    var rawLoaded: Boolean = false
+        private set
+    var library = Shelf()
+        private set
+    var results: Shelf? = null
+        private set
+
+    val current: Shelf get() = results ?: library
+    val searching: Boolean get() = results != null && current.latest == null
+
+    fun reset() {
+        results = null
+        library = Shelf()
+        input.value = ""
+        filterFlow.value = LibraryFilterState()
+        rawLibrary = emptyList()
+        rawLoaded = false
+    }
+
+    fun receiveLibrary(rows: List<LibraryItemEntity>) {
+        rawLibrary = rows
+        rawLoaded = true
+        val sorted = LibraryFilterEngine.apply(rows, "", LibraryFilterState(sortBy = filterFlow.value.sortBy))
+        library.receive(sorted)
+        revision.value++
+    }
+
+    fun changeKeyword(value: String): Boolean {
+        val next = value.take(120)
+        val trimmedChanged = next.trim() != input.value.trim()
+        if (trimmedChanged) {
+            val hasQuery = next.isNotBlank() || filterFlow.value.hasFilters
+            // Create or clear the result shelf BEFORE emitting to StateFlow so synchronous
+            // Dispatchers.Main.immediate collectors never see a stale or null shelf.
+            syncResultShelf(hasQuery = hasQuery, resetViewport = true)
+            if (results != null && next.isBlank() && rawLoaded && rawLibrary.size <= inlineFilterLimit) {
+                val rows = LibraryFilterEngine.apply(rawLibrary, "", filterFlow.value)
+                results?.receive(rows, immediate = true)
+            }
+        }
+        input.value = next
+        if (trimmedChanged && results == null) {
+            recomputeUnfilteredImmediate()
+        }
+        return trimmedChanged
+    }
+
+    fun updateFilter(next: LibraryFilterState, resetViewport: Boolean): Boolean {
+        val hasQuery = input.value.isNotBlank() || next.hasFilters
+        if (next == filterFlow.value && (results != null) == hasQuery) return false
+        syncResultShelf(hasQuery = hasQuery, resetViewport = resetViewport)
+        if (results != null && rawLoaded && rawLibrary.size <= inlineFilterLimit) {
+            val rows = LibraryFilterEngine.apply(rawLibrary, input.value.trim(), next)
+            results?.receive(rows, immediate = true)
+        }
+        filterFlow.value = next
+        if (results == null) {
+            recomputeUnfilteredImmediate()
+        }
+        return true
+    }
+
+    fun changeSort(sort: LibrarySort): Boolean {
+        val currentFilter = filterFlow.value
+        if (currentFilter.sortBy == sort) return false
+        val next = currentFilter.copy(sortBy = sort)
+        if (results != null && rawLoaded && rawLibrary.size <= inlineFilterLimit) {
+            val rows = LibraryFilterEngine.apply(rawLibrary, input.value.trim(), next)
+            results?.receive(rows, immediate = true)
+        }
+        filterFlow.value = next
+        if (results == null) {
+            recomputeUnfilteredImmediate()
+        }
+        return true
+    }
+
+    fun showAll() {
+        results = null
+        input.value = ""
+        filterFlow.value = LibraryFilterState()
+        recomputeUnfilteredImmediate()
+    }
+
+    fun previewCount(draft: LibraryFilterState): Int =
+        LibraryFilterEngine.countMatches(rawLibrary, input.value, draft)
+
+    suspend fun watchFiltered(
+        isCurrent: () -> Boolean,
+        computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
+        onPublished: () -> Unit
+    ) {
+        val debouncedKeyword = input
+            .map { it.trim() }
+            .distinctUntilChanged()
+            .debounce { if (it.isEmpty()) 0L else 150L }
+
+        combine(debouncedKeyword, filterFlow, revision) { query, filter, _ ->
+            query to filter
+        }.collectLatest { (query, filter) ->
+            if (query.isEmpty() && !filter.hasFilters) return@collectLatest
+            val target = results ?: return@collectLatest
+            val snapshot = rawLibrary
+            val rows = withContext(computeDispatcher) {
+                LibraryFilterEngine.apply(snapshot, query, filter)
+            }
+            currentCoroutineContext().ensureActive()
+            if (isCurrent() && query == input.value.trim() && filter == filterFlow.value && target === results) {
+                target.receive(rows)
+                onPublished()
+            }
+        }
+    }
+
+    private fun syncResultShelf(hasQuery: Boolean, resetViewport: Boolean) {
+        results = when {
+            !hasQuery -> null
+            resetViewport || results == null -> Shelf()
+            else -> results
+        }
+    }
+
+    private fun recomputeUnfilteredImmediate() {
+        if (!rawLoaded) return
+        val sorted = LibraryFilterEngine.apply(rawLibrary, "", LibraryFilterState(sortBy = filterFlow.value.sortBy))
+        library.receive(sorted, immediate = true)
+    }
+}
+
+@OptIn(FlowPreview::class)
 @UnstableApi
 class LibraryViewModel(
     private val sessionModel: AppSessionViewModel,
@@ -85,38 +225,26 @@ class LibraryViewModel(
     private val store = sessionModel.accountStore
     private val state = MutableStateFlow(LibraryUiState())
     internal val uiState = state.asStateFlow()
-    private val input = MutableStateFlow("")
-    val keyword: StateFlow<String> = input.asStateFlow()
-    private val filterFlow = MutableStateFlow(LibraryFilterState())
+    private val shelf = LibraryShelfController()
+    val keyword: StateFlow<String> = shelf.input.asStateFlow()
     private val refreshRequests = MutableSharedFlow<Boolean>(extraBufferCapacity = 1)
     private val visibleWorkIds = MutableStateFlow(emptyList<String>())
-    private val revision = MutableStateFlow(0L)
     private var retryNoMatch = false
     private var resume: ResolvedResume? = null
-    private var rawLibrary: List<LibraryItemEntity> = emptyList()
-    private var rawLoaded: Boolean = false
     private var activeSources: List<MediaSourceEntity> = emptyList()
     private var cachedFacets: LibraryFacets = LibraryFacets()
-    private var library = Shelf()
-    private var results: Shelf? = null
-    private val current get() = results ?: library
 
     init {
         require(MediaType.isValid(mediaType))
         viewModelScope.launch {
             combine(sessionModel.sessionScope, sessionModel.drive, ::Pair).collectLatest { (scope, drive) ->
-                input.value = ""
-                filterFlow.value = LibraryFilterState()
+                shelf.reset()
                 resume = null
-                rawLibrary = emptyList()
-                rawLoaded = false
                 activeSources = emptyList()
                 cachedFacets = LibraryFacets()
                 retryNoMatch = false
                 visibleWorkIds.value = emptyList()
-                library = Shelf()
-                results = null
-                state.value = LibraryUiState(position = library.position)
+                state.value = LibraryUiState(position = shelf.library.position)
                 if (scope != null && drive != null && store.isCurrent(scope)) {
                     state.value = state.value.copy(generation = scope.generation, guest = !scope.persistent)
                     watchSession(scope, drive)
@@ -146,17 +274,14 @@ class LibraryViewModel(
     }
 
     fun changeKeyword(value: String) {
-        val next = value.take(120)
-        val trimmedChanged = next.trim() != input.value.trim()
-        input.value = next
-        if (trimmedChanged) {
-            syncResultShelf(resetViewport = true)
+        if (shelf.changeKeyword(value)) {
+            visibleWorkIds.value = emptyList()
             publish()
         }
     }
 
     fun toggleQuickGenre(genreId: Int) {
-        val currentFilter = filterFlow.value
+        val currentFilter = shelf.filterFlow.value
         val nextGenres = if (genreId in currentFilter.selectedGenreIds) {
             currentFilter.selectedGenreIds - genreId
         } else {
@@ -166,89 +291,62 @@ class LibraryViewModel(
     }
 
     fun clearQuickGenres() {
-        val currentFilter = filterFlow.value
+        val currentFilter = shelf.filterFlow.value
         if (currentFilter.selectedGenreIds.isEmpty()) return
         updateFilter(currentFilter.copy(selectedGenreIds = emptySet()), resetViewport = true)
     }
 
     fun applyFilter(next: LibraryFilterState) {
-        updateFilter(next.copy(sortBy = filterFlow.value.sortBy), resetViewport = true)
+        updateFilter(next.copy(sortBy = shelf.filterFlow.value.sortBy), resetViewport = true)
     }
 
-    fun clearRegion() = updateFilter(filterFlow.value.copy(selectedRegion = null), resetViewport = true)
-    fun clearYear() = updateFilter(filterFlow.value.copy(selectedYear = null), resetViewport = true)
-    fun clearMinRating() = updateFilter(filterFlow.value.copy(minRating = null), resetViewport = true)
-    fun clearSource() = updateFilter(filterFlow.value.copy(selectedSourceKey = null), resetViewport = true)
-    fun clearMatchFilter() = updateFilter(filterFlow.value.copy(matchFilter = MatchFilter.ALL), resetViewport = true)
+    fun clearRegion() = updateFilter(shelf.filterFlow.value.copy(selectedRegion = null), resetViewport = true)
+    fun clearYear() = updateFilter(shelf.filterFlow.value.copy(selectedYear = null), resetViewport = true)
+    fun clearMinRating() = updateFilter(shelf.filterFlow.value.copy(minRating = null), resetViewport = true)
+    fun clearSource() = updateFilter(shelf.filterFlow.value.copy(selectedSourceKey = null), resetViewport = true)
+    fun clearMatchFilter() = updateFilter(shelf.filterFlow.value.copy(matchFilter = MatchFilter.ALL), resetViewport = true)
 
     fun clearFiltersOnly() {
-        val next = filterFlow.value.clearFiltersKeepingSort()
-        if (next != filterFlow.value) updateFilter(next, resetViewport = true)
+        val next = shelf.filterFlow.value.clearFiltersKeepingSort()
+        if (next != shelf.filterFlow.value) updateFilter(next, resetViewport = true)
     }
 
     fun showAll() {
-        input.value = ""
-        filterFlow.value = LibraryFilterState()
-        results = null
+        shelf.showAll()
         visibleWorkIds.value = emptyList()
-        recomputeUnfilteredImmediate()
         publish()
     }
 
     fun changeSort(sort: LibrarySort) {
-        val currentFilter = filterFlow.value
-        if (currentFilter.sortBy == sort) return
-        val next = currentFilter.copy(sortBy = sort)
-        filterFlow.value = next
-        if (results == null) {
-            recomputeUnfilteredImmediate()
+        if (shelf.changeSort(sort)) {
+            publish()
         }
-        publish()
     }
 
-    fun previewCount(draft: LibraryFilterState): Int =
-        LibraryFilterEngine.countMatches(rawLibrary, input.value, draft)
+    fun previewCount(draft: LibraryFilterState): Int = shelf.previewCount(draft)
 
     private fun updateFilter(next: LibraryFilterState, resetViewport: Boolean) {
-        filterFlow.value = next
-        syncResultShelf(resetViewport = resetViewport)
-        if (results == null) {
-            recomputeUnfilteredImmediate()
+        if (shelf.updateFilter(next, resetViewport)) {
+            visibleWorkIds.value = emptyList()
+            publish()
         }
-        publish()
-    }
-
-    private fun syncResultShelf(resetViewport: Boolean) {
-        val hasQuery = input.value.isNotBlank() || filterFlow.value.hasFilters
-        results = when {
-            !hasQuery -> null
-            resetViewport || results == null -> Shelf()
-            else -> results
-        }
-        visibleWorkIds.value = emptyList()
-    }
-
-    private fun recomputeUnfilteredImmediate() {
-        if (!rawLoaded) return
-        val sorted = LibraryFilterEngine.apply(rawLibrary, "", LibraryFilterState(sortBy = filterFlow.value.sortBy))
-        library.receive(sorted, immediate = true)
     }
 
     fun updateVisibleWorkIds(ids: List<String>) {
         // Keep filtering/sorting strictly local without waking background TMDB enrichment.
-        if (input.value.isNotBlank() || filterFlow.value.hasFilters) return
+        if (shelf.input.value.isNotBlank() || shelf.filterFlow.value.hasFilters) return
         visibleWorkIds.value = ids.distinct()
     }
 
     fun onScrollChanged(isScrolledAwayFromTop: Boolean) {
-        val shelf = current
-        if (shelf.away == isScrolledAwayFromTop) return
-        shelf.away = isScrolledAwayFromTop
-        if (!shelf.away) applyPending()
+        val activeShelf = shelf.current
+        if (activeShelf.away == isScrolledAwayFromTop) return
+        activeShelf.away = isScrolledAwayFromTop
+        if (!activeShelf.away) applyPending()
     }
 
     fun applyPending() {
-        current.applyLatest()
+        shelf.current.applyLatest()
         publish()
     }
 
@@ -273,60 +371,37 @@ class LibraryViewModel(
     }
 
     private fun publish() {
-        val shelf = current
-        val activeFilter = filterFlow.value
-        val showResume = input.value.isBlank() && !activeFilter.hasFilters
+        val activeShelf = shelf.current
+        val activeFilter = shelf.filterFlow.value
+        val showResume = shelf.input.value.isBlank() && !activeFilter.hasFilters
         state.value = state.value.copy(
-            items = shelf.displayed,
-            readingCache = state.value.readingCache && !rawLoaded,
-            hasCache = rawLibrary.isNotEmpty() || library.displayed.isNotEmpty() || shelf.displayed.isNotEmpty(),
-            searching = results != null && shelf.latest == null,
-            pendingNewCount = shelf.pending,
+            items = activeShelf.displayed,
+            readingCache = state.value.readingCache && !shelf.rawLoaded,
+            hasCache = shelf.rawLibrary.isNotEmpty() || shelf.library.displayed.isNotEmpty() || activeShelf.displayed.isNotEmpty(),
+            searching = shelf.searching,
+            pendingNewCount = activeShelf.pending,
             progress = resume?.record,
             recent = if (showResume) resume?.let { resolved ->
-                rawLibrary.firstOrNull { it.workId == resolved.work.workId }
+                shelf.rawLibrary.firstOrNull { it.workId == resolved.work.workId }
             } else null,
             filter = activeFilter,
             facets = cachedFacets,
-            position = shelf.position
+            position = activeShelf.position
         )
     }
 
     private fun refreshFacets() {
-        cachedFacets = LibraryFilterEngine.extractFacets(rawLibrary, mediaType, activeSources)
+        cachedFacets = LibraryFilterEngine.extractFacets(shelf.rawLibrary, mediaType, activeSources)
     }
 
     private fun receiveLibrary(rows: List<LibraryItemEntity>) {
-        rawLibrary = rows
-        rawLoaded = true
+        shelf.receiveLibrary(rows)
         refreshFacets()
-        val sorted = LibraryFilterEngine.apply(rows, "", LibraryFilterState(sortBy = filterFlow.value.sortBy))
-        library.receive(sorted)
         publish()
-        revision.value++
     }
 
     private suspend fun watchFiltered(scope: SessionScope) {
-        val debouncedKeyword = keyword
-            .map { it.trim() }
-            .distinctUntilChanged()
-            .debounce { if (it.isEmpty()) 0L else 150L }
-
-        combine(debouncedKeyword, filterFlow, revision) { query, filter, _ ->
-            query to filter
-        }.collectLatest { (query, filter) ->
-            if (query.isEmpty() && !filter.hasFilters) return@collectLatest
-            val target = results ?: return@collectLatest
-            val snapshot = rawLibrary
-            val rows = withContext(Dispatchers.Default) {
-                LibraryFilterEngine.apply(snapshot, query, filter)
-            }
-            currentCoroutineContext().ensureActive()
-            if (store.isCurrent(scope) && query == keyword.value.trim() && filter == filterFlow.value && target === results) {
-                target.receive(rows)
-                publish()
-            }
-        }
+        shelf.watchFiltered(isCurrent = { store.isCurrent(scope) }, onPublished = ::publish)
     }
 
     private suspend fun watchEnrichment(scope: SessionScope) {
@@ -417,9 +492,9 @@ class LibraryViewModel(
             if (!store.isCurrent(scope)) return@collect
             activeSources = sources
             val enabledKeys = sources.filter { it.enabled }.mapTo(hashSetOf()) { it.sourceKey }
-            val currentSourceFilter = filterFlow.value.selectedSourceKey
+            val currentSourceFilter = shelf.filterFlow.value.selectedSourceKey
             if (currentSourceFilter != null && currentSourceFilter !in enabledKeys) {
-                updateFilter(filterFlow.value.copy(selectedSourceKey = null), resetViewport = true)
+                updateFilter(shelf.filterFlow.value.copy(selectedSourceKey = null), resetViewport = true)
             }
             val relevant = sources.filter { it.enabled && (it.modeHint == mediaType || it.modeHint == SourceModeHint.AUTO) }
             val missing = relevant.firstOrNull { it.rootFid == null }
