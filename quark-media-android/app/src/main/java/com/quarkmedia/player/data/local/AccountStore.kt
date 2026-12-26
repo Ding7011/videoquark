@@ -430,11 +430,11 @@ class AccountStore(private val db: MediaDatabase) {
             val sources = db.mediaSourceDao().list(id).filter { it.enabled }.associateBy { it.sourceKey }
             if (sources.isEmpty()) return@read emptyList()
             val folders = db.mediaSourceDao().listScannedFolders(id)
-                .filter { it.scanStatus == FolderScanStatus.COMPLETE && it.sourceKey in sources }
+                .filter { it.lastCompleteCheckAt > 0L && it.scanStatus != FolderScanStatus.DETACHED && it.sourceKey in sources }
             val filesDao = db.workFileDao()
             folders.mapNotNull { folder ->
                 val source = sources[folder.sourceKey] ?: return@mapNotNull null
-                val files = filesDao.filesForBatch(id, folder.sourceKey, folder.folderFid, folder.lastScanBatchId)
+                val files = filesDao.liveFilesForFolder(id, folder.sourceKey, folder.folderFid)
                 if (files.isEmpty()) null else ScannedFolderSnapshot(scope, source, folder, files)
             }
         }.orEmpty()
@@ -673,8 +673,10 @@ class AccountStore(private val db: MediaDatabase) {
 
         // Guard against concurrent manual pin/lock changes between folderHistory() and commit().
         val currentRows = (replaced + ids).chunked(900).flatMap { library.byWorkIds(id, it) }
+        val coveredByIncoming = previous.filter { it.fileFid in fids }.mapTo(hashSetOf()) { it.workId } + ids
         val incomingById = works.associateBy { it.workId }
         val manualDrift = currentRows.any { cur ->
+            if (cur.workId !in coveredByIncoming) return@any false
             val inc = incomingById[cur.workId]
             cur.userPinnedMediaType != inc?.userPinnedMediaType ||
                 cur.groupingLocked != inc?.groupingLocked ||
@@ -695,16 +697,101 @@ class AccountStore(private val db: MediaDatabase) {
             finalWorkFiles = workFiles
         }
         val finalIds = finalWorks.mapTo(hashSetOf()) { it.workId }
+        val finalFids = finalWorkFiles.mapTo(hashSetOf()) { it.fileFid }
+
+        // Preserve manually pinned/locked works as detached when their files were only hidden (e.g. small-file filter).
+        val filteredOutFids = seen - finalFids
+        val filteredOutOwners = previous.filter { it.fileFid in filteredOutFids }.mapTo(hashSetOf()) { it.workId }
+        val preserveDetached = currentRows.filter {
+            it.workId in (replaced - finalIds) && it.workId in filteredOutOwners &&
+                (it.userPinnedMediaType != null || it.groupingLocked)
+        }.mapTo(hashSetOf()) { it.workId }
+        val toDelete = (replaced - finalIds) - preserveDetached
 
         // Keep unseen links until two complete independent scans confirm their absence.
         for (chunk in seen.chunked(900)) files.deleteFileLinks(id, chunk)
-        for (chunk in (replaced - finalIds).chunked(900)) library.deleteReplaced(id, chunk)
+        for (chunk in preserveDetached.chunked(900)) library.markDetached(id, chunk)
+        for (chunk in toDelete.chunked(900)) library.deleteReplaced(id, chunk)
         if (folder.parentFid.isNotEmpty() && finalWorkFiles.any { it.role != WorkFileRole.EXTRA }) {
             library.deleteEmptyLegacyContainer(id, sourceKey, folder.parentFid)
         }
         library.upsertAll(finalWorks)
         files.upsertLinks(finalWorkFiles)
         if (previous.any { it.fileFid !in seen } || replaced.any { it !in finalIds }) {
+            for (chunk in replaced.chunked(900)) library.recountEpisodes(id, chunk)
+        }
+        true
+    }
+
+    /**
+     * Dedicated offline re-aggregation path for cached folders that already completed at least one
+     * full scan. Validates session, enabled source, configVersion and exclusions without relaxing
+     * online batch-id guards on [commitFolderAggregation].
+     */
+    suspend fun reaggregateFolderOffline(
+        scope: SessionScope,
+        sourceKey: String,
+        expectedConfigVersion: Long,
+        folderFid: String,
+        filterSmallFiles: Boolean = false,
+        smallFileThresholdBytes: Long = 30L * 1024L * 1024L
+    ): Boolean = write(scope, false) { id ->
+        val sources = db.mediaSourceDao()
+        val folder = sources.folder(id, sourceKey, folderFid) ?: return@write false
+        val source = sources.get(id, sourceKey) ?: return@write false
+        if (folder.lastCompleteCheckAt <= 0L || folder.scanStatus == FolderScanStatus.DETACHED ||
+            !sources.canScan(id, sourceKey, expectedConfigVersion, null, folderFid, folder.parentFid)
+        ) return@write false
+
+        val filesDao = db.workFileDao()
+        val library = db.libraryDao()
+        val liveFiles = filesDao.liveFilesForFolder(id, sourceKey, folderFid)
+        val liveFids = liveFiles.mapTo(hashSetOf()) { it.fileFid }
+        val candidateFiles = if (filterSmallFiles) {
+            liveFiles.filter { it.sizeBytes <= 0L || it.sizeBytes >= smallFileThresholdBytes }
+        } else {
+            liveFiles
+        }
+        val history = readFolderHistory(id, folder)
+        val completeView = folder.copy(scanStatus = FolderScanStatus.COMPLETE)
+        val aggregated = WorkAggregator.aggregate(
+            completeView, history.ancestorNames, candidateFiles, source, history.works, history.links
+        )
+        val finalWorks = aggregated.works
+        val finalWorkFiles = aggregated.workFiles
+        val finalIds = finalWorks.mapTo(hashSetOf()) { it.workId }
+        val finalFids = finalWorkFiles.mapTo(hashSetOf()) { it.fileFid }
+
+        val previous = filesDao.folderLinks(id, sourceKey, folderFid)
+        val replaced = previous.filter { it.fileFid in liveFids }.mapTo(hashSetOf()) { it.workId }
+        library.detachedWorks(id, sourceKey, folderFid).filter { it.fid in liveFids }.mapTo(replaced) { it.workId }
+        if (finalWorkFiles.any { it.role != WorkFileRole.EXTRA }) {
+            replaced.addAll(library.legacyFolders(id, sourceKey, folderFid).map { it.workId })
+        }
+        for (chunk in finalIds.chunked(900)) {
+            if (library.byWorkIds(id, chunk).any { it.workId !in replaced } ||
+                filesDao.linkedElsewhere(id, sourceKey, folderFid, chunk).isNotEmpty()
+            ) return@write false
+        }
+
+        val currentRows = (replaced + finalIds).chunked(900).flatMap { library.byWorkIds(id, it) }
+        val filteredOutFids = liveFids - finalFids
+        val filteredOutOwners = previous.filter { it.fileFid in filteredOutFids }.mapTo(hashSetOf()) { it.workId }
+        val preserveDetached = currentRows.filter {
+            it.workId in (replaced - finalIds) && it.workId in filteredOutOwners &&
+                (it.userPinnedMediaType != null || it.groupingLocked)
+        }.mapTo(hashSetOf()) { it.workId }
+        val toDelete = (replaced - finalIds) - preserveDetached
+
+        for (chunk in liveFids.chunked(900)) filesDao.deleteFileLinks(id, chunk)
+        for (chunk in preserveDetached.chunked(900)) library.markDetached(id, chunk)
+        for (chunk in toDelete.chunked(900)) library.deleteReplaced(id, chunk)
+        if (folder.parentFid.isNotEmpty() && finalWorkFiles.any { it.role != WorkFileRole.EXTRA }) {
+            library.deleteEmptyLegacyContainer(id, sourceKey, folder.parentFid)
+        }
+        library.upsertAll(finalWorks)
+        filesDao.upsertLinks(finalWorkFiles)
+        if (previous.any { it.fileFid !in liveFids } || replaced.any { it !in finalIds }) {
             for (chunk in replaced.chunked(900)) library.recountEpisodes(id, chunk)
         }
         true
@@ -804,6 +891,10 @@ class AccountStore(private val db: MediaDatabase) {
             !row.groupingLocked &&
             row.classificationSource != ClassificationSource.MANUAL &&
             source.modeHint == SourceModeHint.AUTO
+        // Reject stale cross-type metadata (e.g. a late movie match arriving after pinning to TV).
+        if (!reclassify && MediaType.isValid(match.mediaType) && match.mediaType != row.mediaType) {
+            return@write false
+        }
         val nextMediaType = if (reclassify) match.mediaType else row.mediaType
         val nextEpisodeCount = if (reclassify) {
             syncWorkFileRolesForMediaType(id, row, nextMediaType)
@@ -972,12 +1063,21 @@ class AccountStore(private val db: MediaDatabase) {
             return if (targetMediaType == MediaType.TV) row.actualEpisodeCount else null
         }
         return if (targetMediaType == MediaType.TV) {
-            val updated = main.map { it.copy(role = WorkFileRole.EPISODE) }
+            val missingKeys = main.filter { it.episodeGroupKey.isBlank() }.map { it.fileFid }
+            val filesByFid = if (missingKeys.isEmpty()) emptyMap()
+            else missingKeys.chunked(900).flatMap { dao.filesByFids(id, it) }.associateBy { it.fileFid }
+            val updated = main.map { link ->
+                val groupKey = link.episodeGroupKey.ifBlank {
+                    filesByFid[link.fileFid]?.let { WorkAggregator.episodeGroupKeyFor(it.rawName) }.orEmpty()
+                }
+                link.copy(role = WorkFileRole.EPISODE, episodeGroupKey = groupKey)
+            }
             dao.upsertLinks(updated)
             updated.map { it.episodeGroupKey.ifEmpty { "file:${it.fileFid}" } }.distinct().size
         } else {
             val role = if (main.size > 1) WorkFileRole.VERSION else WorkFileRole.FEATURE
-            dao.upsertLinks(main.map { it.copy(role = role, episodeGroupKey = "") })
+            // Preserve episodeGroupKey so TV -> MOVIE -> TV round-trips retain multi-version episode grouping.
+            dao.upsertLinks(main.map { it.copy(role = role) })
             null
         }
     }

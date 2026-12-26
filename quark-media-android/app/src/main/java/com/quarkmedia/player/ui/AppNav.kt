@@ -55,7 +55,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 private const val SMALL_VIDEO_THRESHOLD_BYTES = 30L * 1024L * 1024L
-private const val AGGREGATOR_REVISION = 2
+private const val AGGREGATOR_REVISION = 3
 private const val SOURCE_RECONCILE_REVISION = 1
 
 @UnstableApi
@@ -221,12 +221,22 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 if (prefs.getInt(key, 1) >= AGGREGATOR_REVISION) return@launch
+                val filterSmall = accountStore.loadPreferences(scope).filterSmallFiles
                 val snapshots = accountStore.listCompleteFolderSnapshots(scope)
+                var allApplied = true
                 for (snapshot in snapshots) {
                     if (!accountStore.isCurrent(scope)) return@launch
-                    aggregateFolder(snapshot)
+                    val ok = accountStore.reaggregateFolderOffline(
+                        scope = scope,
+                        sourceKey = snapshot.source.sourceKey,
+                        expectedConfigVersion = snapshot.source.configVersion,
+                        folderFid = snapshot.folder.folderFid,
+                        filterSmallFiles = filterSmall,
+                        smallFileThresholdBytes = SMALL_VIDEO_THRESHOLD_BYTES
+                    )
+                    if (!ok) allApplied = false
                 }
-                if (accountStore.isCurrent(scope)) {
+                if (allApplied && accountStore.isCurrent(scope)) {
                     prefs.edit().putInt(key, AGGREGATOR_REVISION).apply()
                     requestMetadataEnrich()
                 }

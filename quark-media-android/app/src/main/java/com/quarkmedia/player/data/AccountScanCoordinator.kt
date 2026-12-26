@@ -189,7 +189,7 @@ class AccountScanCoordinator(
     }
 
     private suspend fun drain(current: Session) {
-        val covered = mutableMapOf<String, ScanMode>()
+        val covered = mutableMapOf<Pair<String, Long>, ScanMode>()
         while (store.isCurrent(current.scope)) {
             currentCoroutineContext().ensureActive()
             val requests = synchronized(this) {
@@ -217,16 +217,19 @@ class AccountScanCoordinator(
                             while (true) {
                                 val source = synchronized(queue) { queue.removeFirstOrNull() } ?: break
                                 val key = source.sourceKey
+                                val versioned = key to source.configVersion
                                 val mode = synchronized(this@AccountScanCoordinator) {
                                     val requested = modes.getValue(key)
                                     val next = maxOf(requested, current.pending.modeFor(key) ?: requested)
-                                    if (covered[key]?.let { it >= next } == true) null
-                                    else next.also { covered[key] = it }
+                                    if (covered[versioned]?.let { it >= next } == true) null else next
                                 } ?: continue
                                 try {
                                     current.scanSource(source, mode)
+                                    synchronized(this@AccountScanCoordinator) {
+                                        covered[versioned] = maxOf(covered[versioned] ?: mode, mode)
+                                    }
                                 } catch (_: Superseded) {
-                                    // The session, source configuration, exclusions or batch changed.
+                                    // The session, source configuration, exclusions or batch changed; do not mark covered.
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: Exception) {

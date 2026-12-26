@@ -216,6 +216,14 @@ class DetailViewModel(
         val season = cached?.seasonNumber ?: (route as? AppRoute.TvDetail)?.seasonNumber ?: 1
         val detail = optional { sessionModel.tmdbClient.fetchDetail(effectiveType, id, season) } ?: return
         if (!store.isCurrent(scope)) return
+        if (linkedRoute) {
+            val latestWork = optional { store.getWork(scope, route.workId) } ?: return
+            if (latestWork.mediaType != effectiveType || latestWork.tmdbId != id) return
+            val stillAllowed = optional { store.listMediaSources(scope) }.orEmpty().any {
+                it.sourceKey == latestWork.sourceKey && it.enabled && it.onlineMetadataEnabled
+            }
+            if (!stillAllowed) return
+        }
         val previous = info.value
         info.value = TmdbDetail(
             previous.title, detail.overview ?: previous.overview, detail.rating ?: previous.rating,

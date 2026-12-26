@@ -100,6 +100,11 @@ object WorkAggregator {
 
     internal fun isSeasonDirectory(name: String) = season.matches(name.trim())
 
+    internal fun episodeGroupKeyFor(rawName: String): String {
+        val stem = rawName.substringBeforeLast('.')
+        return clues(stem).episode?.let { "ep:$it" }.orEmpty()
+    }
+
     private class Video(val file: MediaFileEntity, val clues: Clues) {
         val fid get() = file.fileFid
         val groupKey get() = clues.episode?.let { "ep:$it" }.orEmpty()
@@ -363,7 +368,7 @@ object WorkAggregator {
             }
             val recognition = group.recognitionName
             val hash = TmdbNameParser.sourceNameHash(recognition)
-            val cached = previous?.takeIf {
+            val nameMatched = previous?.takeIf {
                 recognition.isNotEmpty() && (it.recognitionName == recognition && it.sourceNameHash == hash ||
                     it.recognitionName.isEmpty() && it.workId.startsWith("v1:") &&
                     TmdbNameParser.parseLibraryTitle(it.rawName).title == recognition &&
@@ -371,8 +376,10 @@ object WorkAggregator {
             }
             val pin = previous?.userPinnedMediaType
             val hint = source.modeHint.takeIf(MediaType::isValid)
-            val corrected = cached?.takeIf { it.classificationSource == ClassificationSource.TMDB }
+            val corrected = nameMatched?.takeIf { it.classificationSource == ClassificationSource.TMDB }
             val type = pin ?: hint ?: corrected?.mediaType ?: if (group.key.episodic) MediaType.TV else MediaType.MOVIE
+            // Never carry movie TMDB metadata onto a TV work (or vice versa) after mediaType changes.
+            val cached = nameMatched?.takeIf { it.mediaType == type }
             val classification = when {
                 pin != null -> ClassificationSource.MANUAL
                 hint != null -> ClassificationSource.SOURCE_HINT

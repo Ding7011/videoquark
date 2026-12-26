@@ -722,6 +722,12 @@ interface WorkFileDao {
     """)
     suspend fun filesForBatch(id: String, key: String, folder: String, batch: Long): List<MediaFileEntity>
 
+    @Query("""
+        SELECT * FROM media_files WHERE accountId = :id AND sourceKey = :key AND parentFolderFid = :folder
+            AND missingCheckCount < 2
+    """)
+    suspend fun liveFilesForFolder(id: String, key: String, folder: String): List<MediaFileEntity>
+
     @Query("SELECT * FROM media_files WHERE accountId = :id AND fileFid IN (:fids)")
     suspend fun filesByFids(id: String, fids: List<String>): List<MediaFileEntity>
 

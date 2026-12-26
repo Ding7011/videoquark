@@ -600,4 +600,23 @@ class AccountScanCoordinatorTest {
         assertEquals(0, store.files["v"]?.missingCheckCount)
         assertTrue("v" in store.workFiles)
     }
+
+    @Test fun deepScanAfterConfigVersionBumpDuringActiveDeepScanIsNotSwallowed() = scenario {
+        drive.pages["root"] = page(dir("a"))
+        drive.pages["a"] = page(video("v"))
+        var bumped = false
+        drive.listing = { fid, _ ->
+            if (fid == "a" && !bumped) {
+                bumped = true
+                val cur = store.sources.getValue("root")
+                store.sources["root"] = cur.copy(modeHint = MediaType.TV, configVersion = cur.configVersion + 1)
+                request(ScanMode.DEEP, setOf("root"))
+            }
+            drive.pages[fid] ?: page()
+        }
+        scan(ScanMode.DEEP)
+        assertEquals(2L, store.sources.getValue("root").configVersion)
+        assertEquals(1, store.finished.size)
+        assertEquals("v", store.files["v"]?.fileFid)
+    }
 }

@@ -956,6 +956,7 @@ class TmdbAndSyncTest {
                 row.userPinnedMediaType == null && !row.groupingLocked &&
                 row.classificationSource != ClassificationSource.MANUAL &&
                 source.modeHint == SourceModeHint.AUTO
+            if (!reclassify && MediaType.isValid(match.mediaType) && match.mediaType != row.mediaType) return false
             val genres = TmdbCatalog.encodeGenreIds(match.genreIds)
             val regions = TmdbCatalog.encodeRegionCodes(match.regionCodes)
             val metaDone = genres.isNotEmpty() && regions.isNotEmpty()

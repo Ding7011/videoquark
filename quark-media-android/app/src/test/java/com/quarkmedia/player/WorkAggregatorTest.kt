@@ -390,4 +390,26 @@ class WorkAggregatorTest {
         assertTrue(sequels.works.all { it.mediaType == MediaType.MOVIE })
         assertTrue(sequels.works.any { it.title == "超时空辉夜姬!" })
     }
+
+    @Test fun switchingSourceModeHintClearsIncompatibleTypeTmdbMetadata() {
+        val input = files("Alpha.2021.mkv")
+        val initial = aggregate("收藏", input)
+        val matchedMovie = initial.works.single().copy(
+            tmdbId = "422",
+            tmdbMatched = true,
+            tmdbStatus = TmdbMatchStatus.MATCHED,
+            posterUrl = "https://image.tmdb.org/t/p/w500/m.jpg",
+            genreIds = "28",
+            regionCodes = "US"
+        )
+        val switchedToTv = aggregate("收藏", input, FolderAggregation(listOf(matchedMovie), initial.workFiles), mode = MediaType.TV)
+        val tvWork = switchedToTv.works.single()
+        assertEquals(MediaType.TV, tvWork.mediaType)
+        assertEquals(matchedMovie.workId, tvWork.workId)
+        assertNull(tvWork.tmdbId)
+        assertNull(tvWork.posterUrl)
+        assertFalse(tvWork.tmdbMatched)
+        assertEquals("", tvWork.genreIds)
+        assertEquals("", tvWork.regionCodes)
+    }
 }
