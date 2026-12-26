@@ -93,6 +93,7 @@ class MultiAccountSessionTest {
 
     private fun TestScope.controller() = MultiAccountSessionController(
         this, accounts, { vault }, { events += "stop" }, clearRuntime = { events += "prefs-$it" },
+        clearAvatar = { events += "avatar-$it" },
         io = StandardTestDispatcher(testScheduler),
         client = { store ->
             lateinit var jar: SessionCookies
@@ -288,6 +289,7 @@ class MultiAccountSessionTest {
         val live = restart.activeSessionState.value
         restart.removeAccount("D", true).join()
         assertTrue("prefs-D" in events)
+        assertTrue("avatar-D" in events)
         assertNull(slot("D"))
         assertSame(live, restart.activeSessionState.value)
         withTimeout(1000) { restart.removeAccount("A").join() }
@@ -295,6 +297,7 @@ class MultiAccountSessionTest {
         assertEquals("C", restart.activeSessionState.value.accountId)
         assertNull(slot("A", 2))
         assertFalse("prefs-A" in events)
+        assertFalse("avatar-A" in events)
         restart.logout()
         runCurrent()
         assertEquals("B", restart.activeSessionState.value.accountId)

@@ -2,9 +2,12 @@ package com.quarkmedia.player.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -258,6 +261,7 @@ fun SettingsScreen(
                         onSwitch = { account -> requestLeave { model.switchAccount(account.accountId) } },
                         onReauthCurrent = { requestLeave(model::requestReauth) },
                         onRetryVerify = model::retrySessionVerification,
+                        onEditAvatar = model::openAvatarEditor,
                         onEditAlias = { aliasTarget = it },
                         onRequestRemove = { removeAccountTarget = it },
                         onAddAccount = { requestLeave(model::addAccount) },
@@ -1007,6 +1011,7 @@ private fun AccountsSection(
     onSwitch: (SavedAccountEntity) -> Unit,
     onReauthCurrent: () -> Unit,
     onRetryVerify: () -> Unit,
+    onEditAvatar: (SavedAccountEntity) -> Unit,
     onEditAlias: (SavedAccountEntity) -> Unit,
     onRequestRemove: (SavedAccountEntity) -> Unit,
     onAddAccount: () -> Unit,
@@ -1052,11 +1057,25 @@ private fun AccountsSection(
                 var menuOpen by remember(account.accountId) { mutableStateOf(false) }
 
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    Modifier.fillMaxWidth().padding(start = 11.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    AccountAvatar(account, size = 38.dp, showExpiredDot = showDot)
+                    Box(
+                        modifier = Modifier
+                            .size(QuarkSpacing.MinTouchTarget)
+                            .clip(CircleShape)
+                            .clickable(enabled = !busy) { onEditAvatar(account) }
+                            .semantics { contentDescription = "修改「${account.label}」的头像" },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AccountAvatar(
+                            account = account,
+                            size = 38.dp,
+                            showExpiredDot = showDot,
+                            showEditBadge = true
+                        )
+                    }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1124,6 +1143,13 @@ private fun AccountsSection(
                                 expanded = menuOpen,
                                 onDismissRequest = { menuOpen = false },
                                 menuContent = {
+                                    DropdownMenuItem(
+                                        text = { Text("更换头像") },
+                                        onClick = {
+                                            menuOpen = false
+                                            onEditAvatar(account)
+                                        }
+                                    )
                                     DropdownMenuItem(
                                         text = { Text("修改备注") },
                                         onClick = {

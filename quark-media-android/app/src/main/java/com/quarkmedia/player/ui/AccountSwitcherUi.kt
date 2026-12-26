@@ -1,6 +1,8 @@
 package com.quarkmedia.player.ui
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,7 +17,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
@@ -27,11 +31,19 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import coil.compose.AsyncImage
+import com.quarkmedia.player.data.local.AccountAvatarConfig
+import com.quarkmedia.player.data.local.AccountAvatarSnapshot
 import com.quarkmedia.player.data.local.AccountSessionStatus
+import com.quarkmedia.player.data.local.AvatarMode
+import com.quarkmedia.player.data.local.BuiltinAvatarPresets
 import com.quarkmedia.player.data.local.SavedAccountEntity
 import com.quarkmedia.player.domain.Issue
 import com.quarkmedia.player.ui.theme.*
+import java.io.File
 import kotlin.math.abs
+
+internal val LocalAccountAvatars = staticCompositionLocalOf { AccountAvatarSnapshot() }
+internal val LocalAvatarImageResolver = staticCompositionLocalOf<(String?, String?) -> File?> { { _, _ -> null } }
 
 private val AVATAR_SWATCHES_LIGHT = listOf(
     Color(0xFF294CBC),
@@ -58,8 +70,11 @@ internal fun accountInitial(label: String): String {
     return String(Character.toChars(firstCp)).uppercase()
 }
 
+internal fun avatarColorSwatches(isDark: Boolean): List<Color> =
+    if (isDark) AVATAR_SWATCHES_DARK else AVATAR_SWATCHES_LIGHT
+
 internal fun accountAvatarBg(accountId: String?, isDark: Boolean): Color {
-    val swatches = if (isDark) AVATAR_SWATCHES_DARK else AVATAR_SWATCHES_LIGHT
+    val swatches = avatarColorSwatches(isDark)
     val seed = abs((accountId ?: "guest").hashCode())
     return swatches[seed % swatches.size]
 }
@@ -69,37 +84,97 @@ internal fun AccountAvatar(
     account: SavedAccountEntity?,
     size: Dp = 38.dp,
     showExpiredDot: Boolean = false,
+    showEditBadge: Boolean = false,
+    configOverride: AccountAvatarConfig? = null,
+    previewBitmapOverride: Bitmap? = null,
     modifier: Modifier = Modifier
 ) {
     val palette = QuarkTheme.palette
+    val avatars = LocalAccountAvatars.current
+    val resolveImage = LocalAvatarImageResolver.current
     val label = account?.label ?: "游客"
-    val bg = accountAvatarBg(account?.accountId, palette.isDark)
-    val initial = remember(label) { accountInitial(label) }
+    val defaultBg = accountAvatarBg(account?.accountId, palette.isDark)
+    val defaultInitial = remember(label) { accountInitial(label) }
+    val cfg = configOverride ?: if (account != null && avatars.loaded) avatars.configFor(account.accountId) else null
 
     Box(modifier.size(size)) {
         Box(
             Modifier
                 .fillMaxSize()
                 .clip(CircleShape)
-                .background(bg)
+                .background(
+                    if (cfg?.mode == AvatarMode.TEXT) {
+                        val swatches = avatarColorSwatches(palette.isDark)
+                        swatches[cfg.colorIndex.coerceIn(0, swatches.lastIndex)]
+                    } else defaultBg
+                )
                 .border(0.5.dp, palette.posterBorder, CircleShape),
             contentAlignment = Alignment.Center
         ) {
+            val shownText = if (cfg?.mode == AvatarMode.TEXT && cfg.customText.isNotBlank()) {
+                cfg.customText
+            } else {
+                defaultInitial
+            }
+            val textStyle = when {
+                size >= 64.dp && shownText.length >= 2 -> MaterialTheme.typography.titleLarge
+                size >= 64.dp -> MaterialTheme.typography.headlineSmall
+                size >= 36.dp && shownText.length >= 2 -> MaterialTheme.typography.labelLarge
+                size >= 36.dp -> MaterialTheme.typography.titleSmall
+                shownText.length >= 2 -> MaterialTheme.typography.labelSmall
+                else -> MaterialTheme.typography.labelMedium
+            }
             Text(
-                text = initial,
+                text = shownText,
                 color = Color.White,
-                style = if (size >= 36.dp) MaterialTheme.typography.titleSmall else MaterialTheme.typography.labelMedium,
+                style = textStyle,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1
             )
-            val url = account?.avatarUrl
-            if (!url.isNullOrBlank()) {
-                AsyncImage(
-                    model = url,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize().clip(CircleShape)
-                )
+
+            // Before DataStore loads, render only the initial fallback so official avatar URLs never flash.
+            when (cfg?.mode) {
+                AvatarMode.FOLLOW_QUARK -> {
+                    val url = account?.avatarUrl
+                    if (!url.isNullOrBlank()) {
+                        AsyncImage(
+                            model = url,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize().clip(CircleShape)
+                        )
+                    }
+                }
+                AvatarMode.BUILTIN -> {
+                    val preset = BuiltinAvatarPresets.find(cfg.presetId)
+                    Image(
+                        painter = painterResource(preset.drawableRes),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize().clip(CircleShape)
+                    )
+                }
+                AvatarMode.TEXT, null -> Unit
+                AvatarMode.CUSTOM_IMAGE -> {
+                    if (previewBitmapOverride != null && !previewBitmapOverride.isRecycled) {
+                        Image(
+                            bitmap = remember(previewBitmapOverride) { previewBitmapOverride.asImageBitmap() },
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize().clip(CircleShape)
+                        )
+                    } else {
+                        val file = resolveImage(account?.accountId, cfg.imageVersionFile)
+                        if (file != null) {
+                            AsyncImage(
+                                model = file,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize().clip(CircleShape)
+                            )
+                        }
+                    }
+                }
             }
         }
         if (showExpiredDot) {
@@ -111,6 +186,19 @@ internal fun AccountAvatar(
                     .background(palette.alert)
                     .border(1.5.dp, palette.card, CircleShape)
             )
+        }
+        if (showEditBadge) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .background(palette.brand)
+                    .border(1.5.dp, palette.card, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(QuarkIcons.Edit, contentDescription = null, Modifier.size(9.dp), tint = palette.onBrand)
+            }
         }
     }
 }
@@ -220,7 +308,7 @@ internal fun AccountRemoveDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 val baseDesc = buildString {
-                    append("默认仅移除该账号在本机的登录凭据，完整保留媒体源配置、片库缓存与观看记录（重新扫码登录可自动恢复）。")
+                    append("默认仅移除该账号在本机的登录凭据，完整保留媒体源配置、片库缓存、自定义头像与观看记录（重新扫码登录可自动恢复）。")
                     if (isCurrent && hasOtherAccounts) {
                         append("退出后将自动切换至其他已保存账号。")
                     }
@@ -252,7 +340,7 @@ internal fun AccountRemoveDialog(
                                 color = if (clearLocalData) palette.alert else palette.ink
                             )
                             Text(
-                                "删除该账号的媒体源配置、排除目录、手动分类、片库缓存与全部观看记录，清除后无法恢复。",
+                                "删除该账号的媒体源配置、排除目录、手动分类、片库缓存、自定义头像与全部观看记录，清除后无法恢复。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.sub
                             )

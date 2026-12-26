@@ -77,6 +77,7 @@ internal class MultiAccountSessionController(
     private val stopOperations: suspend () -> Unit,
     private val onActivated: (SessionScope) -> Unit = {},
     private val clearRuntime: (String) -> Unit = {},
+    private val clearAvatar: suspend (String) -> Unit = {},
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val client: (SessionCookieStore) -> QuarkDrive = { QuarkDrive(it) },
     private val verify: suspend (QuarkDrive) -> AccountProfile = {
@@ -455,6 +456,7 @@ internal class MultiAccountSessionController(
         if (current) suspendCurrentSessionLocked()
         if (id != null) {
             accounts.remove(id, clear)
+            if (clear) clearAvatar(id)
             withContext(io) {
                 vault().cleanupAccountSlots(id)
                 if (clear) clearRuntime(id)

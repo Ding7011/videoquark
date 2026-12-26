@@ -107,6 +107,7 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     val secretVault by lazy { SecretVault(app) }
+    val avatarStore by lazy { AccountAvatarStore(app) }
     val tmdbClient by lazy { TmdbClient(secretVault) }
     val playbackSession = PlaybackSession(app)
     // Retain the active detail through rotation, but never cache a closed player per film.
@@ -151,6 +152,22 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
                 profile
             }
     }
+    private var avatarEditSeq = 0L
+    private val avatarEditRequest = MutableStateFlow<AvatarEditRequest?>(null)
+    internal val activeAvatarEdit = avatarEditRequest.asStateFlow()
+
+    internal fun openAvatarEditor(account: SavedAccountEntity) {
+        avatarEditRequest.value = AvatarEditRequest(
+            accountId = account.accountId,
+            accountAddedAt = account.addedAt,
+            requestId = ++avatarEditSeq
+        )
+    }
+
+    internal fun closeAvatarEditor() {
+        avatarEditRequest.value = null
+    }
+
     private val sessions = MultiAccountSessionController(tasks, accounts, { secretVault },
         ::stopOperations, ::maybeReaggregateCachedFolders, clearRuntime = { id ->
             app.getSharedPreferences("kino_runtime", android.content.Context.MODE_PRIVATE).edit(commit = true) {
@@ -158,9 +175,13 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
                 remove("source_reconcile_rev_$id")
                 remove("tmdb_parser_rev_$id")
             }
+        }, clearAvatar = { id ->
+            if (avatarEditRequest.value?.accountId == id) avatarEditRequest.value = null
+            avatarStore.clearAccountAvatar(id)
         })
     val activeSessionState = sessions.activeSessionState
     val savedAccounts = accountStore.observeSavedAccounts().stateIn(tasks, SharingStarted.Eagerly, emptyList())
+    val avatarSnapshot = avatarStore.snapshot.stateIn(tasks, SharingStarted.Eagerly, AccountAvatarSnapshot())
     val drive = activeSessionState.map { it.verifiedDrive }.stateIn(tasks, SharingStarted.Eagerly, null)
     val sessionScope = activeSessionState.map { it.scope }.stateIn(tasks, SharingStarted.Eagerly, null)
     val guestSession = activeSessionState.map { it.isGuest }.stateIn(tasks, SharingStarted.Eagerly, false)
@@ -168,7 +189,10 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
     internal val loginMode = sessions.loginMode
     internal val loginState = sessions.loginState
 
-    init { restoreSession() }
+    init {
+        restoreSession()
+        tasks.launch { avatarStore.runStartupMaintenance() }
+    }
     private fun restoreSession() { sessions.restoreSession() }
     fun retryRestore() { restoreSession() }
     fun retrySessionVerification() { sessions.retrySessionVerification() }
@@ -450,6 +474,8 @@ fun AppNavHost(
 ) {
     val startup by model.startupState.collectAsStateWithLifecycle()
     val snapshot by model.activeSessionState.collectAsStateWithLifecycle()
+    val avatarSnapshot by model.avatarSnapshot.collectAsStateWithLifecycle()
+    val avatarEdit by model.activeAvatarEdit.collectAsStateWithLifecycle()
     val currentSession = snapshot.scope
     val loginMode by model.loginMode.collectAsStateWithLifecycle()
     val reducedMotion = rememberReducedMotion()
@@ -462,6 +488,13 @@ fun AppNavHost(
         savedNav = if (next.secondary == null) next else next.copy(
             owner = currentSession?.accountId, generation = currentSession?.generation)
     }
+    val imageResolver = remember(model) {
+        { accountId: String?, fileName: String? -> model.avatarStore.resolveImageFile(accountId, fileName) }
+    }
+    CompositionLocalProvider(
+        LocalAccountAvatars provides avatarSnapshot,
+        LocalAvatarImageResolver provides imageResolver
+    ) {
     InWindowMenuHost {
         Crossfade(
             targetState = startup,
@@ -584,6 +617,14 @@ fun AppNavHost(
         if (loginMode != null && loginMode != LoginMode.Initial) {
             Surface(Modifier.fillMaxSize()) { LoginScreen(model) }
         }
+        avatarEdit?.let { req ->
+            InWindowAvatarEditorOverlay(
+                model = model,
+                request = req,
+                onDismiss = model::closeAvatarEditor
+            )
+        }
+    }
     }
 }
 

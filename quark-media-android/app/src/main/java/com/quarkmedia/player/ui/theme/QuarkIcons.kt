@@ -285,6 +285,13 @@ object QuarkIcons {
         }
     }
 
+    val Edit: ImageVector by lazy {
+        icon("Edit") {
+            strokePath("M 16.5 3.5 a 2.1 2.1 0 0 1 3 3 L 8 18 l -4.5 1.5 L 5 15 Z")
+            strokePath("M 14.5 5.5 l 4 4")
+        }
+    }
+
     val all: Map<String, ImageVector>
         get() = linkedMapOf(
             "tv" to Tv,
@@ -311,6 +318,7 @@ object QuarkIcons {
             "error" to Error,
             "key" to Key,
             "next" to Next,
-            "clock" to Clock
+            "clock" to Clock,
+            "edit" to Edit
         )
 }
