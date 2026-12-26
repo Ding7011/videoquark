@@ -57,15 +57,25 @@ fun DetailScreen(
     route: AppRoute.Detail,
     goBack: () -> Unit
 ) {
-    val session by sessionModel.sessionScope.collectAsStateWithLifecycle()
-    val drive by sessionModel.drive.collectAsStateWithLifecycle()
+    val snapshot by sessionModel.activeSessionState.collectAsStateWithLifecycle()
+    val session = snapshot.scope
     val sessionGen = session?.generation ?: return
-    if (drive == null) return
+    if (snapshot.verifiedDrive == null) {
+        BackHandler(onBack = goBack)
+        CenteredPage {
+            SessionNotice(sessionModel, snapshot) {
+                goBack()
+                sessionModel.requestReauth()
+            }
+            TextButton(onClick = goBack) { Text("返回片库") }
+        }
+        return
+    }
     val mediaType = route.mediaType
     val model = viewModel<DetailViewModel>(
         viewModelStoreOwner = sessionModel.detailOwner,
         key = "detail_${sessionGen}_${mediaType}_${route.workId.ifBlank { route.fid }}"
-    ) { DetailViewModel(sessionModel, route) }
+    ) { DetailViewModel(sessionModel, route, snapshot) }
 
     val fullscreen by model.fullscreen.collectAsStateWithLifecycle()
     val current by model.playback.collectAsStateWithLifecycle()
@@ -211,7 +221,7 @@ fun DetailScreen(
                             onFullscreenChange = model::setFullscreen,
                             onSelectQuality = model::selectQuality,
                             onManualRetry = model::manualRetry,
-                            onRelogin = model::relogin,
+                            onRelogin = { model.relogin(goBack) },
                             onProgressTick = model::onProgressTick,
                             onPaused = model::onPaused,
                             onEnded = model::onEnded,

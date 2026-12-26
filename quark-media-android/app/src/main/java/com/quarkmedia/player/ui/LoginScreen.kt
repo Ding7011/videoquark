@@ -35,7 +35,8 @@ import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.quarkmedia.player.R
 import com.quarkmedia.player.data.QuarkDrive
 import com.quarkmedia.player.data.local.OfficialQuarkLauncher
-import com.quarkmedia.player.data.local.SecretVault
+import com.quarkmedia.player.data.InMemoryCookieStore
+import androidx.activity.compose.BackHandler
 import com.quarkmedia.player.domain.*
 import com.quarkmedia.player.ui.theme.*
 import kotlinx.coroutines.*
@@ -45,20 +46,25 @@ internal sealed interface LoginState {
     class Waiting(val challenge: LoginChallenge, val qr: ImageBitmap) : LoginState
     data object Verifying : LoginState
     data object Reading : LoginState
-    class Failed(val issue: Issue) : LoginState
+    class Failed(val issue: Issue, val message: String? = null) : LoginState
+    class AccountMismatchConfirmation(val expected: String, val actual: String) : LoginState
 }
 
 // The ViewModel owns the attempt across rotation and a round trip to the official app.
 internal suspend fun signIn(
-    secretVault: SecretVault,
-    update: (LoginState) -> Unit,
-    onSuccess: (QuarkDrive, SessionAccess) -> Unit
-) {
-    val drive = QuarkDrive(secretVault)
+    sandbox: InMemoryCookieStore,
+    update: (LoginState) -> Unit
+): AccountProfile? {
+    val drive = QuarkDrive(sandbox)
+    var profile: AccountProfile? = null
+    val loginDrive = object : Drive by drive {
+        override suspend fun authorize(confirmed: Scan.Confirmed): AccountKey =
+            drive.authorizeProfile(confirmed).also { profile = it }.account
+    }
     try {
         val code = drive.begin()
         val bitmap = withContext(Dispatchers.Default) { qrBitmap(code.link) }
-        val access = SignIn(drive).completeOrGuest(code) { step ->
+        SignIn(loginDrive).completeOrGuest(code) { step ->
             update(when (step) {
                 SignInStep.WAITING -> LoginState.Waiting(code, bitmap)
                 SignInStep.VERIFYING -> LoginState.Verifying
@@ -66,13 +72,9 @@ internal suspend fun signIn(
             })
         }
         currentCoroutineContext().ensureActive()
-        onSuccess(drive, access)
-    } catch (e: CancellationException) {
+        return profile
+    } finally {
         drive.close()
-        throw e
-    } catch (e: Exception) {
-        withContext(Dispatchers.IO) { drive.clearSession() }
-        update(LoginState.Failed((e as? CloudError)?.issue ?: Issue.UNSUPPORTED))
     }
 }
 
@@ -105,6 +107,9 @@ private fun copyLoginLink(context: Context, link: String): Boolean {
 @Composable
 fun LoginScreen(model: AppSessionViewModel) {
     val state by model.loginState.collectAsStateWithLifecycle()
+    val mode by model.loginMode.collectAsStateWithLifecycle()
+    val overlay = mode != null && mode != LoginMode.Initial
+    BackHandler(enabled = overlay, onBack = model::cancelLogin)
     val palette = QuarkTheme.palette
     BoxWithConstraints(Modifier.fillMaxSize().drawWithCache {
         val base = Brush.linearGradient(
@@ -141,7 +146,18 @@ fun LoginScreen(model: AppSessionViewModel) {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            if (wide) {
+            if (overlay) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = model::cancelLogin) { Text("返回") }
+                    Text((mode as? LoginMode.Reauth)?.let { "重新扫码 · ${it.expectedLabel}" } ?: "添加夸克账号")
+                }
+            }
+            val mismatch = state as? LoginState.AccountMismatchConfirmation
+            if (mismatch != null) {
+                Text("需要续期的是「${mismatch.expected}」，扫码识别为「${mismatch.actual}」。")
+                Button(onClick = model::confirmLogin) { Text("改为登录此账号") }
+                TextButton(onClick = model::refreshLogin) { Text("重新扫码") }
+            } else if (wide) {
                 Row(
                     Modifier.widthIn(max = AdaptiveLayout.LoginWideMaxWidth).fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(40.dp),
@@ -255,7 +271,7 @@ private fun ScanStatus(state: LoginState, qrSize: Dp) {
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 if (state is LoginState.Failed) {
                     Icon(QuarkIcons.Error, null, Modifier.size(30.dp), tint = palette.alert)
-                    val message = when (state.issue) {
+                    val message = state.message ?: when (state.issue) {
                         Issue.UNCONFIRMED -> "未建立登录会话，请重新扫码确认"
                         Issue.IDENTITY -> "无法确认账号身份，请重新扫码"
                         Issue.UNTRUSTED -> "跳转地址不受信任，已停止登录"

@@ -115,9 +115,9 @@ fun SettingsScreen(
     embeddedInRail: Boolean = false,
     leaveController: SettingsLeaveController? = null
 ) {
-    val active by model.sessionScope.collectAsStateWithLifecycle()
-    val drive by model.drive.collectAsStateWithLifecycle()
-    val session = active ?: return
+    val snapshot by model.activeSessionState.collectAsStateWithLifecycle()
+    val session = snapshot.scope ?: return
+    val drive = snapshot.verifiedDrive
     val hasCustom by model.secretVault.customTmdbTokenConfigured.collectAsStateWithLifecycle()
     val hasDefault = model.secretVault.hasDefaultTmdbToken
     val sources by remember(session) { model.accountStore.observeMediaSources(session) }
@@ -261,7 +261,7 @@ fun SettingsScreen(
                                 }
                                 if (ok) {
                                     if (enabled && drive != null) {
-                                        model.scanCoordinator.requestScan(session, drive!!, ScanMode.QUICK, setOf(source.sourceKey))
+                                        model.requestScan(session, ScanMode.QUICK, setOf(source.sourceKey))
                                     }
                                     form.feedback = if (enabled) "已启用「${source.displayName}」" else "已停用「${source.displayName}」"
                                 }
@@ -274,7 +274,7 @@ fun SettingsScreen(
                                 }
                                 if (ok) {
                                     if (source.enabled && drive != null) {
-                                        model.scanCoordinator.requestScan(session, drive!!, ScanMode.DEEP, setOf(source.sourceKey))
+                                        model.requestScan(session, ScanMode.DEEP, setOf(source.sourceKey))
                                     }
                                     form.feedback = "已更新「${source.displayName}」的归类倾向"
                                 }
@@ -298,7 +298,7 @@ fun SettingsScreen(
                         onDeepRescan = { source ->
                             val currentDrive = drive
                             if (currentDrive != null) {
-                                model.scanCoordinator.requestScan(session, currentDrive, ScanMode.DEEP, setOf(source.sourceKey))
+                                model.requestScan(session, ScanMode.DEEP, setOf(source.sourceKey))
                                 form.feedback = "已开始深度重扫「${source.displayName}」"
                             }
                         },
@@ -340,6 +340,9 @@ fun SettingsScreen(
 
                     TokenSection(form, hasCustom, hasDefault)
                     HistorySection(form, confirm = { confirmation = it })
+                    if (drive == null) Text("账号尚未通过校验，暂时无法选择网盘目录或扫描")
+                    TextButton(onClick = { requestLeave(model::addAccount) }) { Text("添加夸克账号") }
+                    AccountChoices(model, requestLeave)
                     LogoutSection(form, confirm = { confirmation = it })
                     Text(
                         "Kino · v${BuildConfig.VERSION_NAME}",
@@ -382,8 +385,8 @@ fun SettingsScreen(
                             }
                             when (result) {
                                 is AddSourceResult.Added -> {
-                                    model.scanCoordinator.requestScan(
-                                        session, activeDrive, ScanMode.DEEP, setOf(result.source.sourceKey)
+                                    model.requestScan(
+                                        session, ScanMode.DEEP, setOf(result.source.sourceKey)
                                     )
                                     form.feedback = "已添加「${result.source.displayName}」，正在后台扫描"
                                 }

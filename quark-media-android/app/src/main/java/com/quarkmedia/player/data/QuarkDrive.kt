@@ -20,6 +20,8 @@ class QuarkDrive internal constructor(
     @JvmOverloads
     constructor(store: SessionCookieStore? = null) : this(store, System::currentTimeMillis, ::driveClient)
 
+    @Volatile internal var onSessionExpired: (() -> Unit)? = null
+    @Volatile private var closed = false
     private val cookies = SessionCookies(store, now)
     private val client = clientFactory(cookies)
     private val history = ArrayDeque<NetworkDiagnostic>(HISTORY_LIMIT)
@@ -42,6 +44,7 @@ class QuarkDrive internal constructor(
         allowEmptyOnBadRequest: Boolean = false,
         parse: (Payload) -> T
     ): T {
+        if (closed) throw kotlinx.coroutines.CancellationException("Drive closed")
         val started = now()
         var statusCode: Int? = null
         var redirects = 0
@@ -56,6 +59,7 @@ class QuarkDrive internal constructor(
             return parse(payload)
         } catch (e: CloudError) {
             issue = e.issue
+            if (issue == Issue.SESSION && (stage == "list" || stage == "streams")) onSessionExpired?.invoke()
             throw e
         } finally {
             val diagnostic = NetworkDiagnostic(stage, statusCode, redirects, (now() - started).coerceAtLeast(0),
@@ -157,7 +161,10 @@ class QuarkDrive internal constructor(
         execute("streams", request, allowEmptyOnBadRequest = true) { Responses.streams(it.json, it.mediaCookie) }
     }
 
-    override fun close() {
+    @Synchronized override fun close() {
+        if (closed) return
+        closed = true
+        onSessionExpired = null
         lastAuthorization = null
         cookies.close()
         client.releaseAsync()

@@ -224,7 +224,11 @@ class LibraryViewModel(
 ) : ViewModel() {
     private val store = sessionModel.accountStore
     private val state = MutableStateFlow(LibraryUiState())
-    internal val uiState = state.asStateFlow()
+    internal val uiState = combine(state, sessionModel.activeSessionState) { ui, session ->
+        if (session.authState == SessionAuthState.Verified) ui
+        else ui.copy(syncing = false, scanState = AccountScanState(),
+            issue = if (session.authState == SessionAuthState.Expired) Issue.SESSION else null)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, state.value)
     private val shelf = LibraryShelfController()
     val keyword: StateFlow<String> = shelf.input.asStateFlow()
     private val refreshRequests = MutableSharedFlow<Boolean>(extraBufferCapacity = 1)
@@ -237,7 +241,8 @@ class LibraryViewModel(
     init {
         require(MediaType.isValid(mediaType))
         viewModelScope.launch {
-            combine(sessionModel.sessionScope, sessionModel.drive, ::Pair).collectLatest { (scope, drive) ->
+            sessionModel.activeSessionState.distinctUntilChangedBy { it.scope }.collectLatest { snapshot ->
+                val scope = snapshot.scope
                 shelf.reset()
                 resume = null
                 activeSources = emptyList()
@@ -245,16 +250,16 @@ class LibraryViewModel(
                 retryNoMatch = false
                 visibleWorkIds.value = emptyList()
                 state.value = LibraryUiState(position = shelf.library.position)
-                if (scope != null && drive != null && store.isCurrent(scope)) {
+                if (scope != null && store.isCurrent(scope)) {
                     state.value = state.value.copy(generation = scope.generation, guest = !scope.persistent)
-                    watchSession(scope, drive)
+                    watchSession(scope, snapshot.verifiedDrive)
                 }
             }
         }
     }
 
     fun onShown() {
-        requestScan(ScanMode.QUICK)
+        sessionModel.requestQuickScan()
     }
 
     fun refresh() {
@@ -263,11 +268,12 @@ class LibraryViewModel(
     }
 
     private fun requestScan(mode: ScanMode) {
-        val scope = sessionModel.sessionScope.value ?: return
-        val drive = sessionModel.drive.value ?: return
+        val session = sessionModel.activeSessionState.value
+        val scope = session.scope ?: return
+        if (session.verifiedDrive == null) return
         if (scope.persistent) {
             if (mode == ScanMode.ROUTINE) retryNoMatch = true
-            sessionModel.scanCoordinator.requestScan(scope, drive, mode)
+            sessionModel.requestScan(scope, mode)
         } else if (mode == ScanMode.ROUTINE && !state.value.loading) {
             refreshRequests.tryEmit(true)
         }
@@ -441,9 +447,10 @@ class LibraryViewModel(
         }
     }
 
-    private suspend fun watchSession(scope: SessionScope, drive: Drive) = coroutineScope {
+    private suspend fun watchSession(scope: SessionScope, drive: Drive?) = coroutineScope {
         launch { watchFiltered(scope) }
         if (!scope.persistent) {
+            if (drive == null) return@coroutineScope
             val prefs = AccountPrefEntity("")
             val name = if (mediaType == MediaType.TV) prefs.tvDirName else prefs.movieDirName
             refreshRequests.onStart { emit(false) }.collect {

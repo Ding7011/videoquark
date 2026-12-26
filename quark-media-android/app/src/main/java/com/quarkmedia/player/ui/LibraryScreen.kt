@@ -84,10 +84,11 @@ fun LibraryScreen(
             viewModelFactory { initializer { LibraryViewModel(sessionModel, mediaType) } }
         }
     )
-    val session by sessionModel.sessionScope.collectAsStateWithLifecycle()
+    val snapshot by sessionModel.activeSessionState.collectAsStateWithLifecycle()
+    val session = snapshot.scope
     val state by key(model) { model.uiState.collectAsStateWithLifecycle() }
     val keyword by key(model) { model.keyword.collectAsStateWithLifecycle() }
-    LaunchedEffect(model) { model.onShown() }
+    LaunchedEffect(model, snapshot.verifiedDrive) { if (snapshot.verifiedDrive != null) model.onShown() }
     if (state.generation != session?.generation) return
 
     val label = if (mediaType == MediaType.TV) "剧集" else "电影"
@@ -178,7 +179,9 @@ fun LibraryScreen(
                             onClearAllFilters = model::clearFiltersOnly
                         )
                     }
-                    if (!state.guest) {
+                    if (snapshot.verifiedDrive == null) {
+                        SessionNotice(sessionModel, snapshot)
+                    } else if (!state.guest) {
                         ScanProgressBanner(
                             scanState = state.scanState,
                             onRetry = refresh
@@ -192,9 +195,9 @@ fun LibraryScreen(
                             style = MaterialTheme.typography.bodyMedium
                         )
                     }
-                    if (state.hasCache && state.issue != null) {
+                    if (snapshot.verifiedDrive != null && state.hasCache && state.issue != null) {
                         when (state.issue) {
-                            Issue.SESSION -> LibraryNotice("登录已失效，请重新扫码", "重新登录", sessionModel::logout)
+                            Issue.SESSION -> LibraryNotice("登录已失效，请重新扫码", "重新登录", sessionModel::requestReauth)
                             Issue.MISSING -> LibraryNotice("未找到「${state.folderName}」", "设置", openSettings)
                             else -> LibraryNotice("暂时无法刷新，正在显示缓存", "重试", refresh)
                         }
@@ -268,7 +271,7 @@ fun LibraryScreen(
                                     clearFilters = model::clearFiltersOnly,
                                     showAll = model::showAll,
                                     openSettings = openSettings,
-                                    login = sessionModel::logout
+                                    login = sessionModel::requestReauth
                                 )
                             }
                         }

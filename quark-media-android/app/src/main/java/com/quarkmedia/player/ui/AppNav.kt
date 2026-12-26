@@ -35,25 +35,19 @@ import com.quarkmedia.player.data.AccountScanCoordinator
 import com.quarkmedia.player.data.AccountStoreScanStore
 import com.quarkmedia.player.data.ScannedFolderSnapshot
 import com.quarkmedia.player.data.QuarkDrive
-import com.quarkmedia.player.data.Responses
-import com.quarkmedia.player.data.driveClient
-import com.quarkmedia.player.data.fetch
+import com.quarkmedia.player.data.StoredCookie
+import com.quarkmedia.player.data.ScanMode
 import com.quarkmedia.player.data.local.*
 import com.quarkmedia.player.data.tmdb.TmdbClient
 import com.quarkmedia.player.domain.AccountKey
-import com.quarkmedia.player.domain.CloudError
+import com.quarkmedia.player.domain.AccountProfile
 import com.quarkmedia.player.domain.Issue
-import com.quarkmedia.player.domain.SessionAccess
 import com.quarkmedia.player.domain.WorkAggregator
 import com.quarkmedia.player.player.PlaybackCoordinator
 import com.quarkmedia.player.player.PlaybackSession
 import com.quarkmedia.player.ui.theme.*
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import okhttp3.OkHttpClient
-import okhttp3.Request
+import kotlinx.coroutines.flow.*
 
 private const val SMALL_VIDEO_THRESHOLD_BYTES = 30L * 1024L * 1024L
 private const val AGGREGATOR_REVISION = 5
@@ -120,100 +114,87 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
         override val viewModelStore = ViewModelStore()
     }
 
-    private val activeDrive = MutableStateFlow<QuarkDrive?>(null)
-    private val guest = MutableStateFlow(false)
-    private val startup = MutableStateFlow<StartupState>(StartupState.Restoring)
-    private val login = MutableStateFlow<LoginState>(LoginState.Generating)
-    private val metadataEnrichTrigger = MutableStateFlow(0L)
-    val drive: StateFlow<QuarkDrive?> = activeDrive.asStateFlow()
-    val sessionScope: StateFlow<SessionScope?> = accountStore.activeScope
-    val guestSession: StateFlow<Boolean> = guest.asStateFlow()
-    val startupState: StateFlow<StartupState> = startup.asStateFlow()
-    val enrichSignal: StateFlow<Long> = metadataEnrichTrigger.asStateFlow()
-    internal val loginState = login.asStateFlow()
-
-    fun requestMetadataEnrich() {
-        metadataEnrichTrigger.value++
-    }
-
     private val tasks = viewModelScope
-    private var loginJob: Job? = null
     private var coordinator: PlaybackCoordinator? = null
     internal val hasOpenDetail get() = coordinator != null
     private var foreground = false
     private var leaving = false
+    private var cleared = false
+    private var maintenance: Job? = null
+    private val metadataEnrichTrigger = MutableStateFlow(0L)
+    val enrichSignal = metadataEnrichTrigger.asStateFlow()
+    fun requestMetadataEnrich() { metadataEnrichTrigger.value++ }
 
-    init {
-        restoreSession()
-    }
-
-    fun retryRestore() {
-        if (!leaving && startup.value is StartupState.RestoreError) restoreSession()
-    }
-
-    private fun restoreSession() {
-        startup.value = StartupState.Restoring
-        tasks.launch {
-            lateinit var http: OkHttpClient
-            // The vault checks the device key on first access. Do that off the main thread.
-            val vault = withContext(Dispatchers.IO) { secretVault }
-            val candidate = QuarkDrive(vault) { jar -> driveClient(jar).also { http = it } }
-            try {
-                if (!withContext(Dispatchers.IO) { candidate.restoreSession() }) {
-                    throw CloudError(Issue.UNCONFIRMED)
-                }
-                val root = candidate.list("0", 1)
-                val account = restoredIdentity(http)
-                ensureActive()
-                activate(candidate, SessionAccess(account, root))
-            } catch (e: CancellationException) {
-                candidate.close()
-                throw e
-            } catch (e: Exception) {
-                val issue = (e as? CloudError)?.issue ?: Issue.UNSUPPORTED
-                when (issue) {
-                    Issue.SESSION, Issue.UNCONFIRMED, Issue.EXPIRED, Issue.FORBIDDEN -> {
-                        withContext(Dispatchers.IO) { candidate.clearSession() }
-                        requestLogin()
-                    }
-                    else -> {
-                        // NETWORK / TIMEOUT / BUSY and inconclusive responses keep the saved session.
-                        candidate.close()
-                        startup.value = StartupState.RestoreError(issue)
-                    }
-                }
+    private val accounts = object : SessionAccounts {
+        override suspend fun list() = accountStore.listSavedAccounts()
+        override fun activate(key: AccountKey?) = accountStore.activate(key)
+        override fun deactivate() { accountStore.deactivate() }
+        override suspend fun select(id: String) {
+            check(accountStore.setActiveAccount(id, System.currentTimeMillis()))
+        }
+        override suspend fun commit(profile: AccountProfile, version: Long) {
+            accountStore.commitAccountSession(profile, version, true, System.currentTimeMillis())
+        }
+        override suspend fun refresh(profile: AccountProfile) {
+            check(accountStore.refreshExistingAccountProfile(profile.account.storageId(), profile.displayName,
+                profile.avatarUrl, profile.vipLabel, System.currentTimeMillis()))
+        }
+        override suspend fun expire(id: String) {
+            accountStore.markAccountStatusIfPresent(id, AccountSessionStatus.EXPIRED)
+        }
+        override suspend fun remove(id: String, clear: Boolean) {
+            accountStore.removeSavedAccount(id, clear)
+        }
+        override suspend fun migrate(profile: AccountProfile, cookies: List<StoredCookie>) =
+            secretVault.migrateLegacySingleSlot(accountStore, System.currentTimeMillis()) {
+                it.seed(cookies)
+                profile
             }
-        }
     }
+    private val sessions = MultiAccountSessionController(tasks, accounts, { secretVault },
+        ::stopOperations, ::maybeReaggregateCachedFolders, clearRuntime = { id ->
+            app.getSharedPreferences("kino_runtime", android.content.Context.MODE_PRIVATE).edit(commit = true) {
+                remove("aggregator_rev_$id")
+                remove("source_reconcile_rev_$id")
+                remove("tmdb_parser_rev_$id")
+            }
+        })
+    val activeSessionState = sessions.activeSessionState
+    val savedAccounts = accountStore.observeSavedAccounts().stateIn(tasks, SharingStarted.Eagerly, emptyList())
+    val drive = activeSessionState.map { it.verifiedDrive }.stateIn(tasks, SharingStarted.Eagerly, null)
+    val sessionScope = activeSessionState.map { it.scope }.stateIn(tasks, SharingStarted.Eagerly, null)
+    val guestSession = activeSessionState.map { it.isGuest }.stateIn(tasks, SharingStarted.Eagerly, false)
+    val startupState = sessions.startupState
+    internal val loginMode = sessions.loginMode
+    internal val loginState = sessions.loginState
 
-    private suspend fun restoredIdentity(http: OkHttpClient): AccountKey {
-        suspend fun identity(url: String): AccountKey {
-            val request = Request.Builder().url(url).build()
-            return Responses.identity(http.fetch(request, System::currentTimeMillis).json)
-        }
-        return try {
-            identity("https://pan.quark.cn/account/info")
-        } catch (e: CloudError) {
-            if (e.issue !in setOf(Issue.IDENTITY, Issue.UNSUPPORTED, Issue.MISSING)) throw e
-            identity("https://drive-pc.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc&fetch_subscribe=true&fetch_identity=true")
-        }
+    init { restoreSession() }
+    private fun restoreSession() { sessions.restoreSession() }
+    fun retryRestore() { restoreSession() }
+    fun retrySessionVerification() { sessions.retrySessionVerification() }
+    fun switchAccount(targetAccountId: String) { sessions.switchAccount(targetAccountId) }
+    fun removeAccount(accountId: String, clearLocalData: Boolean = false) {
+        sessions.removeAccount(accountId, clearLocalData)
     }
+    fun reportSessionExpired(scope: SessionScope) { sessions.reportSessionExpired(scope) }
+    fun requestReauth() { sessions.requestReauth() }
+    fun addAccount() { sessions.addAccount() }
+    fun logout() { sessions.logout() }
+    internal fun refreshLogin() { sessions.refreshLogin() }
+    internal fun confirmLogin() { sessions.confirmLogin() }
+    internal fun cancelLogin() { sessions.cancelLogin() }
+    internal fun abandonLegacy() { sessions.abandonLegacy() }
 
-    private fun activate(client: QuarkDrive, access: SessionAccess) {
-        scanCoordinator.cancelForSession()
-        val scope = accountStore.activate(access.account)
-        activeDrive.value = client
-        guest.value = !access.persistent
-        login.value = LoginState.Generating
-        startup.value = StartupState.Authenticated
-        maybeReaggregateCachedFolders(scope)
-    }
+    private val scans = SessionScanGate({ activeSessionState.value }, scanCoordinator::requestScan)
+    internal fun requestQuickScan() = scans.onShown()
+    internal fun requestScan(scope: SessionScope, mode: ScanMode, keys: Set<String>? = null) =
+        scans.request(scope, mode, keys)
 
     private fun maybeReaggregateCachedFolders(scope: SessionScope) {
         val id = scope.accountId ?: return
         val prefs = getApplication<Application>().getSharedPreferences("kino_runtime", android.content.Context.MODE_PRIVATE)
         val key = "aggregator_rev_$id"
-        tasks.launch(Dispatchers.IO) {
+        maintenance = tasks.launch(Dispatchers.IO) {
             try {
                 val sourceKey = "source_reconcile_rev_$id"
                 if (prefs.getInt(sourceKey, 0) < SOURCE_RECONCILE_REVISION) {
@@ -260,23 +241,6 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun requestLogin() {
-        startup.value = StartupState.NeedLogin
-        refreshLogin()
-    }
-
-    internal fun refreshLogin() {
-        if (startup.value != StartupState.NeedLogin) return
-        val previous = loginJob
-        if (previous?.isActive == true && login.value !is LoginState.Waiting) return
-        login.value = LoginState.Generating
-        loginJob = tasks.launch {
-            // Retire the previous jar before another attempt can write to the same vault.
-            previous?.cancelAndJoin()
-            signIn(secretVault, { login.value = it }, ::activate)
-        }
-    }
-
     fun attachPlaybackCoordinator(coordinator: PlaybackCoordinator?) {
         if (leaving) return
         this.coordinator = coordinator
@@ -308,19 +272,8 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun logout() {
-        if (leaving) return
-        if (startup.value != StartupState.Authenticated && startup.value !is StartupState.RestoreError) return
+    private suspend fun stopOperations() {
         leaving = true
-        tasks.launch {
-            withContext(NonCancellable) { releaseSession(clearCookies = true) }
-            ensureActive()
-            leaving = false
-            requestLogin()
-        }
-    }
-
-    private suspend fun releaseSession(clearCookies: Boolean) {
         scanCoordinator.cancelForSession()
         try {
             coordinator?.prepareForLogout()
@@ -331,26 +284,21 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
             detailOwner.viewModelStore.clear()
             playbackSession.stop()
         }
-        accountStore.deactivate()
-        val client = activeDrive.value
-        activeDrive.value = null
-        guest.value = false
-        login.value = LoginState.Generating
-        loginJob = null
-        withContext(Dispatchers.IO) {
-            if (clearCookies) client?.clearSession() ?: secretVault.clear() else client?.close()
-        }
+        maintenance?.cancelAndJoin()
+        maintenance = null
+        leaving = cleared
     }
 
     override fun onCleared() {
         scanCoordinator.cancelForSession()
+        cleared = true
         leaving = true
         // viewModelScope is already cancelled. Drain ongoing logout before closing Room.
         CoroutineScope(Dispatchers.Main.immediate).launch {
             withContext(NonCancellable) {
                 tasks.coroutineContext.job.cancelAndJoin()
                 try {
-                    releaseSession(clearCookies = false)
+                    sessions.close()
                 } finally {
                     withContext(Dispatchers.IO) { database.close() }
                 }
@@ -408,9 +356,17 @@ sealed interface AppRoute {
     }
 }
 
-private data class Navigation(
-    val tab: String = MediaType.TV, val secondary: AppRoute? = null, val restored: Boolean = false
+internal data class Navigation(
+    val tab: String = MediaType.TV, val secondary: AppRoute? = null, val restored: Boolean = false,
+    val owner: String? = null, val generation: Long? = null
 ) {
+    fun forSession(scope: SessionScope): Navigation {
+        if (secondary == null) return this
+        if (generation != null && generation != scope.generation) return Navigation(tab)
+        if (generation == null && owner == null || owner != scope.accountId) return Navigation(tab)
+        return copy(generation = scope.generation)
+    }
+    override fun toString() = "Navigation(tab=$tab)"
     val current: AppRoute get() = secondary ?: if (tab == MediaType.MOVIE) AppRoute.MovieLibrary else AppRoute.TvLibrary
 }
 
@@ -450,6 +406,7 @@ private val navigationSaver = Saver<Navigation, Bundle>(
     save = { nav ->
         Bundle().apply {
             putString("tab", nav.tab)
+            putString("accountId", nav.owner)
             when (val page = nav.secondary) {
                 AppRoute.Settings -> putString("page", "settings")
                 is AppRoute.Detail -> {
@@ -469,7 +426,7 @@ private val navigationSaver = Saver<Navigation, Bundle>(
             "detail" -> restoredDetail(tab, saved.getBoolean("folder"), saved.getInt("season", 1), saved::getString)
             else -> null
         }
-        Navigation(tab, page, restored = page is AppRoute.Detail)
+        Navigation(tab, page, restored = page is AppRoute.Detail, owner = saved.getString("accountId"))
     }
 )
 
@@ -486,10 +443,19 @@ fun AppNavHost(
         { session, route, back -> DetailScreen(session, route, back) }
 ) {
     val startup by model.startupState.collectAsStateWithLifecycle()
-    val currentSession by model.sessionScope.collectAsStateWithLifecycle()
+    val snapshot by model.activeSessionState.collectAsStateWithLifecycle()
+    val currentSession = snapshot.scope
+    val loginMode by model.loginMode.collectAsStateWithLifecycle()
     val reducedMotion = rememberReducedMotion()
     // Keep the pending route through restoration and retries, but never across a new login.
-    var nav by rememberSaveable(stateSaver = navigationSaver) { mutableStateOf(Navigation()) }
+    var savedNav by rememberSaveable(stateSaver = navigationSaver) { mutableStateOf(Navigation()) }
+    val nav = currentSession?.let { savedNav.forSession(it) } ?: savedNav
+    if (nav != savedNav) SideEffect { savedNav = nav }
+    fun navigate(next: Navigation) {
+        if (currentSession !== model.activeSessionState.value.scope) return
+        savedNav = if (next.secondary == null) next else next.copy(
+            owner = currentSession?.accountId, generation = currentSession?.generation)
+    }
     InWindowMenuHost {
         Crossfade(
             targetState = startup,
@@ -505,16 +471,18 @@ fun AppNavHost(
                 Text(state.issue.message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     color = QuarkTheme.palette.alert, textAlign = TextAlign.Center)
                 Button(onClick = model::retryRestore) { Text("重试") }
-                TextButton(onClick = model::logout) { Text("重新登录") }
+                TextButton(onClick = model::requestReauth) { Text("重新扫码") }
+                AccountChoices(model)
+                TextButton(onClick = model::abandonLegacy) { Text("放弃旧登录") }
             }
             StartupState.NeedLogin -> AppRoute.Login
-            StartupState.Authenticated -> nav.current
+            StartupState.Authenticated -> if (currentSession == null) return@Crossfade else nav.current
         }
-        val back: () -> Unit = { nav = Navigation(nav.tab) }
+        val back: () -> Unit = { navigate(Navigation(nav.tab)) }
         val settingsLeave = remember { SettingsLeaveController() }
         when (route) {
             AppRoute.Login -> {
-                SideEffect { nav = Navigation() }
+                SideEffect { if (startup == StartupState.NeedLogin) savedNav = Navigation(nav.tab) }
                 LoginScreen(model)
             }
             is AppRoute.Detail -> {
@@ -530,7 +498,7 @@ fun AppNavHost(
                         } catch (_: Exception) {
                             null
                         }
-                        if (store.isCurrent(scope)) nav = Navigation(page?.mediaType ?: nav.tab, page)
+                        if (store.isCurrent(scope)) navigate(Navigation(page?.mediaType ?: nav.tab, page))
                     }
                 } else detail(model, route) {
                     model.detailOwner.viewModelStore.clear()
@@ -543,14 +511,14 @@ fun AppNavHost(
                     if (useRail) {
                         val openTab: (String) -> Unit = { targetTab ->
                             if (route == AppRoute.Settings) {
-                                settingsLeave.requestLeave { nav = Navigation(targetTab) }
+                                settingsLeave.requestLeave { navigate(Navigation(targetTab)) }
                             } else if (nav.tab != targetTab) {
-                                nav = Navigation(targetTab)
+                                navigate(Navigation(targetTab))
                             }
                         }
                         val openSettings: () -> Unit = {
                             if (route != AppRoute.Settings) {
-                                nav = Navigation(nav.tab, AppRoute.Settings)
+                                navigate(Navigation(nav.tab, AppRoute.Settings))
                             }
                         }
                         CompositionLocalProvider(LocalNavigationRailActive provides true) {
@@ -574,10 +542,10 @@ fun AppNavHost(
                                             leaveController = settingsLeave
                                         )
                                         else -> library(model, nav.tab, openSettings) { page ->
-                                            nav = Navigation(
+                                            navigate(Navigation(
                                                 if (page is AppRoute.TvDetail) MediaType.TV else MediaType.MOVIE,
                                                 page
-                                            )
+                                            ))
                                         }
                                     }
                                 }
@@ -588,14 +556,14 @@ fun AppNavHost(
                             AppRoute.Settings -> SettingsScreen(model, onBack = back)
                             else -> Scaffold(
                                 contentWindowInsets = QuarkInsets.TopBar,
-                                bottomBar = { LibraryTabs(nav.tab) { nav = Navigation(it) } }
+                                bottomBar = { LibraryTabs(nav.tab) { navigate(Navigation(it)) } }
                             ) { padding ->
                                 Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
-                                    library(model, nav.tab, { nav = Navigation(nav.tab, AppRoute.Settings) }) { page ->
-                                        nav = Navigation(
+                                    library(model, nav.tab, { navigate(Navigation(nav.tab, AppRoute.Settings)) }) { page ->
+                                        navigate(Navigation(
                                             if (page is AppRoute.TvDetail) MediaType.TV else MediaType.MOVIE,
                                             page
-                                        )
+                                        ))
                                     }
                                 }
                             }
@@ -605,6 +573,65 @@ fun AppNavHost(
             }
         }
     }
+        if (loginMode != null && loginMode != LoginMode.Initial) {
+            Surface(Modifier.fillMaxSize()) { LoginScreen(model) }
+        }
+    }
+}
+
+@UnstableApi
+@Composable
+internal fun AccountChoices(model: AppSessionViewModel, beforeSwitch: (() -> Unit) -> Unit = { it() }) {
+    val rows by model.savedAccounts.collectAsStateWithLifecycle()
+    val active by model.activeSessionState.collectAsStateWithLifecycle()
+    val others = rows.filter { it.accountId != active.accountId }
+    if (others.isEmpty()) return
+    var expanded by remember(active.scope) { mutableStateOf(false) }
+    TextButton(onClick = { expanded = true }) { Text("切换账号") }
+    if (expanded) AlertDialog(
+        onDismissRequest = { expanded = false },
+        title = { Text("切换账号") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                others.forEach { row ->
+                    TextButton(onClick = {
+                        expanded = false
+                        beforeSwitch { model.switchAccount(row.accountId) }
+                    }) { Text(row.label + if (row.sessionStatus == AccountSessionStatus.EXPIRED) " · 重新扫码" else "") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { expanded = false }) { Text("取消") } }
+    )
+}
+
+@UnstableApi
+@Composable
+internal fun SessionNotice(
+    model: AppSessionViewModel,
+    session: ActiveSessionState,
+    reauth: () -> Unit = model::requestReauth
+) {
+    val auth = session.authState
+    val text = when (auth) {
+        SessionAuthState.Verified -> return
+        SessionAuthState.Verifying -> "正在校验账号，可浏览本地缓存"
+        SessionAuthState.IdentityMismatch -> "账号身份不符，已暂停网盘访问"
+        SessionAuthState.Expired -> session.credentialWarning ?: Issue.SESSION.message
+        is SessionAuthState.TransientError -> auth.issue.message
+    }
+    Column {
+        Text(text, color = QuarkTheme.palette.sub)
+        Row {
+            when (auth) {
+                is SessionAuthState.TransientError ->
+                    TextButton(onClick = model::retrySessionVerification) { Text("重试校验") }
+                SessionAuthState.Expired, SessionAuthState.IdentityMismatch ->
+                    TextButton(onClick = reauth) { Text("重新扫码") }
+                else -> Unit
+            }
+            AccountChoices(model)
+        }
     }
 }
 
@@ -705,7 +732,7 @@ private fun LibraryTabs(tab: String, select: (String) -> Unit) {
 }
 
 @Composable
-private fun CenteredPage(content: @Composable ColumnScope.() -> Unit) {
+internal fun CenteredPage(content: @Composable ColumnScope.() -> Unit) {
     Surface(Modifier.fillMaxSize(), color = QuarkTheme.palette.paper) {
         Column(
             Modifier.windowInsetsPadding(QuarkInsets.SafeDrawing)

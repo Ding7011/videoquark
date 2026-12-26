@@ -64,10 +64,11 @@ internal fun linkedSource(
 @UnstableApi
 class DetailViewModel(
     private val sessionModel: AppSessionViewModel,
-    private val route: AppRoute.Detail
+    private val route: AppRoute.Detail,
+    snapshot: ActiveSessionState
 ) : ViewModel() {
-    private val scope = requireNotNull(sessionModel.sessionScope.value)
-    private val drive = requireNotNull(sessionModel.drive.value)
+    private val scope = requireNotNull(snapshot.scope)
+    private val drive = requireNotNull(snapshot.verifiedDrive)
     private val store = sessionModel.accountStore
     private val mediaType = route.mediaType
     private val linkedRoute = scope.persistent && route.workId.isNotBlank()
@@ -362,10 +363,10 @@ class DetailViewModel(
         }
     }
 
-    fun relogin() {
-        if (!active) return
-        leaving = true
-        sourceJob?.cancel()
-        sessionModel.logout()
+    fun relogin(goBack: () -> Unit) {
+        leave {
+            sessionModel.requestReauth()
+            goBack()
+        }
     }
 }
