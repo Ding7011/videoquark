@@ -68,6 +68,9 @@ data class LibraryFilterState(
             matchFilter != MatchFilter.ALL
 
     fun clearFiltersKeepingSort(): LibraryFilterState = LibraryFilterState(sortBy = sortBy)
+
+    fun toggleExclusiveGenre(genreId: Int): LibraryFilterState =
+        copy(selectedGenreIds = if (selectedGenreIds == setOf(genreId)) emptySet() else setOf(genreId))
 }
 
 data class LibraryFacetOption<T>(

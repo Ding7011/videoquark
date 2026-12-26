@@ -62,7 +62,7 @@ internal fun LibraryFilterPanelContent(
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             if (facets.genres.isNotEmpty()) {
-                FilterSection("类型（可多选）") {
+                FilterSection("类型") {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -71,11 +71,7 @@ internal fun LibraryFilterPanelContent(
                             val selected = option.value in draft.selectedGenreIds
                             FilterChip(
                                 selected = selected,
-                                onClick = {
-                                    val next = if (selected) draft.selectedGenreIds - option.value
-                                    else draft.selectedGenreIds + option.value
-                                    onDraftChange(draft.copy(selectedGenreIds = next))
-                                },
+                                onClick = { onDraftChange(draft.toggleExclusiveGenre(option.value)) },
                                 label = { Text("${option.label} (${option.count})") }
                             )
                         }

@@ -220,4 +220,20 @@ class LibraryFilterTest {
         assertFalse(controller.searching)
         assertEquals(listOf("w1", "w2"), controller.current.displayed.map { it.workId })
     }
+
+    @Test fun toggleExclusiveGenreSwitchesBetweenGenresAndClearsOnSecondTap() {
+        val initial = LibraryFilterState(selectedRegion = "JP", sortBy = LibrarySort.RATING)
+        val animation = initial.toggleExclusiveGenre(16)
+        assertEquals(setOf(16), animation.selectedGenreIds)
+        assertEquals("JP", animation.selectedRegion)
+        assertEquals(LibrarySort.RATING, animation.sortBy)
+
+        // Tapping comedy deselects animation and selects only comedy.
+        val comedy = animation.toggleExclusiveGenre(35)
+        assertEquals(setOf(35), comedy.selectedGenreIds)
+
+        // Tapping comedy again clears genre selection back to "all".
+        val cleared = comedy.toggleExclusiveGenre(35)
+        assertTrue(cleared.selectedGenreIds.isEmpty())
+    }
 }

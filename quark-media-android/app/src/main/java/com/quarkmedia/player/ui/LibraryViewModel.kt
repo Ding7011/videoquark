@@ -281,13 +281,7 @@ class LibraryViewModel(
     }
 
     fun toggleQuickGenre(genreId: Int) {
-        val currentFilter = shelf.filterFlow.value
-        val nextGenres = if (genreId in currentFilter.selectedGenreIds) {
-            currentFilter.selectedGenreIds - genreId
-        } else {
-            currentFilter.selectedGenreIds + genreId
-        }
-        updateFilter(currentFilter.copy(selectedGenreIds = nextGenres), resetViewport = true)
+        updateFilter(shelf.filterFlow.value.toggleExclusiveGenre(genreId), resetViewport = true)
     }
 
     fun clearQuickGenres() {
