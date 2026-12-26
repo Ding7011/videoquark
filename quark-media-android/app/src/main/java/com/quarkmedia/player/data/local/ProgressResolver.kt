@@ -91,6 +91,61 @@ class ProgressResolver(
     fun resolveWorkResume(records: List<WatchProgressEntity>, workId: String): WatchProgressEntity? =
         mappedLatest(records).filter { it.work.workId == workId }.minWithOrNull(recentFirst)?.record
 
+    /** Batch-resolve the latest progress record per workId in a single pass over account records. */
+    fun resolveLatestByWorkIds(
+        records: List<WatchProgressEntity>,
+        workIds: Set<String>
+    ): Map<String, WatchProgressEntity> {
+        if (workIds.isEmpty()) return emptyMap()
+        val best = mutableMapOf<String, ResolvedResume>()
+        for (item in mappedLatest(records)) {
+            val id = item.work.workId
+            if (id !in workIds) continue
+            val prev = best[id]
+            if (prev == null || recentFirst.compare(item, prev) < 0) best[id] = item
+        }
+        return best.mapValues { it.value.record }
+    }
+
+    /** Batch-resolve the latest progress per fileFid belonging to a given workId. */
+    fun resolveFileProgressMap(
+        records: List<WatchProgressEntity>,
+        workId: String
+    ): Map<String, WatchProgressEntity> {
+        val result = mutableMapOf<String, WatchProgressEntity>()
+        for (item in mappedLatest(records)) {
+            if (item.work.workId == workId) {
+                result[item.record.fileFid] = item.record
+            }
+        }
+        return result
+    }
+
+    /**
+     * Returns workIds that have at least one completed main feature file.
+     * Watching an EXTRA never counts as completing a movie.
+     */
+    fun resolveCompletedMainWorkIds(
+        records: List<WatchProgressEntity>,
+        workFiles: List<WorkFileEntity>,
+        workIds: Set<String>
+    ): Set<String> {
+        if (workIds.isEmpty()) return emptySet()
+        val extraFidsByWork = workFiles
+            .filter { it.accountId == accountId && it.workId in workIds && it.role == WorkFileRole.EXTRA }
+            .groupBy({ it.workId }, { it.fileFid })
+            .mapValues { it.value.toHashSet() }
+        val completed = hashSetOf<String>()
+        for (item in mappedLatest(records)) {
+            val workId = item.work.workId
+            if (workId !in workIds || !item.record.completed) continue
+            val extras = extraFidsByWork[workId]
+            if (extras != null && item.record.fileFid in extras) continue
+            completed.add(workId)
+        }
+        return completed
+    }
+
     companion object {
         private val recentFirst = compareByDescending<ResolvedResume> { it.record.lastWatchedAt }
             .thenBy { it.record.fileFid }

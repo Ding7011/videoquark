@@ -87,10 +87,13 @@ class TmdbAndSyncTest {
             assertEquals("北风", parsed.mainTitle)
             assertEquals(index + 1, parsed.seasonNumber)
         }
-        listOf("03" to 3, "两" to 2, "三十二" to 32, "0" to 1, "特别" to 1).forEach { (text, value) ->
+        listOf("03" to 3, "两" to 2, "三十二" to 32, "0" to 0, "特别" to 1).forEach { (text, value) ->
             assertEquals(value, TmdbNameParser.parseLibraryTitle("剧第${text}季").seasonNumber)
         }
+        assertEquals(0, TmdbNameParser.parseLibraryTitle("剧第0季").explicitSeasonNumber)
+        assertNull(TmdbNameParser.parseLibraryTitle("剧第特别季").explicitSeasonNumber)
         assertEquals(1, TmdbNameParser.parseLibraryTitle("电影.mp4").seasonNumber)
+        assertNull(TmdbNameParser.parseLibraryTitle("电影.mp4").explicitSeasonNumber)
         val hash = TmdbNameParser.sourceNameHash("风")
         assertEquals(hash, TmdbNameParser.sourceNameHash("风"))
         assertNotEquals(hash, TmdbNameParser.sourceNameHash("风.mp4"))

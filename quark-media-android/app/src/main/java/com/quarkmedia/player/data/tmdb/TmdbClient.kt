@@ -42,7 +42,12 @@ fun interface TmdbTokenSource {
     }
 }
 
-class ParsedLibraryTitle(val title: String, val mainTitle: String, val seasonNumber: Int)
+class ParsedLibraryTitle(
+    val title: String,
+    val mainTitle: String,
+    val seasonNumber: Int,
+    val explicitSeasonNumber: Int? = null
+)
 
 data class TmdbQuery(val query: String, val year: String = "") {
     override fun toString() = "TmdbQuery"
@@ -110,29 +115,29 @@ object TmdbNameParser {
             val (tens, units) = it.destructured
             digits.indexOf(tens.ifEmpty { "一" }) * 10 + digits.indexOf(units.ifEmpty { "零" })
         } ?: number.singleOrNull()?.let { digits.indexOf(it) }
-        return value?.takeIf { it > 0 }
+        return value?.takeIf { it >= 0 }
     }
 
     fun parseLibraryTitle(rawName: String): ParsedLibraryTitle {
         val title = rawName.trim().replace(videoExt, "").trim()
         val cjkMatches = cjkSeasonToken.findAll(title).toList()
         if (cjkMatches.isNotEmpty()) {
-            val seasonNum = cjkMatches.firstNotNullOfOrNull { parseSeasonNumber(it.groupValues[1]) } ?: 1
+            val explicit = cjkMatches.firstNotNullOfOrNull { parseSeasonNumber(it.groupValues[1]) }
             val main = title.replace(cjkSeasonToken, " ").replace(multiSpace, " ").trim()
-            return ParsedLibraryTitle(title, main.ifEmpty { title }, seasonNum)
+            return ParsedLibraryTitle(title, main.ifEmpty { title }, explicit ?: 1, explicit)
         }
         val trailing = trailingSeason.matchEntire(title)
         if (trailing != null) {
-            val seasonNum = parseSeasonNumber(trailing.groupValues[2]) ?: 1
-            return ParsedLibraryTitle(title, trailing.groupValues[1].trim(), seasonNum)
+            val explicit = parseSeasonNumber(trailing.groupValues[2])
+            return ParsedLibraryTitle(title, trailing.groupValues[1].trim(), explicit ?: 1, explicit)
         }
         val engMatch = englishSeasonToken.find(title)
         if (engMatch != null) {
-            val seasonNum = engMatch.groupValues[1].toIntOrNull()?.takeIf { it > 0 } ?: 1
+            val explicit = engMatch.groupValues[1].toIntOrNull()?.takeIf { it >= 0 }
             val main = title.replace(englishSeasonToken, " ").replace(multiSpace, " ").trim()
-            return ParsedLibraryTitle(title, main.ifEmpty { title }, seasonNum)
+            return ParsedLibraryTitle(title, main.ifEmpty { title }, explicit ?: 1, explicit)
         }
-        return ParsedLibraryTitle(title, title, 1)
+        return ParsedLibraryTitle(title, title, 1, null)
     }
 
     private fun cleanTags(text: String) = text.replace(tech, " ").replace(edition, " ").trim()
@@ -485,7 +490,7 @@ class TmdbClient internal constructor(
         if (!MediaType.isValid(preferredMediaType)) return TmdbLookupResult.TransientError
         return try {
             val parsed = TmdbNameParser.parseLibraryTitle(rawName)
-            val hasSeasonClue = parsed.seasonNumber > 1 || parsed.mainTitle != parsed.title ||
+            val hasSeasonClue = parsed.explicitSeasonNumber != null || parsed.mainTitle != parsed.title ||
                 EPISODE_CLUE.containsMatchIn(rawName)
             val rawCandidates = linkedSetOf<TmdbQuery>().apply {
                 addAll(TmdbNameParser.searchCandidates(parsed.mainTitle))
@@ -585,7 +590,7 @@ class TmdbClient internal constructor(
         return try {
             val path = "$mediaType/$tmdbId"
             val detail = get(endpoint(path).build()) ?: return null
-            val season = if (mediaType == MediaType.TV && seasonNumber > 0) season(tmdbId, seasonNumber) else null
+            val season = if (mediaType == MediaType.TV && seasonNumber >= 0) season(tmdbId, seasonNumber) else null
             val match = metadata(detail, tmdbId, seasonNumber, season, mediaType)
             val credits = get(endpoint("$path/credits").build())
             val cast = credits?.objects("cast")?.mapNotNull {

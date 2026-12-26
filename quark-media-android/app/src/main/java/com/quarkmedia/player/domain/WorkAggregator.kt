@@ -62,7 +62,7 @@ object WorkAggregator {
         val date = year.find(name)?.value
         val seasonToken = season.find(name)
         val seasonNumber = seasonToken?.let {
-            it.groupValues[2].toIntOrNull() ?: TmdbNameParser.parseLibraryTitle(it.value).seasonNumber
+            it.groupValues[2].toIntOrNull() ?: TmdbNameParser.parseLibraryTitle(it.value).explicitSeasonNumber
         }
         name = name.replace(year, " ").replace(season, " ")
         if (!directory) {
