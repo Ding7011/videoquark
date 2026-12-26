@@ -35,6 +35,31 @@ class WorkAggregatorTest {
             WorkMediaFile(files.single { it.fileFid == link.fileFid }, link.role, link.sortOrder, link.episodeGroupKey)
         }
 
+    @Test fun groupingChoicesRequireUniqueSameTypeInheritance() {
+        val episodes = files("Kino.S00E01.mkv", "Kino.S00E02.mkv")
+        val original = aggregate("收藏", episodes)
+        val tv = original.works.single().copy(groupHidden = true, seriesTitle = "Kino", seriesPosterUrl = "poster")
+        val old = FolderAggregation(listOf(tv), original.workFiles)
+        val same = aggregate("收藏", episodes, old).works.single()
+        assertEquals(0, same.explicitSeasonNumber)
+        assertEquals(0, same.seasonNumber)
+        assertTrue(same.groupHidden)
+        assertFalse(same.groupingLocked)
+        assertEquals("poster", same.seriesPosterUrl)
+        val renamed = aggregate("收藏", files("Beta.E01.mkv", "Beta.E02.mkv"), old).works.single()
+        assertNull(renamed.explicitSeasonNumber)
+        assertNull(renamed.seriesTitle)
+        assertTrue(renamed.groupHidden)
+        val changed = aggregate("收藏", episodes, old, MediaType.MOVIE).works.single()
+        assertFalse(changed.groupHidden)
+        assertNull(changed.seriesTitle)
+        val split = aggregate("收藏", files("Kino.S01E01.mkv", "Kino.S02E02.mkv"), old)
+        assertEquals(2, split.works.size)
+        assertTrue(split.works.none { it.groupHidden })
+        val both = FolderAggregation(split.works.map { it.copy(groupHidden = true) }, split.workFiles)
+        assertFalse(aggregate("收藏", episodes, both).works.single().groupHidden)
+    }
+
     @Test fun threeMoviesAreIndependentEvenWhenTheSourceIsMovieOnly() {
         val movies = files("星际穿越.mkv", "流浪地球.mkv", "火星救援.mkv")
         for (mode in listOf(SourceModeHint.AUTO, MediaType.MOVIE)) {

@@ -276,7 +276,9 @@ class TmdbMatch(
     val overview: String?,
     val mediaType: String = "",
     val genreIds: List<Int> = emptyList(),
-    val regionCodes: List<String> = emptyList()
+    val regionCodes: List<String> = emptyList(),
+    val seriesTitle: String? = null,
+    val seriesPosterUrl: String? = null
 )
 
 class TmdbBasicMetadata(

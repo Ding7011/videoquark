@@ -1,6 +1,10 @@
 package com.quarkmedia.player.data.local
 
 import android.content.Context
+import com.quarkmedia.player.domain.CollectionLookupStatus
+import com.quarkmedia.player.domain.CollectionOverrideMode
+import com.quarkmedia.player.domain.CollectionRecord
+import com.quarkmedia.player.domain.WorkGroupingHints
 import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
@@ -76,7 +80,9 @@ data class AccountPrefEntity(
     val tvDirFid: String? = null,
     val movieDirFid: String? = null,
     @ColumnInfo(defaultValue = "0") val sourcesMigrated: Boolean = false,
-    @ColumnInfo(defaultValue = "0") val filterSmallFiles: Boolean = false
+    @ColumnInfo(defaultValue = "0") val filterSmallFiles: Boolean = false,
+    @ColumnInfo(defaultValue = "1") val groupMultiSeasonTv: Boolean = true,
+    @ColumnInfo(defaultValue = "1") val groupMovieCollections: Boolean = true
 ) {
     override fun toString() = "AccountPrefEntity"
 }
@@ -187,7 +193,9 @@ data class SourceSyncMetaEntity(
         Index(value = ["accountId", "mediaType", "dirFid", "updatedAt", "fid"]),
         Index(value = ["accountId", "mediaType", "updatedAt", "workId"]),
         Index(value = ["accountId", "mediaType", "title"]),
-        Index(value = ["accountId", "sourceKey"])
+        Index(value = ["accountId", "sourceKey"]),
+        Index(value = ["accountId", "mediaType", "tmdbId"]),
+        Index(value = ["accountId", "mediaType", "tmdbCollectionId"])
     ]
 )
 data class LibraryItemEntity(
@@ -226,7 +234,15 @@ data class LibraryItemEntity(
     val metaCheckedAt: Long = 0L,
     val classificationSource: String = ClassificationSource.SOURCE_HINT,
     val userPinnedMediaType: String? = null,
-    val groupingLocked: Boolean = false
+    val groupingLocked: Boolean = false,
+    @ColumnInfo(defaultValue = "NULL") val seriesTitle: String? = null,
+    @ColumnInfo(defaultValue = "NULL") val seriesPosterUrl: String? = null,
+    @ColumnInfo(defaultValue = "NULL") val explicitSeasonNumber: Int? = null,
+    @ColumnInfo(defaultValue = "NULL") val tmdbCollectionId: String? = null,
+    @ColumnInfo(defaultValue = "'PENDING'") val collectionLookupStatus: String = CollectionLookupStatus.PENDING,
+    @ColumnInfo(defaultValue = "'INHERIT'") val collectionOverride: String = CollectionOverrideMode.INHERIT,
+    @ColumnInfo(defaultValue = "NULL") val customCollectionId: String? = null,
+    @ColumnInfo(defaultValue = "0") val groupHidden: Boolean = false
 ) {
     init { require(MediaType.isValid(mediaType)) }
     override fun toString() = "LibraryItemEntity"
@@ -325,6 +341,17 @@ private const val ACTIVE_SHELF = "$ACTIVE_WORKS AND i.mediaType = :mediaType"
 
 @Dao
 interface LibraryDao {
+    @Query("UPDATE library_items SET groupHidden = :hidden WHERE accountId = :id AND workId = :workId AND mediaType = 'tv'")
+    suspend fun setGroupHidden(id: String, workId: String, hidden: Boolean): Int
+
+    @Query("""UPDATE library_items SET collectionOverride = :mode, customCollectionId = :collectionId
+        WHERE accountId = :id AND workId = :workId AND mediaType = 'movie'""")
+    suspend fun setCollectionOverride(id: String, workId: String, mode: String, collectionId: String?): Int
+
+    @Query("""UPDATE library_items SET collectionOverride = 'INHERIT', customCollectionId = NULL
+        WHERE accountId = :id AND customCollectionId = :collectionId AND mediaType = 'movie'""")
+    suspend fun releaseCollection(id: String, collectionId: String)
+
     @Query("""
         UPDATE library_items SET sourceKey = :key, legacyFid = fid,
             primaryFolderFid = CASE WHEN folder = 1 THEN fid ELSE dirFid END
@@ -1213,16 +1240,95 @@ interface SavedAccountDao {
     suspend fun clearSourceSyncMeta(id: String)
 }
 
+@Entity(tableName = "media_collections", primaryKeys = ["accountId", "collectionId"])
+data class MediaCollectionEntity(
+    val accountId: String,
+    val collectionId: String,
+    val sourceType: String,
+    val name: String,
+    val displayNameOverride: String? = null,
+    val overview: String? = null,
+    val posterUrl: String? = null,
+    val backdropUrl: String? = null,
+    @ColumnInfo(defaultValue = "1") val collapsed: Boolean = true,
+    val updatedAt: Long = 0L,
+    @ColumnInfo(defaultValue = "'PENDING'") val metaStatus: String = MetaEnrichStatus.PENDING
+) {
+    override fun toString() = "MediaCollectionEntity"
+
+    fun toCollectionRecord() = CollectionRecord(
+        collectionId, sourceType, name, displayNameOverride, overview, posterUrl, backdropUrl, collapsed, updatedAt, metaStatus
+    )
+}
+
+fun LibraryItemEntity.toGroupingHints() = WorkGroupingHints(
+    seriesTitle, seriesPosterUrl, explicitSeasonNumber, tmdbCollectionId, collectionOverride, customCollectionId, groupHidden
+)
+
+@Dao
+interface MediaCollectionDao {
+    @Query("SELECT * FROM media_collections WHERE accountId = :id ORDER BY collectionId")
+    fun observe(id: String): Flow<List<MediaCollectionEntity>>
+
+    @Query("SELECT * FROM media_collections WHERE accountId = :id ORDER BY collectionId")
+    suspend fun list(id: String): List<MediaCollectionEntity>
+
+    @Query("SELECT * FROM media_collections WHERE accountId = :id AND collectionId = :collectionId")
+    suspend fun get(id: String, collectionId: String): MediaCollectionEntity?
+
+    @Upsert
+    suspend fun upsert(row: MediaCollectionEntity)
+
+    @Query("DELETE FROM media_collections WHERE accountId = :id AND collectionId = :collectionId")
+    suspend fun delete(id: String, collectionId: String)
+
+    @Query("DELETE FROM media_collections WHERE accountId = :id")
+    suspend fun clear(id: String)
+
+    @Query("UPDATE media_collections SET displayNameOverride = :name WHERE accountId = :id AND collectionId = :collectionId")
+    suspend fun rename(id: String, collectionId: String, name: String?): Int
+
+    @Query("UPDATE media_collections SET collapsed = :collapsed WHERE accountId = :id AND collectionId = :collectionId")
+    suspend fun setCollapsed(id: String, collectionId: String, collapsed: Boolean): Int
+}
+
+val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE library_items ADD COLUMN seriesTitle TEXT DEFAULT NULL")
+        db.execSQL("ALTER TABLE library_items ADD COLUMN seriesPosterUrl TEXT DEFAULT NULL")
+        db.execSQL("ALTER TABLE library_items ADD COLUMN explicitSeasonNumber INTEGER DEFAULT NULL")
+        db.execSQL("ALTER TABLE library_items ADD COLUMN tmdbCollectionId TEXT DEFAULT NULL")
+        db.execSQL("ALTER TABLE library_items ADD COLUMN collectionLookupStatus TEXT NOT NULL DEFAULT 'PENDING'")
+        db.execSQL("ALTER TABLE library_items ADD COLUMN collectionOverride TEXT NOT NULL DEFAULT 'INHERIT'")
+        db.execSQL("ALTER TABLE library_items ADD COLUMN customCollectionId TEXT DEFAULT NULL")
+        db.execSQL("ALTER TABLE library_items ADD COLUMN groupHidden INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE account_prefs ADD COLUMN groupMultiSeasonTv INTEGER NOT NULL DEFAULT 1")
+        db.execSQL("ALTER TABLE account_prefs ADD COLUMN groupMovieCollections INTEGER NOT NULL DEFAULT 1")
+        db.execSQL("CREATE INDEX index_library_items_accountId_mediaType_tmdbId ON library_items (accountId, mediaType, tmdbId)")
+        db.execSQL("CREATE INDEX index_library_items_accountId_mediaType_tmdbCollectionId ON library_items (accountId, mediaType, tmdbCollectionId)")
+        db.execSQL("""
+            CREATE TABLE media_collections (
+                accountId TEXT NOT NULL, collectionId TEXT NOT NULL, sourceType TEXT NOT NULL,
+                name TEXT NOT NULL, displayNameOverride TEXT, overview TEXT, posterUrl TEXT, backdropUrl TEXT,
+                collapsed INTEGER NOT NULL DEFAULT 1, updatedAt INTEGER NOT NULL,
+                metaStatus TEXT NOT NULL DEFAULT 'PENDING', PRIMARY KEY(accountId, collectionId)
+            )
+        """.trimIndent())
+    }
+}
+
 @Database(
     entities = [
         AccountPrefEntity::class, SyncMetaEntity::class, LibraryItemEntity::class, WatchProgressEntity::class,
         MediaSourceEntity::class, ExcludedFolderEntity::class, ScannedFolderEntity::class,
-        MediaFileEntity::class, WorkFileEntity::class, SourceSyncMetaEntity::class, SavedAccountEntity::class
+        MediaFileEntity::class, WorkFileEntity::class, SourceSyncMetaEntity::class, SavedAccountEntity::class,
+        MediaCollectionEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 abstract class MediaDatabase : RoomDatabase() {
+    abstract fun mediaCollectionDao(): MediaCollectionDao
     abstract fun savedAccountDao(): SavedAccountDao
     abstract fun accountPrefDao(): AccountPrefDao
     abstract fun syncMetaDao(): SyncMetaDao
@@ -1235,7 +1341,7 @@ abstract class MediaDatabase : RoomDatabase() {
         @JvmStatic
         fun create(context: Context): MediaDatabase =
             Room.databaseBuilder(context.applicationContext, MediaDatabase::class.java, "quark_media.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
     }
 }

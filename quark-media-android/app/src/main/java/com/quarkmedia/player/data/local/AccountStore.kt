@@ -11,6 +11,10 @@ import com.quarkmedia.player.domain.AccountProfile
 import com.quarkmedia.player.domain.AddSourceResult
 import com.quarkmedia.player.domain.MediaSourceValidator
 import com.quarkmedia.player.domain.WorkAggregator
+import com.quarkmedia.player.domain.CollectionOverrideMode
+import com.quarkmedia.player.domain.CollectionLookupStatus
+import com.quarkmedia.player.domain.CollectionSourceType
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -94,6 +98,7 @@ class AccountStore(private val db: MediaDatabase) {
         saved.remove(accountId)
         if (clearLocalData) {
             saved.clearAccountPrefs(accountId)
+            db.mediaCollectionDao().clear(accountId)
             saved.clearMediaSources(accountId)
             saved.clearExcludedFolders(accountId)
             saved.clearScannedFolders(accountId)
@@ -164,6 +169,127 @@ class AccountStore(private val db: MediaDatabase) {
     fun observePreferences(scope: SessionScope): Flow<AccountPrefEntity> =
         observe(scope, AccountPrefEntity("")) { id ->
             db.accountPrefDao().observe(id).map { it ?: AccountPrefEntity(id) }
+        }
+
+    suspend fun setGroupMultiSeasonTv(scope: SessionScope, enabled: Boolean) =
+        updatePreferences(scope) { it.copy(groupMultiSeasonTv = enabled) }
+
+    suspend fun setGroupMovieCollections(scope: SessionScope, enabled: Boolean) =
+        updatePreferences(scope) { it.copy(groupMovieCollections = enabled) }
+
+    suspend fun setWorkGroupHidden(scope: SessionScope, workId: String, hidden: Boolean) =
+        write(scope, false) { db.libraryDao().setGroupHidden(it, workId, hidden) == 1 }
+
+    fun observeCollections(scope: SessionScope): Flow<List<MediaCollectionEntity>> =
+        observe(scope, emptyList()) { db.mediaCollectionDao().observe(it) }
+
+    suspend fun listCollections(scope: SessionScope) =
+        read(scope) { db.mediaCollectionDao().list(it) }.orEmpty()
+
+    suspend fun getCollection(scope: SessionScope, collectionId: String) =
+        read(scope) { db.mediaCollectionDao().get(it, collectionId) }
+
+    suspend fun upsertOfficialCollection(
+        scope: SessionScope, collectionId: String, name: String, posterUrl: String?, backdropUrl: String?,
+        overview: String?, metaStatus: String, nowMs: Long
+    ): Boolean = write(scope, false) { id ->
+        saveOfficialCollection(id, collectionId, name, posterUrl, backdropUrl, overview, metaStatus, nowMs)
+    }
+
+    // A movie lookup supplies a summary only. Keep details already fetched for the collection.
+    private suspend fun saveOfficialCollection(
+        id: String, collectionId: String, name: String?, posterUrl: String?, backdropUrl: String?,
+        overview: String?, metaStatus: String?, nowMs: Long
+    ): Boolean {
+        val dao = db.mediaCollectionDao()
+        val old = dao.get(id, collectionId)
+        if (collectionId.isBlank() || collectionId.startsWith("custom:") ||
+            old != null && old.sourceType != CollectionSourceType.TMDB
+        ) return false
+        val title = name?.trim()?.takeIf { it.isNotEmpty() } ?: old?.name ?: collectionId
+        val base = old ?: MediaCollectionEntity(id, collectionId, CollectionSourceType.TMDB, title)
+        dao.upsert(base.copy(
+            name = title, posterUrl = posterUrl ?: base.posterUrl, backdropUrl = backdropUrl ?: base.backdropUrl,
+            overview = overview ?: base.overview, metaStatus = metaStatus ?: base.metaStatus, updatedAt = nowMs
+        ))
+        return true
+    }
+
+    suspend fun updateMovieCollectionLookup(
+        scope: SessionScope, workId: String, expectedConfigVersion: Long, expectedTmdbId: String,
+        collectionId: String?, collectionName: String?, collectionPosterUrl: String?, collectionBackdropUrl: String?,
+        status: String, nowMs: Long
+    ): Boolean = write(scope, false) { id ->
+        val library = db.libraryDao()
+        val work = library.getWork(id, workId) ?: return@write false
+        val source = db.mediaSourceDao().get(id, work.sourceKey) ?: return@write false
+        if (!source.enabled || !source.onlineMetadataEnabled || source.configVersion != expectedConfigVersion ||
+            work.mediaType != MediaType.MOVIE || work.tmdbId != expectedTmdbId || expectedTmdbId.isBlank()
+        ) return@write false
+        val officialId = when (status) {
+            CollectionLookupStatus.HAS_COLLECTION -> {
+                if (collectionId == null || !saveOfficialCollection(id, collectionId, collectionName,
+                        collectionPosterUrl, collectionBackdropUrl, null, null, nowMs)
+                ) return@write false
+                collectionId
+            }
+            CollectionLookupStatus.NONE -> null
+            CollectionLookupStatus.FAILED, CollectionLookupStatus.PENDING -> work.tmdbCollectionId
+            else -> return@write false
+        }
+        library.upsertAll(listOf(work.copy(tmdbCollectionId = officialId, collectionLookupStatus = status)))
+        true
+    }
+
+    suspend fun setMovieCollectionOverride(
+        scope: SessionScope, workId: String, overrideMode: String, customCollectionId: String? = null
+    ): Boolean = write(scope, false) { id ->
+        val target = when (overrideMode) {
+            CollectionOverrideMode.ASSIGN -> {
+                if (customCollectionId == null ||
+                    db.mediaCollectionDao().get(id, customCollectionId)?.sourceType != CollectionSourceType.MANUAL
+                ) return@write false
+                customCollectionId
+            }
+            CollectionOverrideMode.EXCLUDE, CollectionOverrideMode.INHERIT -> null
+            else -> return@write false
+        }
+        db.libraryDao().setCollectionOverride(id, workId, overrideMode, target) == 1
+    }
+
+    suspend fun createCustomCollection(
+        scope: SessionScope, name: String, initialWorkIds: Collection<String>, nowMs: Long
+    ): String? = write<String?>(scope, null) { id ->
+        if (name.isBlank()) return@write null
+        val library = db.libraryDao()
+        val ids = initialWorkIds.distinct()
+        for (chunk in ids.chunked(900)) {
+            val rows = library.byWorkIds(id, chunk)
+            if (rows.size != chunk.size || rows.any { it.mediaType != MediaType.MOVIE }) return@write null
+        }
+        val key = "custom:${UUID.randomUUID()}"
+        db.mediaCollectionDao().upsert(MediaCollectionEntity(
+            id, key, CollectionSourceType.MANUAL, name.trim(), updatedAt = nowMs
+        ))
+        for (workId in ids) library.setCollectionOverride(id, workId, CollectionOverrideMode.ASSIGN, key)
+        key
+    }
+
+    suspend fun renameCollection(scope: SessionScope, collectionId: String, displayNameOverride: String?) =
+        write(scope, false) { id ->
+            db.mediaCollectionDao().rename(id, collectionId, displayNameOverride?.trim()?.ifEmpty { null }) == 1
+        }
+
+    suspend fun setCollectionCollapsed(scope: SessionScope, collectionId: String, collapsed: Boolean) =
+        write(scope, false) { db.mediaCollectionDao().setCollapsed(it, collectionId, collapsed) == 1 }
+
+    suspend fun dissolveCustomCollection(scope: SessionScope, collectionId: String) =
+        write(scope, false) { id ->
+            val dao = db.mediaCollectionDao()
+            if (dao.get(id, collectionId)?.sourceType != CollectionSourceType.MANUAL) return@write false
+            db.libraryDao().releaseCollection(id, collectionId)
+            dao.delete(id, collectionId)
+            true
         }
 
     suspend fun setFilterSmallFiles(scope: SessionScope, enabled: Boolean): Boolean =
@@ -701,6 +827,9 @@ class AccountStore(private val db: MediaDatabase) {
         db.withTransaction { readFolderHistory(id, folder) }
     }
 
+    private fun LibraryItemEntity.keepWhenFiltered() =
+        userPinnedMediaType != null || groupingLocked || groupHidden || collectionOverride != CollectionOverrideMode.INHERIT
+
     suspend fun commitFolderAggregation(
         scope: SessionScope, sourceKey: String, expectedConfigVersion: Long, scanBatchId: Long,
         folderFid: String, works: List<LibraryItemEntity>, workFiles: List<WorkFileEntity>
@@ -725,7 +854,8 @@ class AccountStore(private val db: MediaDatabase) {
 
         val previous = files.folderLinks(id, sourceKey, folderFid)
         val replaced = previous.filter { it.fileFid in seen }.mapTo(hashSetOf()) { it.workId }
-        library.detachedWorks(id, sourceKey, folderFid).filter { it.fid in seen }.mapTo(replaced) { it.workId }
+        val detached = library.detachedWorks(id, sourceKey, folderFid)
+        detached.filter { it.fid in seen }.mapTo(replaced) { it.workId }
         if (workFiles.any { it.role != WorkFileRole.EXTRA }) {
             replaced.addAll(library.legacyFolders(id, sourceKey, folderFid).map { it.workId })
         }
@@ -739,16 +869,20 @@ class AccountStore(private val db: MediaDatabase) {
         val currentRows = (replaced + ids).chunked(900).flatMap { library.byWorkIds(id, it) }
         val coveredByIncoming = previous.filter { it.fileFid in fids }.mapTo(hashSetOf()) { it.workId } + ids
         val incomingById = works.associateBy { it.workId }
-        val manualDrift = currentRows.any { cur ->
+        val requiresReaggregation = currentRows.any { cur ->
             if (cur.workId !in coveredByIncoming) return@any false
             val inc = incomingById[cur.workId]
-            cur.userPinnedMediaType != inc?.userPinnedMediaType ||
+            // Rebuild matching cache entries if a lookup or reset finished during the scan.
+            (inc != null && inc.sourceNameHash == cur.sourceNameHash &&
+                (inc.tmdbId != cur.tmdbId || inc.tmdbCheckedAt != cur.tmdbCheckedAt ||
+                    inc.metaCheckedAt != cur.metaCheckedAt || inc.classificationSource != cur.classificationSource)) ||
+                cur.userPinnedMediaType != inc?.userPinnedMediaType ||
                 cur.groupingLocked != inc?.groupingLocked ||
                 (cur.classificationSource == ClassificationSource.MANUAL && inc?.classificationSource != ClassificationSource.MANUAL)
         }
         val finalWorks: List<LibraryItemEntity>
         val finalWorkFiles: List<WorkFileEntity>
-        if (manualDrift) {
+        if (requiresReaggregation) {
             val freshHistory = readFolderHistory(id, folder)
             val currentMediaFiles = fids.chunked(900).flatMap { files.filesByFids(id, it) }
             val reaggregated = WorkAggregator.aggregate(
@@ -763,14 +897,15 @@ class AccountStore(private val db: MediaDatabase) {
         val finalIds = finalWorks.mapTo(hashSetOf()) { it.workId }
         val finalFids = finalWorkFiles.mapTo(hashSetOf()) { it.fileFid }
 
-        // Preserve manually pinned/locked works as detached when their files were only hidden (e.g. small-file filter).
+        // Repeated filtering leaves no links, so keep the detached file anchor as well.
         val filteredOutFids = seen - finalFids
         val filteredOutOwners = previous.filter { it.fileFid in filteredOutFids }.mapTo(hashSetOf()) { it.workId }
+        val removedIds = replaced - finalIds
         val preserveDetached = currentRows.filter {
-            it.workId in (replaced - finalIds) && it.workId in filteredOutOwners &&
-                (it.userPinnedMediaType != null || it.groupingLocked)
+            it.workId in removedIds && (it.workId in filteredOutOwners || it.fid in filteredOutFids) &&
+                it.keepWhenFiltered()
         }.mapTo(hashSetOf()) { it.workId }
-        val toDelete = (replaced - finalIds) - preserveDetached
+        val toDelete = removedIds - preserveDetached
 
         // Keep unseen links until two complete independent scans confirm their absence.
         for (chunk in seen.chunked(900)) files.deleteFileLinks(id, chunk)
@@ -779,7 +914,8 @@ class AccountStore(private val db: MediaDatabase) {
         if (folder.parentFid.isNotEmpty() && finalWorkFiles.any { it.role != WorkFileRole.EXTRA }) {
             library.deleteEmptyLegacyContainer(id, sourceKey, folder.parentFid)
         }
-        library.upsertAll(finalWorks)
+        val anchors = detached.map { WorkFileEntity(id, it.workId, it.fid, WorkFileRole.FEATURE) }
+        library.upsertAll(WorkAggregator.restoreGrouping(finalWorks, finalWorkFiles, currentRows, anchors + previous))
         files.upsertLinks(finalWorkFiles)
         if (previous.any { it.fileFid !in seen } || replaced.any { it !in finalIds }) {
             for (chunk in replaced.chunked(900)) library.recountEpisodes(id, chunk)
@@ -828,7 +964,8 @@ class AccountStore(private val db: MediaDatabase) {
 
         val previous = filesDao.folderLinks(id, sourceKey, folderFid)
         val replaced = previous.filter { it.fileFid in liveFids }.mapTo(hashSetOf()) { it.workId }
-        library.detachedWorks(id, sourceKey, folderFid).filter { it.fid in liveFids }.mapTo(replaced) { it.workId }
+        val detached = library.detachedWorks(id, sourceKey, folderFid)
+        detached.filter { it.fid in liveFids }.mapTo(replaced) { it.workId }
         if (finalWorkFiles.any { it.role != WorkFileRole.EXTRA }) {
             replaced.addAll(library.legacyFolders(id, sourceKey, folderFid).map { it.workId })
         }
@@ -841,11 +978,12 @@ class AccountStore(private val db: MediaDatabase) {
         val currentRows = (replaced + finalIds).chunked(900).flatMap { library.byWorkIds(id, it) }
         val filteredOutFids = liveFids - finalFids
         val filteredOutOwners = previous.filter { it.fileFid in filteredOutFids }.mapTo(hashSetOf()) { it.workId }
+        val removedIds = replaced - finalIds
         val preserveDetached = currentRows.filter {
-            it.workId in (replaced - finalIds) && it.workId in filteredOutOwners &&
-                (it.userPinnedMediaType != null || it.groupingLocked)
+            it.workId in removedIds && (it.workId in filteredOutOwners || it.fid in filteredOutFids) &&
+                it.keepWhenFiltered()
         }.mapTo(hashSetOf()) { it.workId }
-        val toDelete = (replaced - finalIds) - preserveDetached
+        val toDelete = removedIds - preserveDetached
 
         for (chunk in liveFids.chunked(900)) filesDao.deleteFileLinks(id, chunk)
         for (chunk in preserveDetached.chunked(900)) library.markDetached(id, chunk)
@@ -853,7 +991,7 @@ class AccountStore(private val db: MediaDatabase) {
         if (folder.parentFid.isNotEmpty() && finalWorkFiles.any { it.role != WorkFileRole.EXTRA }) {
             library.deleteEmptyLegacyContainer(id, sourceKey, folder.parentFid)
         }
-        library.upsertAll(finalWorks)
+        library.upsertAll(WorkAggregator.restoreGrouping(finalWorks, finalWorkFiles, currentRows, history.links))
         filesDao.upsertLinks(finalWorkFiles)
         if (previous.any { it.fileFid !in liveFids } || replaced.any { it !in finalIds }) {
             for (chunk in replaced.chunked(900)) library.recountEpisodes(id, chunk)
@@ -903,6 +1041,16 @@ class AccountStore(private val db: MediaDatabase) {
     suspend fun routeCandidates(scope: SessionScope, fid: String): List<LibraryItemEntity> =
         read(scope) { db.libraryDao().routeCandidates(it, fid) }.orEmpty()
 
+    private fun LibraryItemEntity.clearDerivedGrouping() = copy(
+        seriesTitle = null, seriesPosterUrl = null, tmdbCollectionId = null,
+        collectionLookupStatus = CollectionLookupStatus.PENDING
+    )
+
+    private fun LibraryItemEntity.changeType(target: String) = clearDerivedGrouping().copy(
+        mediaType = target, groupHidden = false,
+        collectionOverride = CollectionOverrideMode.INHERIT, customCollectionId = null
+    )
+
     suspend fun updateWorkMetadata(scope: SessionScope, item: LibraryItemEntity, version: Long): Boolean =
         write(scope, false) { id ->
             val dao = db.libraryDao()
@@ -916,7 +1064,8 @@ class AccountStore(private val db: MediaDatabase) {
                 item.posterUrl.isNullOrBlank() -> TmdbMatchStatus.MATCHED_NO_POSTER
                 else -> TmdbMatchStatus.MATCHED
             }
-            dao.upsertAll(listOf(row.copy(tmdbId = item.tmdbId, posterUrl = item.posterUrl,
+            val base = if (item.tmdbId == row.tmdbId) row else row.clearDerivedGrouping()
+            dao.upsertAll(listOf(base.copy(tmdbId = item.tmdbId, posterUrl = item.posterUrl,
                 rating = item.rating, year = item.year ?: row.year, overview = item.overview,
                 tmdbMatched = item.tmdbMatched, tmdbCheckedAt = item.tmdbCheckedAt, tmdbStatus = status)))
             true
@@ -966,12 +1115,12 @@ class AccountStore(private val db: MediaDatabase) {
             row.actualEpisodeCount
         }
         val nextClassification = if (reclassify) ClassificationSource.TMDB else row.classificationSource
-        val nextSeason = if (nextMediaType == MediaType.TV) match.seasonNumber.coerceAtLeast(1) else 1
+        val nextSeason = if (nextMediaType == MediaType.TV) (row.explicitSeasonNumber ?: match.seasonNumber).coerceAtLeast(0) else 1
         val encodedGenres = TmdbCatalog.encodeGenreIds(match.genreIds).ifEmpty {
-            if (row.tmdbId == match.tmdbId) row.genreIds else ""
+            if (!reclassify && row.tmdbId == match.tmdbId) row.genreIds else ""
         }
         val encodedRegions = TmdbCatalog.encodeRegionCodes(match.regionCodes).ifEmpty {
-            if (row.tmdbId == match.tmdbId) row.regionCodes else ""
+            if (!reclassify && row.tmdbId == match.tmdbId) row.regionCodes else ""
         }
         val metaComplete = encodedGenres.isNotEmpty() && encodedRegions.isNotEmpty()
         val nextTmdbStatus = if (match.posterUrl.isNullOrBlank()) {
@@ -979,8 +1128,14 @@ class AccountStore(private val db: MediaDatabase) {
         } else {
             TmdbMatchStatus.MATCHED
         }
-        dao.upsertAll(listOf(row.copy(
-            mediaType = nextMediaType,
+        val base = when {
+            reclassify -> row.changeType(nextMediaType)
+            row.tmdbId != match.tmdbId -> row.clearDerivedGrouping()
+            else -> row
+        }
+        dao.upsertAll(listOf(base.copy(
+            seriesTitle = if (nextMediaType == MediaType.TV) match.seriesTitle ?: base.seriesTitle else null,
+            seriesPosterUrl = if (nextMediaType == MediaType.TV) match.seriesPosterUrl ?: base.seriesPosterUrl else null,
             actualEpisodeCount = nextEpisodeCount,
             tmdbId = match.tmdbId,
             seasonNumber = nextSeason,
@@ -1059,11 +1214,10 @@ class AccountStore(private val db: MediaDatabase) {
                 row.actualEpisodeCount
             }
             val updated = if (typeChanged) {
-                row.copy(
-                    mediaType = targetMediaType,
+                row.changeType(targetMediaType).copy(
                     actualEpisodeCount = nextEpisodeCount,
                     tmdbId = null,
-                    seasonNumber = if (targetMediaType == MediaType.TV) row.seasonNumber.coerceAtLeast(1) else 1,
+                    seasonNumber = if (targetMediaType == MediaType.TV) (row.explicitSeasonNumber ?: row.seasonNumber).coerceAtLeast(0) else 1,
                     posterUrl = null,
                     rating = null,
                     overview = null,
@@ -1098,7 +1252,7 @@ class AccountStore(private val db: MediaDatabase) {
             } else {
                 row.classificationSource
             }
-            dao.upsertAll(listOf(row.copy(
+            dao.upsertAll(listOf(row.clearDerivedGrouping().copy(
                 tmdbId = null,
                 posterUrl = null,
                 rating = null,
@@ -1153,7 +1307,7 @@ class AccountStore(private val db: MediaDatabase) {
         }.distinctUntilChanged()
 
     private suspend fun <T> resolveProgress(
-        scope: SessionScope, resolve: ProgressResolver.(List<WatchProgressEntity>) -> T?
+        scope: SessionScope, resolve: ProgressResolver.(List<WatchProgressEntity>, List<WorkFileEntity>) -> T?
     ): T? = read(scope) { id ->
         db.withTransaction {
             val records = db.watchProgressDao().listForAccount(id)
@@ -1163,25 +1317,35 @@ class AccountStore(private val db: MediaDatabase) {
             val excluded = sources.listExcludedFolders(id)
             val scanned = sources.listScannedFolders(id)
             val hasDetached = scanned.any { it.scanStatus == FolderScanStatus.DETACHED }
+            val watchedLinks = links.watchedLinks(id)
             ProgressResolver(
-                id, links.watchedWorks(id), links.watchedLinks(id), sources.list(id), excluded,
+                id, links.watchedWorks(id), watchedLinks, sources.list(id), excluded,
                 scannedFolders = if (excluded.isEmpty() && !hasDetached) emptyList() else scanned,
                 mediaFiles = if (excluded.isEmpty() && !hasDetached) emptyList() else links.watchedFiles(id)
-            ).resolve(records)
+            ).resolve(records, watchedLinks)
         }
     }
 
+    suspend fun resolveLatestProgressByWorkIds(scope: SessionScope, workIds: Collection<String>) =
+        resolveProgress(scope) { records, _ -> resolveLatestByWorkIds(records, workIds.toSet()) }.orEmpty()
+
+    suspend fun resolveCompletedMainWorkIds(scope: SessionScope, workIds: Collection<String>) =
+        resolveProgress(scope) { records, links -> resolveCompletedMainWorkIds(records, links, workIds.toSet()) }.orEmpty()
+
+    suspend fun resolveWorkFileProgressMap(scope: SessionScope, workId: String) =
+        resolveProgress(scope) { records, _ -> resolveFileProgressMap(records, workId) }.orEmpty()
+
     suspend fun resolveHomeResume(scope: SessionScope, targetMediaType: String): ResolvedResume? =
-        resolveProgress(scope) { records -> resolveHomeResume(records, targetMediaType) }
+        resolveProgress(scope) { records, _ -> resolveHomeResume(records, targetMediaType) }
 
     suspend fun resolveWorkResume(scope: SessionScope, workId: String): WatchProgressEntity? =
-        resolveProgress(scope) { records -> resolveWorkResume(records, workId) }
+        resolveProgress(scope) { records, _ -> resolveWorkResume(records, workId) }
 
     suspend fun resolveFileProgress(scope: SessionScope, workId: String, fileFid: String): WatchProgressEntity? =
-        resolveProgress(scope) { records -> resolveWorkResume(records.filter { it.fileFid == fileFid }, workId) }
+        resolveProgress(scope) { records, _ -> resolveWorkResume(records.filter { it.fileFid == fileFid }, workId) }
 
     suspend fun preferredVersions(scope: SessionScope, workId: String, groups: Map<String, String>): Set<String> =
-        resolveProgress(scope) { records ->
+        resolveProgress(scope) { records, _ ->
             records.filter { !groups[it.fileFid].isNullOrBlank() }
                 .groupBy { groups[it.fileFid] }.values.mapNotNullTo(hashSetOf()) {
                     resolveWorkResume(it, workId)?.fileFid

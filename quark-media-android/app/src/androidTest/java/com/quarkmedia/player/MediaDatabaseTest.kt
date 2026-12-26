@@ -35,7 +35,7 @@ class MediaDatabaseTest {
     @Before
     fun open() {
         db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), MediaDatabase::class.java)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
             .allowMainThreadQueries()
             .build()
         store = AccountStore(db)
@@ -351,7 +351,7 @@ class MediaDatabaseTest {
     private fun reopen(): SessionScope {
         db.close()
         db = Room.databaseBuilder(ApplicationProvider.getApplicationContext(), MediaDatabase::class.java, migrationName)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
             .allowMainThreadQueries()
             .build()
         store = AccountStore(db)
@@ -361,21 +361,49 @@ class MediaDatabaseTest {
     private fun migrate(seed: SupportSQLiteDatabase.() -> Unit): SessionScope {
         migration.createDatabase(migrationName, 1).use { it.seed() }
         migration.runMigrationsAndValidate(migrationName, 2, true, MIGRATION_1_2).close()
-        migration.runMigrationsAndValidate(migrationName, 3, true, MIGRATION_1_2, MIGRATION_2_3).close()
+        migration.runMigrationsAndValidate(migrationName, 4, true, MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).close()
         return reopen()
     }
 
     @Test fun migrateFromV2PreservesProgressWithoutGuessingAnAccount() = scenario {
         migration.createDatabase(migrationName, 2).use { it.legacyProgress() }
-        migration.runMigrationsAndValidate(migrationName, 3, true, MIGRATION_2_3).close()
+        migration.runMigrationsAndValidate(migrationName, 4, true, MIGRATION_2_3, MIGRATION_3_4).close()
         val scope = reopen()
         assertTrue(store.listSavedAccounts().isEmpty())
         assertNotNull(store.getProgress(scope, TV, "show", "episode"))
     }
 
+    @Test fun migrateFromV3PreservesUnknownSeasonAndDefaults() = scenario {
+        migration.createDatabase(migrationName, 3).use {
+            it.execSQL("INSERT INTO account_prefs (accountId, tvDirName, movieDirName) VALUES (?, 'TV', 'Films')", arrayOf(id))
+            it.execSQL("""
+                INSERT INTO library_items (accountId, mediaType, dirFid, fid, title, rawName, folder, fileType,
+                    sizeBytes, updatedAt, syncBatchId, seasonNumber, tmdbMatched, tmdbCheckedAt, sourceNameHash,
+                    workId, sourceKey, parentPath, recognitionName, genreIds, regionCodes, tmdbStatus,
+                    metaEnrichStatus, metaCheckedAt, classificationSource, groupingLocked)
+                VALUES (?, 'tv', 'dir', 'file', 'show', 'show', 0, 1, 42, 1, 1, 1, 0, 0, '',
+                    'work', 'src', '', 'show', '', '', 'PENDING', 'PENDING', 0, 'AUTO_RULE', 0)
+            """, arrayOf(id))
+        }
+        migration.runMigrationsAndValidate(migrationName, 4, true, MIGRATION_3_4).close()
+        val scope = reopen()
+        val row = db.libraryDao().byWorkIds(id, listOf("work")).single()
+        assertEquals(1, row.seasonNumber)
+        assertEquals(WorkGroupingHints(), row.toGroupingHints())
+        assertEquals(CollectionLookupStatus.PENDING, row.collectionLookupStatus)
+        assertTrue(store.loadPreferences(scope).groupMultiSeasonTv)
+        assertTrue(store.loadPreferences(scope).groupMovieCollections)
+        assertTrue(store.setGroupMultiSeasonTv(scope, false))
+        assertTrue(store.setGroupMovieCollections(scope, false))
+        val reopened = reopen()
+        val saved = store.loadPreferences(reopened)
+        assertFalse(saved.groupMultiSeasonTv)
+        assertFalse(saved.groupMovieCollections)
+    }
+
     private val businessTables = listOf(
         "account_prefs", "media_sources", "excluded_folders", "scanned_folders", "media_files",
-        "library_items", "work_files", "watch_progress", "sync_meta", "source_sync_meta"
+        "library_items", "work_files", "watch_progress", "sync_meta", "source_sync_meta", "media_collections"
     )
 
     private fun rows(table: String, account: AccountKey) = db.openHelper.readableDatabase.query(
@@ -389,6 +417,7 @@ class MediaDatabaseTest {
     private suspend fun seedAll(account: AccountKey) {
         val key = account.storageId()
         seed(store.activate(account))
+        db.mediaCollectionDao().upsert(MediaCollectionEntity(key, "tmdb:1", CollectionSourceType.TMDB, "Films"))
         db.mediaSourceDao().apply {
             upsert(MediaSourceEntity(key, "source", "root", "root", "root"))
             upsertExcludedFolder(ExcludedFolderEntity(key, "hidden", "source", "hidden"))
@@ -401,7 +430,7 @@ class MediaDatabaseTest {
         for (table in businessTables) assertTrue(table, rows(table, account).isNotEmpty())
     }
 
-    @Test fun purgeOnlyRequestedAccountAcrossAllElevenTables() = scenario {
+    @Test fun purgeOnlyRequestedAccountAcrossAllTwelveTables() = scenario {
         seedAll(accountA)
         seedAll(accountB)
         val tables = businessTables + "saved_accounts"
@@ -991,6 +1020,142 @@ class MediaDatabaseTest {
         f.scan()
         val tv = store.listActiveWorks(f.scope, TV).single()
         assertNull("old movie metadata on TV after changed source hint", tv.tmdbId)
+    }
+
+    @Test fun staleMovieScanAndOfflineAggregationKeepLatestMembership() = scenario {
+        val f = AuditFixture(this)
+        f.setup()
+        val s = f.scope
+        assertTrue(store.setSourceOnlineMetadataEnabled(s, "fid:src", true))
+        val src = store.listMediaSources(s).single()
+        val w = store.listActiveWorks(s, MOVIE).single()
+        val key = w.workId
+        assertTrue(store.updateWorkTmdbResult(s, key, src.configVersion, w.sourceNameHash, auditMovieMatch(), 20, false))
+        suspend fun lookup(version: Long, tmdb: String) = store.updateMovieCollectionLookup(
+            s, key, version, tmdb, "tmdb:8", "Films", null, null, CollectionLookupStatus.HAS_COLLECTION, 21
+        )
+        assertFalse(lookup(src.configVersion + 1, "422"))
+        assertFalse(lookup(src.configVersion, "other"))
+        assertTrue(store.listCollections(s).isEmpty())
+        val custom = requireNotNull(store.createCustomCollection(s, "My films", emptyList(), 22))
+        f.preWrite = {
+            assertTrue(lookup(src.configVersion, "422"))
+            assertTrue(store.setMovieCollectionOverride(s, key, CollectionOverrideMode.ASSIGN, custom))
+        }
+        f.scan()
+        suspend fun current() = requireNotNull(store.getWork(s, key))
+        assertEquals(custom, current().customCollectionId)
+        assertEquals(CollectionOverrideMode.ASSIGN, current().collectionOverride)
+        assertEquals("tmdb:8", current().tmdbCollectionId)
+        f.preWrite = {}
+        assertTrue(store.reaggregateFolderOffline(s, src.sourceKey, src.configVersion, "a"))
+        assertEquals(custom, current().customCollectionId)
+        assertEquals(CollectionLookupStatus.HAS_COLLECTION, current().collectionLookupStatus)
+        assertTrue(store.saveProgressForFile(s, MOVIE, w.fid, w.fid, 100, 100, true, "HD", 30))
+        val before = listOf("media_files", "work_files", "watch_progress").associateWith { rows(it, accountA) }
+        assertTrue(store.setSourceOnlineMetadataEnabled(s, src.sourceKey, false))
+        assertFalse(lookup(src.configVersion, "422"))
+        assertTrue(store.dissolveCustomCollection(s, custom))
+        assertNull(store.getCollection(s, custom))
+        assertNull(current().customCollectionId)
+        assertEquals(CollectionOverrideMode.INHERIT, current().collectionOverride)
+        assertEquals("tmdb:8", current().tmdbCollectionId)
+        before.forEach { (table, data) -> assertEquals(table, data, rows(table, accountA)) }
+        assertEquals(setOf(key), store.resolveCompletedMainWorkIds(s, setOf(key)))
+        assertEquals(store.resolveLatestProgressByWorkIds(s, setOf(key))[key], store.resolveWorkFileProgressMap(s, key)[w.fid])
+        val next = requireNotNull(store.createCustomCollection(s, "Next", listOf(key), 40))
+        assertTrue(store.resetWorkForReidentify(s, key))
+        assertNull(current().tmdbCollectionId)
+        assertEquals(CollectionLookupStatus.PENDING, current().collectionLookupStatus)
+        assertEquals(next, current().customCollectionId)
+        assertTrue(store.pinWorkMediaType(s, key, TV))
+        assertNull(current().customCollectionId)
+        assertEquals(CollectionOverrideMode.INHERIT, current().collectionOverride)
+    }
+
+    @Test fun seasonZeroAndHiddenChoiceSurviveScanAndRepeatedFiltering() = scenario {
+        val f = AuditFixture(this)
+        val s = f.scope
+        f.drive.a = listOf(Entry("v", "Alpha.2021.mkv", false, 700000000L),
+            Entry("ep", "Kino.S00E01.mkv", false, 20000000L))
+        f.setup()
+        assertTrue(store.setSourceOnlineMetadataEnabled(s, "fid:src", true))
+        val src = store.listMediaSources(s).single()
+        val w = store.listActiveWorks(s, TV).single()
+        suspend fun current() = requireNotNull(store.getWork(s, w.workId))
+        val match = com.quarkmedia.player.data.tmdb.TmdbMatch(
+            "42", 0, null, null, null, null, TV, seriesTitle = "Kino", seriesPosterUrl = "poster"
+        )
+        f.preWrite = {
+            assertTrue(store.setWorkGroupHidden(s, w.workId, true))
+            assertTrue(store.updateWorkTmdbResult(s, w.workId, src.configVersion, w.sourceNameHash, match, 20, false))
+        }
+        f.scan()
+        f.preWrite = {}
+        assertEquals(0, current().seasonNumber)
+        assertEquals(0, current().explicitSeasonNumber)
+        assertEquals("Kino", current().seriesTitle)
+        assertTrue(current().groupHidden)
+        assertFalse(current().groupingLocked)
+        repeat(2) { assertTrue(store.reaggregateFolderOffline(s, src.sourceKey, src.configVersion, "a", true)) }
+        assertNull(store.getWork(s, w.workId))
+        assertTrue(store.reaggregateFolderOffline(s, src.sourceKey, src.configVersion, "a"))
+        assertTrue(current().groupHidden)
+        assertEquals("poster", current().seriesPosterUrl)
+        assertTrue(store.resetWorkForReidentify(s, w.workId))
+        assertNull(current().seriesTitle)
+        assertNull(current().seriesPosterUrl)
+        assertTrue(current().groupHidden)
+        assertTrue(store.pinWorkMediaType(s, w.workId, MOVIE))
+        assertFalse(current().groupHidden)
+    }
+
+    @Test fun changedMatchClearsOfficialMembershipWithoutLosingManualChoice() = scenario {
+        val f = AuditFixture(this)
+        f.drive.a = listOf(Entry("v", "Alpha.2021.mkv", false, 20000000L))
+        f.setup()
+        val s = f.scope
+        assertTrue(store.setSourceOnlineMetadataEnabled(s, "fid:src", true))
+        val version = store.listMediaSources(s).single().configVersion
+        val w = store.listActiveWorks(s, MOVIE).single()
+        val key = w.workId
+        val custom = requireNotNull(store.createCustomCollection(s, "Mine", listOf(key), 1))
+        assertTrue(store.setFilterSmallFiles(s, true))
+        repeat(2) { f.scan() }
+        assertNull(store.getWork(s, key))
+        assertTrue(store.setFilterSmallFiles(s, false))
+        f.scan()
+        assertEquals(custom, store.getWork(s, key)?.customCollectionId)
+        assertTrue(store.updateWorkTmdbResult(s, key, version, w.sourceNameHash, auditMovieMatch(), 2, true))
+        assertTrue(store.updateMovieCollectionLookup(s, key, version, "422", "tmdb:7", "Old", null, null,
+            CollectionLookupStatus.HAS_COLLECTION, 3))
+        val changed = com.quarkmedia.player.data.tmdb.TmdbMatch("99", 1, null, null, null, null, MOVIE)
+        assertTrue(store.updateWorkTmdbResult(s, key, version, w.sourceNameHash, changed, 4, true))
+        val movie = requireNotNull(store.getWork(s, key))
+        assertEquals(custom, movie.customCollectionId)
+        assertNull(movie.tmdbCollectionId)
+        assertEquals(CollectionLookupStatus.PENDING, movie.collectionLookupStatus)
+        val tv = com.quarkmedia.player.data.tmdb.TmdbMatch("99", 0, null, null, null, null, TV, seriesTitle = "Series")
+        assertTrue(store.updateWorkTmdbResult(s, key, version, w.sourceNameHash, tv, 5, true))
+        val reclassified = requireNotNull(store.getWork(s, key))
+        assertEquals(CollectionOverrideMode.INHERIT, reclassified.collectionOverride)
+        assertNull(reclassified.customCollectionId)
+        assertEquals("Series", reclassified.seriesTitle)
+        assertEquals(0, reclassified.seasonNumber)
+    }
+
+    @Test fun officialRefreshKeepsAliasAndCollapsedPreference() = scenario {
+        val s = store.activate(accountA)
+        val key = "tmdb:12"
+        assertTrue(store.upsertOfficialCollection(s, key, "Old", null, null, null, MetaEnrichStatus.PENDING, 1))
+        assertTrue(store.renameCollection(s, key, "Alias"))
+        assertTrue(store.setCollectionCollapsed(s, key, false))
+        assertTrue(store.upsertOfficialCollection(s, key, "New", "poster", null, "detail", MetaEnrichStatus.COMPLETE, 2))
+        val row = store.observeCollections(s).first().single()
+        assertEquals("New", row.name)
+        assertEquals("Alias", row.toCollectionRecord().effectiveName)
+        assertFalse(row.collapsed)
+        assertFalse(store.dissolveCustomCollection(s, key))
     }
 
     @Test fun auditFilterSmallPreservesPin() = scenario {

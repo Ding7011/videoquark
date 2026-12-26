@@ -415,12 +415,7 @@ object WorkAggregator {
             }
             val recognition = group.recognitionName
             val hash = TmdbNameParser.sourceNameHash(recognition)
-            val nameMatched = previous?.takeIf {
-                recognition.isNotEmpty() && (it.recognitionName == recognition && it.sourceNameHash == hash ||
-                    it.recognitionName.isEmpty() && it.workId.startsWith("v1:") &&
-                    TmdbNameParser.parseLibraryTitle(it.rawName).title == recognition &&
-                    it.sourceNameHash == TmdbNameParser.sourceNameHash(it.rawName))
-            }
+            val nameMatched = previous?.takeIf { it.matchesRecognition(recognition, hash) }
             val pin = previous?.userPinnedMediaType
             val hint = source.modeHint.takeIf(MediaType::isValid)
             val corrected = nameMatched?.takeIf { it.classificationSource == ClassificationSource.TMDB }
@@ -453,6 +448,7 @@ object WorkAggregator {
                 sizeBytes = members.sumOf { it.file.sizeBytes }, updatedAt = members.maxOf { it.file.updatedAt },
                 actualEpisodeCount = if (tv) group.main.distinctBy { it.groupKey.ifEmpty { "file:${it.fid}" } }.size else null,
                 syncBatchId = folder.lastScanBatchId, tmdbId = cached?.tmdbId,
+                explicitSeasonNumber = group.key.season,
                 seasonNumber = group.key.season ?: cached?.seasonNumber ?: 1, posterUrl = cached?.posterUrl,
                 year = cached?.year ?: group.consensusYear, rating = cached?.rating, overview = cached?.overview,
                 tmdbMatched = cached?.tmdbMatched ?: false, tmdbCheckedAt = cached?.tmdbCheckedAt ?: 0,
@@ -463,6 +459,44 @@ object WorkAggregator {
                 classificationSource = classification, userPinnedMediaType = pin, groupingLocked = previous?.groupingLocked ?: false
             )
         }
-        return FolderAggregation(works, result)
+        return FolderAggregation(restoreGrouping(works, result, old.values, links.values), result)
+    }
+
+    private fun LibraryItemEntity.matchesRecognition(name: String, hash: String) =
+        name.isNotEmpty() && (recognitionName == name && sourceNameHash == hash ||
+            recognitionName.isEmpty() && workId.startsWith("v1:") &&
+            TmdbNameParser.parseLibraryTitle(rawName).title == name &&
+            sourceNameHash == TmdbNameParser.sourceNameHash(rawName))
+
+    // A stable ID can win a split or merge. Only a one-to-one edge carries user choices.
+    internal fun restoreGrouping(
+        works: List<LibraryItemEntity>, links: List<WorkFileEntity>,
+        previous: Collection<LibraryItemEntity>, previousLinks: Collection<WorkFileEntity>
+    ): List<LibraryItemEntity> {
+        val old = previous.associateBy { it.workId }
+        val owners = previousLinks.associate { it.fileFid to it.workId }
+        val edges = links.mapNotNull { link -> owners[link.fileFid]?.let { it to link.workId } }.toSet()
+        val outgoing = edges.groupingBy { it.first }.eachCount()
+        val incoming = edges.groupingBy { it.second }.eachCount()
+        val legacyCount = previous.count { it.folder && it.legacyFid != null }
+        val mainCount = links.filter { it.role != WorkFileRole.EXTRA }.distinctBy { it.workId }.size
+        return works.map { work ->
+            val key = work.workId
+            val sameType = old[key]?.takeIf { it.mediaType == work.mediaType }
+            val cached = sameType?.takeIf { it.matchesRecognition(work.recognitionName, work.sourceNameHash) }
+            val manual = sameType?.takeIf {
+                (key to key) in edges && outgoing[key] == 1 && incoming[key] == 1 ||
+                    it.folder && legacyCount == 1 && mainCount == 1 && key !in incoming
+            }
+            val movie = manual?.takeIf { it.mediaType == MediaType.MOVIE }
+            work.copy(
+                seriesTitle = cached?.seriesTitle, seriesPosterUrl = cached?.seriesPosterUrl,
+                tmdbCollectionId = cached?.tmdbCollectionId,
+                collectionLookupStatus = cached?.collectionLookupStatus ?: CollectionLookupStatus.PENDING,
+                groupHidden = manual?.mediaType == MediaType.TV && manual.groupHidden,
+                collectionOverride = movie?.collectionOverride ?: CollectionOverrideMode.INHERIT,
+                customCollectionId = movie?.customCollectionId
+            )
+        }
     }
 }
