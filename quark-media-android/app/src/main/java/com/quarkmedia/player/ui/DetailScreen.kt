@@ -38,6 +38,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.util.UnstableApi
 import coil.compose.AsyncImage
+import com.quarkmedia.player.data.local.MediaType
 import com.quarkmedia.player.data.tmdb.TmdbCastMember
 import com.quarkmedia.player.data.tmdb.TmdbDetail
 import com.quarkmedia.player.data.tmdb.TmdbNameParser
@@ -166,8 +167,19 @@ fun DetailScreen(
                     ) {
                         val versions = episode?.versions.orEmpty()
                         if (versions.size > 1 || page.seriesExtras.isNotEmpty()) {
-                            SeriesFilesMenu(versions, page.seriesExtras, current.items.getOrNull(current.currentIndex),
-                                model::selectVersion, model::selectExtra)
+                            SeriesFilesMenu(
+                                versions, page.seriesExtras, current.items.getOrNull(current.currentIndex),
+                                model::selectVersion, model::selectExtra
+                            )
+                        }
+                        if (session?.persistent == true && route.workId.isNotBlank()) {
+                            WorkCorrectionMenu(
+                                mediaType = mediaType,
+                                onMoveToOpposite = { targetType ->
+                                    model.pinWorkMediaType(targetType) { ok -> if (ok) back() }
+                                },
+                                onReidentify = { model.reidentifyWork() }
+                            )
                         }
                     }
                 }
@@ -274,6 +286,38 @@ fun DetailScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun WorkCorrectionMenu(
+    mediaType: String,
+    onMoveToOpposite: (String) -> Unit,
+    onReidentify: () -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val oppositeType = if (mediaType == MediaType.TV) MediaType.MOVIE else MediaType.TV
+    val oppositeLabel = if (mediaType == MediaType.TV) "移至电影" else "移至剧集"
+    Box {
+        TextButton(onClick = { expanded = true }) {
+            Text("更多")
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(
+                text = { Text(oppositeLabel) },
+                onClick = {
+                    expanded = false
+                    onMoveToOpposite(oppositeType)
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("重新识别海报") },
+                onClick = {
+                    expanded = false
+                    onReidentify()
+                }
+            )
         }
     }
 }
