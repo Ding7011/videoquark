@@ -84,7 +84,9 @@ fun DetailScreen(
     val seasons by model.seasons.collectAsStateWithLifecycle()
     val seasonIndex by model.activeSeasonIndex.collectAsStateWithLifecycle()
     val activeWork by model.activeWorkState.collectAsStateWithLifecycle()
+    val collections by model.collections.collectAsStateWithLifecycle()
     val nextSeason by model.nextSeasonPrompt.collectAsStateWithLifecycle()
+    var assignCollectionOpen by remember(route.workId) { mutableStateOf(false) }
     val labels = remember(seasons) { seasons.map { listOfNotNull(it.label, it.subLabel).joinToString(" · ") } }
     val selectSeason: (Int) -> Unit = { index ->
         seasons.getOrNull(index)?.let { model.selectSeason(it.work.workId) }
@@ -209,6 +211,8 @@ fun DetailScreen(
                                     activeWork?.groupHidden == true && mediaType == MediaType.TV ->
                                         "恢复多季合并" to { model.setWorkGroupHidden(false) }
                                     seasons.size > 1 -> "移出此系列（单独展示）" to { model.setWorkGroupHidden(true) }
+                                    mediaType == MediaType.MOVIE && activeWork != null ->
+                                        "管理合集归属" to { assignCollectionOpen = true }
                                     else -> null
                                 },
                                 onReidentify = { model.reidentifyWork() }
@@ -363,6 +367,33 @@ fun DetailScreen(
                 }
             }
         }
+    }
+
+    val currentMovie = activeWork
+    if (assignCollectionOpen && mediaType == MediaType.MOVIE && currentMovie != null) {
+        val tmdbName = currentMovie.tmdbCollectionId?.let { cid ->
+            collections.firstOrNull { it.collectionId == cid }?.effectiveName
+        }
+        MovieCollectionAssignDialog(
+            movieTitle = currentMovie.title.ifBlank { currentMovie.rawName },
+            currentOverride = currentMovie.collectionOverride,
+            currentCustomCollectionId = currentMovie.customCollectionId,
+            tmdbCollectionName = tmdbName,
+            manualCollections = collections.filter { it.sourceType == com.quarkmedia.player.domain.CollectionSourceType.MANUAL },
+            onSelectInherit = {
+                model.setMovieCollectionOverride(com.quarkmedia.player.domain.CollectionOverrideMode.INHERIT, null)
+            },
+            onSelectExclude = {
+                model.setMovieCollectionOverride(com.quarkmedia.player.domain.CollectionOverrideMode.EXCLUDE, null)
+            },
+            onAssignManual = { cid ->
+                model.setMovieCollectionOverride(com.quarkmedia.player.domain.CollectionOverrideMode.ASSIGN, cid)
+            },
+            onCreateAndAssign = { name ->
+                model.createCustomCollectionForCurrentMovie(name)
+            },
+            onDismiss = { assignCollectionOpen = false }
+        )
     }
 }
 

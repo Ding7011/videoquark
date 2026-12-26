@@ -118,6 +118,7 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
     private val tasks = viewModelScope
     private var coordinator: PlaybackCoordinator? = null
     internal var openEntry: AppRoute.Detail? = null
+    internal val collectionScrollPositions = mutableMapOf<String, Pair<Int, Int>>()
     internal val hasOpenDetail get() = coordinator != null
     private var foreground = false
     private var leaving = false
@@ -314,6 +315,7 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
         } finally {
             coordinator = null
             openEntry = null
+            collectionScrollPositions.clear()
             detailOwner.viewModelStore.clear()
             playbackSession.stop()
         }
@@ -346,6 +348,9 @@ sealed interface AppRoute {
     data object TvLibrary : AppRoute
     data object MovieLibrary : AppRoute
     data object Settings : AppRoute
+    data class CollectionDetail(val collectionId: String) : AppRoute {
+        override fun toString() = "CollectionDetail"
+    }
 
     sealed interface Detail : AppRoute {
         val fid: String
@@ -384,7 +389,8 @@ sealed interface AppRoute {
         override val tmdbId: String? = null,
         override val posterUrl: String? = null,
         override val workId: String = "",
-        override val resumeFid: String? = null
+        override val resumeFid: String? = null,
+        val sourceCollectionId: String? = null
     ) : Detail {
         override fun toString() = "MovieDetail"
     }
@@ -408,7 +414,8 @@ internal data class Navigation(
 
 internal fun AppRoute.Detail.savedFields() = mapOf(
     "fid" to fid, "dirFid" to dirFid, "title" to title, "rawName" to rawName,
-    "tmdbId" to tmdbId, "posterUrl" to posterUrl, "workId" to workId, "resumeFid" to resumeFid
+    "tmdbId" to tmdbId, "posterUrl" to posterUrl, "workId" to workId, "resumeFid" to resumeFid,
+    "sourceCollectionId" to (this as? AppRoute.MovieDetail)?.sourceCollectionId
 )
 
 internal fun restoredDetail(tab: String, folder: Boolean, season: Int, field: (String) -> String?): AppRoute.Detail? {
@@ -421,7 +428,10 @@ internal fun restoredDetail(tab: String, folder: Boolean, season: Int, field: (S
     return if (tab == MediaType.TV) {
         AppRoute.TvDetail(fid, title, raw, folder, dir, field("tmdbId"), season, field("posterUrl"), workId, resume)
     } else {
-        AppRoute.MovieDetail(fid, title, raw, folder, dir, field("tmdbId"), field("posterUrl"), workId, resume)
+        AppRoute.MovieDetail(
+            fid, title, raw, folder, dir, field("tmdbId"), field("posterUrl"), workId, resume,
+            sourceCollectionId = field("sourceCollectionId")?.takeIf { it.isNotBlank() }
+        )
     }
 }
 
@@ -430,15 +440,19 @@ internal suspend fun AppRoute.Detail.resolveRoute(
     byFiles: suspend (List<String>) -> List<LibraryItemEntity>,
     byContainer: suspend (String) -> List<LibraryItemEntity>
 ): AppRoute.Detail? {
+    val sourceCol = (this as? AppRoute.MovieDetail)?.sourceCollectionId
+    fun AppRoute.Detail.withSource() =
+        if (this is AppRoute.MovieDetail && sourceCol != null) copy(sourceCollectionId = sourceCol) else this
     val direct = workId.takeIf { it.isNotBlank() }?.let { findWork(it) }
-    if (direct != null) return direct.detail(resumeFid)
+    if (direct != null) return direct.detail(resumeFid).withSource()
     val anchors = listOfNotNull(resumeFid, fid.takeUnless { folder }).distinct()
     val owners = if (anchors.isEmpty()) emptyList() else byFiles(anchors)
     val matches = if (owners.isEmpty() && (folder || workId.isBlank())) byContainer(fid) else owners
-    return matches.distinctBy { it.workId }.singleOrNull()?.detail(resumeFid)
+    return matches.distinctBy { it.workId }.singleOrNull()?.detail(resumeFid)?.withSource()
 }
 
 internal val LocalDetailAnchor = androidx.compose.runtime.compositionLocalOf<(AppRoute.TvDetail) -> Unit> { {} }
+internal val LocalOpenCollection = androidx.compose.runtime.compositionLocalOf<(String) -> Unit> { {} }
 
 private val navigationSaver = Saver<Navigation, Bundle>(
     save = { nav ->
@@ -447,6 +461,10 @@ private val navigationSaver = Saver<Navigation, Bundle>(
             putString("accountId", nav.owner)
             when (val page = nav.pageToSave) {
                 AppRoute.Settings -> putString("page", "settings")
+                is AppRoute.CollectionDetail -> {
+                    putString("page", "collection")
+                    putString("collectionId", page.collectionId)
+                }
                 is AppRoute.Detail -> {
                     putString("page", "detail")
                     page.savedFields().forEach { (key, value) -> putString(key, value) }
@@ -461,6 +479,9 @@ private val navigationSaver = Saver<Navigation, Bundle>(
         val tab = saved.getString("tab")?.takeIf(MediaType::isValid) ?: MediaType.TV
         val page = when (saved.getString("page")) {
             "settings" -> AppRoute.Settings
+            "collection" -> saved.getString("collectionId")?.takeIf { it.isNotBlank() }?.let {
+                AppRoute.CollectionDetail(it)
+            }
             "detail" -> restoredDetail(tab, saved.getBoolean("folder"), saved.getInt("season", 1), saved::getString)
             else -> null
         }
@@ -499,9 +520,13 @@ fun AppNavHost(
     val imageResolver = remember(model) {
         { accountId: String?, fileName: String? -> model.avatarStore.resolveImageFile(accountId, fileName) }
     }
+    val openCollection: (String) -> Unit = { collectionId ->
+        navigate(Navigation(MediaType.MOVIE, AppRoute.CollectionDetail(collectionId)))
+    }
     CompositionLocalProvider(
         LocalAccountAvatars provides avatarSnapshot,
-        LocalAvatarImageResolver provides imageResolver
+        LocalAvatarImageResolver provides imageResolver,
+        LocalOpenCollection provides openCollection
     ) {
     InWindowMenuHost {
         Crossfade(
@@ -556,11 +581,29 @@ fun AppNavHost(
                     androidx.compose.runtime.CompositionLocalProvider(LocalDetailAnchor provides saveAnchor) {
                         // A configuration change may restore the saved season while retaining the entry VM.
                         val entry = if (nav.restored && model.hasOpenDetail) model.openEntry ?: route else route
-                        detail(model, entry) {
+                        val detailBack: () -> Unit = {
                             model.detailOwner.viewModelStore.clear()
-                            back()
+                            val parentCol = (route as? AppRoute.MovieDetail)?.sourceCollectionId
+                            if (parentCol != null) {
+                                navigate(Navigation(MediaType.MOVIE, AppRoute.CollectionDetail(parentCol)))
+                            } else {
+                                back()
+                            }
                         }
+                        detail(model, entry, detailBack)
                     }
+                }
+            }
+            is AppRoute.CollectionDetail -> {
+                if (currentSession?.persistent == true) {
+                    CollectionDetailScreen(
+                        sessionModel = model,
+                        collectionId = route.collectionId,
+                        goBack = { navigate(Navigation(MediaType.MOVIE)) },
+                        openMovie = { movieRoute -> navigate(Navigation(MediaType.MOVIE, movieRoute)) }
+                    )
+                } else {
+                    SideEffect { navigate(Navigation(MediaType.MOVIE)) }
                 }
             }
             AppRoute.Settings, AppRoute.TvLibrary, AppRoute.MovieLibrary -> {

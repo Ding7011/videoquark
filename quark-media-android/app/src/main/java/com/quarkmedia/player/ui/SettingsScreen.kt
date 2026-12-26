@@ -130,11 +130,17 @@ fun SettingsScreen(
         .collectAsStateWithLifecycle(emptyList())
     val prefs by remember(session) { model.accountStore.observePreferences(session) }
         .collectAsStateWithLifecycle(AccountPrefEntity(""))
+    val collections by remember(session) { model.accountStore.observeCollections(session) }
+        .collectAsStateWithLifecycle(emptyList())
+    val activeMovies by remember(session) { model.accountStore.observeActiveWorks(session, MediaType.MOVIE) }
+        .collectAsStateWithLifecycle(emptyList())
+    val openCollection = LocalOpenCollection.current
     val form = remember(session) { SettingsForm(session, model.accountStore, model.secretVault) }
     val tasks = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val snackbarHostState = remember { SnackbarHostState() }
     var confirmation by remember(session) { mutableStateOf<Confirmation?>(null) }
+    var manageCollectionsOpen by remember(session) { mutableStateOf(false) }
     var sourceToDelete by remember(session) { mutableStateOf<MediaSourceEntity?>(null) }
     var aliasTarget by remember(session) { mutableStateOf<SavedAccountEntity?>(null) }
     var removeAccountTarget by remember(session) { mutableStateOf<SavedAccountEntity?>(null) }
@@ -386,6 +392,46 @@ fun SettingsScreen(
                                     }
                                 )
                             }
+                            HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = palette.rule)
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("系列电影合集折叠展示", style = MaterialTheme.typography.bodyLarge, color = palette.ink)
+                                    Text(
+                                        "同系列电影达到 2 部及以上时折叠为合集卡，关闭后不额外联网补查合集",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.sub
+                                    )
+                                }
+                                Switch(
+                                    checked = prefs.groupMovieCollections,
+                                    enabled = !form.busy,
+                                    modifier = Modifier.semantics { contentDescription = "系列电影合集折叠展示" },
+                                    onCheckedChange = { enabled ->
+                                        tasks.launch {
+                                            val ok = withContext(Dispatchers.IO) {
+                                                model.accountStore.setGroupMovieCollections(session, enabled)
+                                            }
+                                            if (ok && enabled) model.requestMetadataEnrich()
+                                            form.feedback = when {
+                                                !ok -> "未能保存显示设置"
+                                                enabled -> "已开启系列电影合集折叠"
+                                                else -> "已关闭系列电影合集折叠"
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                            HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = palette.rule)
+                            TextButton(
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                                enabled = !form.busy,
+                                onClick = { manageCollectionsOpen = true }
+                            ) {
+                                Text("管理电影合集（${collections.size} 个）")
+                            }
                         }
                         ScanOptionsSection(
                             busy = form.busy,
@@ -564,6 +610,37 @@ fun SettingsScreen(
                     else "已移除「${target.label}」"
                 }
             }
+        )
+    }
+
+    if (manageCollectionsOpen && session.persistent) {
+        ManageCollectionsDialog(
+            collections = collections.map { it.toCollectionRecord() }.sortedBy { it.effectiveName },
+            movies = activeMovies,
+            onOpenCollection = { cid ->
+                requestLeave { openCollection(cid) }
+            },
+            onCreateCustom = { name ->
+                tasks.launch {
+                    val created = withContext(Dispatchers.IO) {
+                        model.accountStore.createCustomCollection(session, name, emptyList(), System.currentTimeMillis())
+                    }
+                    form.feedback = if (created != null) "已创建合集「$name」" else "创建合集失败"
+                }
+            },
+            onRename = { cid, alias ->
+                tasks.launch(Dispatchers.IO) { model.accountStore.renameCollection(session, cid, alias) }
+            },
+            onSetCollapsed = { cid, collapsed ->
+                tasks.launch(Dispatchers.IO) { model.accountStore.setCollectionCollapsed(session, cid, collapsed) }
+            },
+            onDissolveCustom = { cid ->
+                tasks.launch {
+                    val ok = withContext(Dispatchers.IO) { model.accountStore.dissolveCustomCollection(session, cid) }
+                    if (ok) form.feedback = "已解散自定义合集"
+                }
+            },
+            onDismiss = { manageCollectionsOpen = false }
         )
     }
 }

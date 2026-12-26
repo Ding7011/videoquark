@@ -76,7 +76,8 @@ fun LibraryScreen(
     sessionModel: AppSessionViewModel,
     mediaType: String,
     openSettings: () -> Unit,
-    openDetail: (AppRoute.Detail) -> Unit
+    openDetail: (AppRoute.Detail) -> Unit,
+    openCollection: (String) -> Unit = LocalOpenCollection.current
 ) {
     val model = viewModel<LibraryViewModel>(
         key = "library_$mediaType",
@@ -116,6 +117,11 @@ fun LibraryScreen(
     var filterOpen by remember(mediaType, state.generation) { mutableStateOf(false) }
     var draftFilter by remember(mediaType, state.generation) { mutableStateOf(LibraryFilterState()) }
     var seriesKey by remember(mediaType, state.generation) { mutableStateOf<String?>(null) }
+    var collectionActionTarget by remember(mediaType, state.generation) { mutableStateOf<CollectionRecord?>(null) }
+    var renameCollectionTarget by remember(mediaType, state.generation) { mutableStateOf<CollectionRecord?>(null) }
+    var dissolveCollectionTarget by remember(mediaType, state.generation) { mutableStateOf<CollectionRecord?>(null) }
+    var assignMovieTarget by remember(mediaType, state.generation) { mutableStateOf<LibraryItemEntity?>(null) }
+    var manageCollectionsOpen by remember(mediaType, state.generation) { mutableStateOf(false) }
     var workActionTarget by remember(mediaType, state.generation) { mutableStateOf<LibraryItemEntity?>(null) }
     var phoneAccountSheetOpen by remember(state.generation) { mutableStateOf(false) }
     val quickSwitchAccount = if (!inRail && !state.guest && savedAccounts.size >= 2) {
@@ -246,6 +252,14 @@ fun LibraryScreen(
                                 }
                             }
                         }
+                        if (mediaType == MediaType.MOVIE && state.matchedCollections.isNotEmpty()) {
+                            item(key = "matched_collections", span = { GridItemSpan(maxLineSpan) }) {
+                                MatchedCollectionsStrip(
+                                    collections = state.matchedCollections,
+                                    onOpen = openCollection
+                                )
+                            }
+                        }
                         when {
                             state.cards.isNotEmpty() -> {
                                 item(span = { GridItemSpan(maxLineSpan) }) {
@@ -258,7 +272,10 @@ fun LibraryScreen(
                                         guest = state.guest,
                                         sortBy = state.filter.sortBy,
                                         updatingMeta = state.facets.updatingMetadataCount > 0 && state.filter.hasFilters,
-                                        onChangeSort = model::changeSort
+                                        onChangeSort = model::changeSort,
+                                        onManageCollections = if (mediaType == MediaType.MOVIE && !state.guest) {
+                                            { manageCollectionsOpen = true }
+                                        } else null
                                     )
                                 }
                                 items(state.cards, key = { it.cardKey }) { card ->
@@ -284,12 +301,22 @@ fun LibraryScreen(
                                                 onLongPress = { seriesKey = card.cardKey }
                                             )
                                         }
-                                        is LibraryDisplayCard.MovieCollectionGroup -> Unit
+                                        is LibraryDisplayCard.MovieCollectionGroup -> {
+                                            MovieCollectionCard(
+                                                card = card,
+                                                guest = state.guest,
+                                                onOpen = { openCollection(card.collection.collectionId) },
+                                                onLongPress = if (!state.guest) {
+                                                    { collectionActionTarget = card.collection }
+                                                } else null
+                                            )
+                                        }
                                     }
                                 }
                             }
                             state.searching || (state.loading && !state.hasCache) ->
                                 items(gridSpec.skeletonCount) { index -> SkeletonPoster(index == 0, reducedMotion) }
+                            state.matchedCollections.isNotEmpty() -> Unit
                             else -> item(span = { GridItemSpan(maxLineSpan) }) {
                                 LibraryEmpty(
                                     state = state,
@@ -431,6 +458,12 @@ fun LibraryScreen(
                             model.setWorkGroupHidden(target.workId, false)
                         }, modifier = Modifier.fillMaxWidth()) { Text("恢复多季合并") }
                     }
+                    if (target.mediaType == MediaType.MOVIE) {
+                        OutlinedButton(onClick = {
+                            workActionTarget = null
+                            assignMovieTarget = target
+                        }, modifier = Modifier.fillMaxWidth()) { Text("管理合集归属") }
+                    }
                     FilledTonalButton(
                         onClick = {
                             workActionTarget = null
@@ -455,6 +488,111 @@ fun LibraryScreen(
             dismissButton = {
                 TextButton(onClick = { workActionTarget = null }) { Text("取消") }
             }
+        )
+    }
+
+    collectionActionTarget?.let { col ->
+        val isManual = col.sourceType == CollectionSourceType.MANUAL
+        AlertDialog(
+            onDismissRequest = { collectionActionTarget = null },
+            title = { Text(col.effectiveName, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = {
+                            collectionActionTarget = null
+                            openCollection(col.collectionId)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("查看合集详情") }
+                    OutlinedButton(
+                        onClick = {
+                            collectionActionTarget = null
+                            renameCollectionTarget = col
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("重命名合集") }
+                    OutlinedButton(
+                        onClick = {
+                            collectionActionTarget = null
+                            model.setCollectionCollapsed(col.collectionId, !col.collapsed)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text(if (col.collapsed) "在电影墙展开显示" else "在电影墙折叠显示") }
+                    if (isManual) {
+                        OutlinedButton(
+                            onClick = {
+                                collectionActionTarget = null
+                                dissolveCollectionTarget = col
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("解散自定义合集", color = palette.alert) }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { collectionActionTarget = null }) { Text("关闭") }
+            }
+        )
+    }
+
+    renameCollectionTarget?.let { col ->
+        RenameCollectionDialog(
+            collection = col,
+            onDismiss = { renameCollectionTarget = null },
+            onSave = { alias ->
+                renameCollectionTarget = null
+                model.renameCollection(col.collectionId, alias)
+            }
+        )
+    }
+
+    dissolveCollectionTarget?.let { col ->
+        AlertDialog(
+            onDismissRequest = { dissolveCollectionTarget = null },
+            title = { Text("解散「${col.effectiveName}」？") },
+            text = { Text("仅删除自定义合集，完整保留影片与观看进度，并自动恢复原官方合集归属。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    dissolveCollectionTarget = null
+                    model.dissolveCustomCollection(col.collectionId)
+                }) { Text("解散", color = palette.alert) }
+            },
+            dismissButton = {
+                TextButton(onClick = { dissolveCollectionTarget = null }) { Text("取消") }
+            }
+        )
+    }
+
+    assignMovieTarget?.let { movie ->
+        val tmdbName = movie.tmdbCollectionId?.let { cid ->
+            state.collections.firstOrNull { it.collectionId == cid }?.effectiveName
+        }
+        MovieCollectionAssignDialog(
+            movieTitle = movie.title.ifBlank { movie.rawName },
+            currentOverride = movie.collectionOverride,
+            currentCustomCollectionId = movie.customCollectionId,
+            tmdbCollectionName = tmdbName,
+            manualCollections = state.collections.filter { it.sourceType == CollectionSourceType.MANUAL },
+            onSelectInherit = { model.setMovieCollectionOverride(movie.workId, CollectionOverrideMode.INHERIT, null) },
+            onSelectExclude = { model.setMovieCollectionOverride(movie.workId, CollectionOverrideMode.EXCLUDE, null) },
+            onAssignManual = { cid -> model.setMovieCollectionOverride(movie.workId, CollectionOverrideMode.ASSIGN, cid) },
+            onCreateAndAssign = { name -> model.createCustomCollection(name, listOf(movie.workId)) },
+            onDismiss = { assignMovieTarget = null }
+        )
+    }
+
+    if (manageCollectionsOpen && mediaType == MediaType.MOVIE && !state.guest) {
+        ManageCollectionsDialog(
+            collections = state.collections,
+            movies = state.allItems,
+            onOpenCollection = openCollection,
+            onCreateCustom = { name -> model.createCustomCollection(name, emptyList()) },
+            onRename = model::renameCollection,
+            onSetCollapsed = model::setCollectionCollapsed,
+            onDissolveCustom = model::dissolveCustomCollection,
+            onDismiss = { manageCollectionsOpen = false }
         )
     }
 }
@@ -803,7 +941,8 @@ private fun ResultsHeaderRow(
     guest: Boolean,
     sortBy: LibrarySort,
     updatingMeta: Boolean,
-    onChangeSort: (LibrarySort) -> Unit
+    onChangeSort: (LibrarySort) -> Unit,
+    onManageCollections: (() -> Unit)? = null
 ) {
     val palette = QuarkTheme.palette
     var sortMenuExpanded by remember { mutableStateOf(false) }
@@ -827,6 +966,14 @@ private fun ResultsHeaderRow(
                 color = palette.sub,
                 style = MaterialTheme.typography.bodyMedium.tabular
             )
+            if (onManageCollections != null) {
+                TextButton(
+                    onClick = onManageCollections,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text("管理合集", style = MaterialTheme.typography.labelLarge, color = palette.brand)
+                }
+            }
             if (!guest) {
                 KinoMenuBox(
                     expanded = sortMenuExpanded,
@@ -1108,6 +1255,122 @@ private fun LibraryCard(
                 style = MaterialTheme.typography.bodyMedium.tabular,
                 color = QuarkTheme.palette.sub
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MovieCollectionCard(
+    card: LibraryDisplayCard.MovieCollectionGroup,
+    guest: Boolean,
+    onOpen: () -> Unit,
+    onLongPress: (() -> Unit)?
+) {
+    val collageItems = remember(card.movies, card.collagePosterUrls, guest) {
+        val distinct = card.movies.distinctBy { movie ->
+            val tid = movie.tmdbId?.trim()?.takeIf { it.isNotEmpty() && movie.tmdbMatched }
+            if (tid != null) "tmdb:$tid" else "work:${movie.workId}"
+        }.take(4)
+        distinct.mapIndexed { idx, movie ->
+            val url = if (guest) null else card.collagePosterUrls.getOrNull(idx)
+            movie.workId to url
+        }
+    }
+    Column(
+        Modifier.fillMaxWidth().combinedClickable(
+            role = Role.Button,
+            onClickLabel = "查看合集",
+            onClick = onOpen,
+            onLongClickLabel = if (onLongPress != null) "合集操作" else null,
+            onLongClick = onLongPress
+        )
+    ) {
+        Box {
+            CollectionPosterSurface(
+                officialPosterUrl = card.posterUrl,
+                allowOfficialPoster = card.allowRemoteCollectionPoster && !guest,
+                collageItems = collageItems,
+                fallbackSeed = card.collection.collectionId,
+                showStackedTop = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(
+                Modifier.align(Alignment.BottomEnd).padding(9.dp)
+                    .background(Color(0xDB0C1124), RoundedCornerShape(7.dp))
+                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "合集 · ${card.distinctMovieCount} 部",
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelMedium.tabular
+                )
+            }
+        }
+        Spacer(Modifier.height(9.dp))
+        Text(
+            card.collection.effectiveName,
+            color = QuarkTheme.palette.ink,
+            style = MaterialTheme.typography.titleMedium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        val subtitle = remember(card.year, card.rating) {
+            listOfNotNull(card.year, card.rating?.let { "★ $it" }).joinToString("  ·  ")
+        }
+        if (subtitle.isNotEmpty()) {
+            Text(
+                subtitle,
+                Modifier.padding(top = 2.dp),
+                style = MaterialTheme.typography.bodyMedium.tabular,
+                color = QuarkTheme.palette.sub
+            )
+        }
+    }
+}
+
+@Composable
+private fun MatchedCollectionsStrip(
+    collections: List<LibraryDisplayCard.MovieCollectionGroup>,
+    onOpen: (String) -> Unit
+) {
+    val palette = QuarkTheme.palette
+    Column(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            "匹配合集",
+            Modifier.semantics { heading() },
+            style = MaterialTheme.typography.titleMedium,
+            color = palette.ink
+        )
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(collections, key = { it.cardKey }) { group ->
+                Surface(
+                    onClick = { onOpen(group.collection.collectionId) },
+                    shape = RoundedCornerShape(14.dp),
+                    color = palette.tint,
+                    border = BorderStroke(1.dp, palette.brand.copy(alpha = 0.25f))
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            group.collection.effectiveName,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            "${group.distinctMovieCount} 部 ›",
+                            style = MaterialTheme.typography.labelMedium.tabular,
+                            color = palette.brand
+                        )
+                    }
+                }
+            }
         }
     }
 }

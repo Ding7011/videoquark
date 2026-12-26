@@ -281,6 +281,28 @@ class TmdbMatch(
     val seriesPosterUrl: String? = null
 )
 
+class TmdbCollectionRef(
+    val collectionId: String,
+    val name: String,
+    val posterUrl: String? = null,
+    val backdropUrl: String? = null
+)
+
+class TmdbCollectionDetail(
+    val collectionId: String,
+    val name: String,
+    val overview: String? = null,
+    val posterUrl: String? = null,
+    val backdropUrl: String? = null
+)
+
+sealed interface TmdbCollectionDetailResult {
+    class Loaded(val detail: TmdbCollectionDetail) : TmdbCollectionDetailResult
+    data object NotFound : TmdbCollectionDetailResult
+    data object SkippedNoToken : TmdbCollectionDetailResult
+    data object TransientError : TmdbCollectionDetailResult
+}
+
 class TmdbBasicMetadata(
     val genreIds: List<Int>,
     val regionCodes: List<String>,
@@ -289,7 +311,8 @@ class TmdbBasicMetadata(
     val rating: String? = null,
     val overview: String? = null,
     val seriesTitle: String? = null,
-    val seriesPosterUrl: String? = null
+    val seriesPosterUrl: String? = null,
+    val collection: TmdbCollectionRef? = null
 )
 
 sealed interface TmdbBackfillResult {
@@ -315,7 +338,8 @@ class TmdbDetail(
     val year: String?,
     val posterUrl: String?,
     val genres: List<String>,
-    val cast: List<TmdbCastMember>
+    val cast: List<TmdbCastMember>,
+    val collection: TmdbCollectionRef? = null
 )
 
 internal class TmdbRequest(val url: HttpUrl, val authorization: String)
@@ -567,6 +591,7 @@ class TmdbClient internal constructor(
                 is HttpOutcome.Ok -> {
                     val detail = outcome.json
                     val match = metadata(detail, tmdbId, 1, null, mediaType)
+                    val collection = if (mediaType == MediaType.MOVIE) extractCollectionRef(detail) else null
                     TmdbBackfillResult.Loaded(
                         TmdbBasicMetadata(
                             genreIds = match.genreIds,
@@ -576,7 +601,8 @@ class TmdbClient internal constructor(
                             seriesPosterUrl = match.seriesPosterUrl,
                             year = match.year,
                             rating = match.rating,
-                            overview = match.overview
+                            overview = match.overview,
+                            collection = collection
                         )
                     )
                 }
@@ -603,14 +629,57 @@ class TmdbClient internal constructor(
                 val name = it.text("name") ?: return@mapNotNull null
                 TmdbCastMember(name, it.text("character"), TmdbNameParser.imageUrl(it.text("profile_path"), "w185"))
             }?.take(20)?.toList().orEmpty()
+            val collection = if (mediaType == MediaType.MOVIE) extractCollectionRef(detail) else null
             TmdbDetail(
                 detail.text("title") ?: detail.text("name"), match.overview, match.rating, match.year,
-                match.posterUrl, detail.objects("genres").mapNotNull { it.text("name") }.take(3).toList(), cast
+                match.posterUrl, detail.objects("genres").mapNotNull { it.text("name") }.take(3).toList(), cast,
+                collection = collection
             )
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
             null
         }
+    }
+
+    suspend fun fetchCollectionDetail(collectionId: String): TmdbCollectionDetailResult {
+        val rawId = collectionId.removePrefix("tmdb:").trim()
+        if (!ID.matches(rawId)) return TmdbCollectionDetailResult.TransientError
+        return try {
+            when (val outcome = getOutcome(endpoint("collection/$rawId").build())) {
+                is HttpOutcome.Ok -> {
+                    val json = outcome.json
+                    val canonicalId = "tmdb:$rawId"
+                    TmdbCollectionDetailResult.Loaded(
+                        TmdbCollectionDetail(
+                            collectionId = canonicalId,
+                            name = json.text("name") ?: canonicalId,
+                            overview = json.text("overview"),
+                            posterUrl = TmdbNameParser.imageUrl(json.text("poster_path")),
+                            backdropUrl = TmdbNameParser.imageUrl(json.text("backdrop_path"), "w780")
+                        )
+                    )
+                }
+                HttpOutcome.NotFound -> TmdbCollectionDetailResult.NotFound
+                HttpOutcome.Failed -> TmdbCollectionDetailResult.TransientError
+            }
+        } catch (_: NoToken) {
+            TmdbCollectionDetailResult.SkippedNoToken
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            TmdbCollectionDetailResult.TransientError
+        }
+    }
+
+    private fun extractCollectionRef(obj: JSONObject): TmdbCollectionRef? {
+        val col = obj.optJSONObject("belongs_to_collection") ?: return null
+        val rawId = col.text("id")?.takeIf(ID::matches) ?: return null
+        val name = col.text("name") ?: return null
+        return TmdbCollectionRef(
+            collectionId = "tmdb:$rawId",
+            name = name,
+            posterUrl = TmdbNameParser.imageUrl(col.text("poster_path")),
+            backdropUrl = TmdbNameParser.imageUrl(col.text("backdrop_path"), "w780")
+        )
     }
 
     private suspend fun season(id: String, number: Int): JSONObject? = try {

@@ -35,7 +35,10 @@ internal data class LibraryUiState(
     val readingCache: Boolean = false,
     val issue: Issue? = null,
     val cards: List<LibraryDisplayCard> = emptyList(),
+    val matchedCollections: List<LibraryDisplayCard.MovieCollectionGroup> = emptyList(),
+    val collections: List<CollectionRecord> = emptyList(),
     val items: List<LibraryItemEntity> = emptyList(),
+    val allItems: List<LibraryItemEntity> = emptyList(),
     val hasCache: Boolean = false,
     val searching: Boolean = false,
     val pendingNewCount: Int = 0,
@@ -61,15 +64,66 @@ internal fun expandVisibleCards(cards: List<LibraryDisplayCard>, keys: List<Stri
 internal class Shelf {
     var cards = emptyList<LibraryDisplayCard>()
         private set
+    var matchedCollections = emptyList<LibraryDisplayCard.MovieCollectionGroup>()
+        private set
 
-    fun project(type: String, filter: LibraryFilterState, expanded: Boolean, online: Set<String>, group: Boolean) {
+    fun project(
+        type: String,
+        filter: LibraryFilterState,
+        expanded: Boolean,
+        online: Set<String>,
+        group: Boolean,
+        groupMovies: Boolean = false,
+        collections: Map<String, CollectionRecord> = emptyMap(),
+        query: String = "",
+        allRows: List<LibraryItemEntity> = displayed
+    ) {
         val rows = displayed
         // The result shelf already applied the debounced query and all filters to individual works.
-        val next = if (expanded || type != MediaType.TV || !group) rows.map { LibraryDisplayCard.SingleWork(it) }
-        else LibraryGroupingEngine.buildDisplayShelf(
-            rows, type, "", filter, onlineAllowedSourceKeys = online, groupMultiSeasonTv = group,
-            groupMovieCollections = false, hintsByWorkId = rows.associate { it.workId to it.toGroupingHints() }
-        ).cards
+        if (expanded) {
+            cards = rows.map { LibraryDisplayCard.SingleWork(it) }
+            val trimmed = query.trim()
+            matchedCollections = if (
+                type == MediaType.MOVIE &&
+                trimmed.isNotEmpty() &&
+                !filter.hasFilters &&
+                groupMovies &&
+                collections.isNotEmpty()
+            ) {
+                LibraryGroupingEngine.buildDisplayShelf(
+                    activeWorks = allRows,
+                    mediaType = MediaType.MOVIE,
+                    keyword = trimmed,
+                    filter = filter,
+                    onlineAllowedSourceKeys = online,
+                    groupMultiSeasonTv = group,
+                    groupMovieCollections = groupMovies,
+                    hintsByWorkId = allRows.associate { it.workId to it.toGroupingHints() },
+                    collectionsById = collections
+                ).matchedCollections
+            } else {
+                emptyList()
+            }
+            return
+        }
+        matchedCollections = emptyList()
+        val groupActive = (type == MediaType.TV && group) ||
+            (type == MediaType.MOVIE && groupMovies && collections.isNotEmpty())
+        val next = if (!groupActive) {
+            rows.map { LibraryDisplayCard.SingleWork(it) }
+        } else {
+            LibraryGroupingEngine.buildDisplayShelf(
+                activeWorks = rows,
+                mediaType = type,
+                keyword = "",
+                filter = filter,
+                onlineAllowedSourceKeys = online,
+                groupMultiSeasonTv = group,
+                groupMovieCollections = groupMovies,
+                hintsByWorkId = rows.associate { it.workId to it.toGroupingHints() },
+                collectionsById = collections
+            ).cards
+        }
         cards = if (!away || pending == 0 && displayed === latest) next else {
             val order = cards.mapIndexed { i, card -> card.cardKey to i }.toMap()
             next.sortedBy { order[it.cardKey] ?: Int.MAX_VALUE }
@@ -258,6 +312,8 @@ class LibraryViewModel(
     private val refreshRequests = MutableSharedFlow<Boolean>(extraBufferCapacity = 1)
     private val visibleWorkIds = MutableStateFlow(emptyList<String>())
     private var groupTv = false
+    private var groupMovies = false
+    private var collectionsById: Map<String, CollectionRecord> = emptyMap()
     private var retryNoMatch = false
     private var resume: ResolvedResume? = null
     private var activeSources: List<MediaSourceEntity> = emptyList()
@@ -270,6 +326,8 @@ class LibraryViewModel(
                 val scope = snapshot.scope
                 shelf.reset()
                 groupTv = false
+                groupMovies = false
+                collectionsById = emptyMap()
                 resume = null
                 activeSources = emptyList()
                 cachedFacets = LibraryFacets()
@@ -278,6 +336,7 @@ class LibraryViewModel(
                 state.value = LibraryUiState(position = shelf.library.position)
                 if (scope != null && store.isCurrent(scope)) {
                     groupTv = scope.persistent
+                    groupMovies = scope.persistent
                     state.value = state.value.copy(generation = scope.generation, guest = !scope.persistent)
                     watchSession(scope, snapshot.verifiedDrive)
                 }
@@ -366,6 +425,52 @@ class LibraryViewModel(
         }
     }
 
+    fun setMovieCollectionOverride(workId: String, mode: String, customCollectionId: String? = null) {
+        val scope = sessionModel.sessionScope.value ?: return
+        if (!scope.persistent) return
+        viewModelScope.launch(Dispatchers.IO) {
+            store.setMovieCollectionOverride(scope, workId, mode, customCollectionId)
+        }
+    }
+
+    fun createCustomCollection(name: String, initialWorkIds: Collection<String>, onDone: (String?) -> Unit = {}) {
+        val scope = sessionModel.sessionScope.value ?: run { onDone(null); return }
+        if (!scope.persistent) {
+            onDone(null)
+            return
+        }
+        viewModelScope.launch {
+            val created = withContext(Dispatchers.IO) {
+                store.createCustomCollection(scope, name, initialWorkIds, System.currentTimeMillis())
+            }
+            onDone(created)
+        }
+    }
+
+    fun renameCollection(collectionId: String, displayNameOverride: String?) {
+        val scope = sessionModel.sessionScope.value ?: return
+        if (!scope.persistent) return
+        viewModelScope.launch(Dispatchers.IO) {
+            store.renameCollection(scope, collectionId, displayNameOverride)
+        }
+    }
+
+    fun setCollectionCollapsed(collectionId: String, collapsed: Boolean) {
+        val scope = sessionModel.sessionScope.value ?: return
+        if (!scope.persistent) return
+        viewModelScope.launch(Dispatchers.IO) {
+            store.setCollectionCollapsed(scope, collectionId, collapsed)
+        }
+    }
+
+    fun dissolveCustomCollection(collectionId: String) {
+        val scope = sessionModel.sessionScope.value ?: return
+        if (!scope.persistent) return
+        viewModelScope.launch(Dispatchers.IO) {
+            store.dissolveCustomCollection(scope, collectionId)
+        }
+    }
+
     fun updateVisibleCardKeys(keys: List<String>) {
         // Keep filtering/sorting strictly local without waking background TMDB enrichment.
         if (shelf.input.value.isNotBlank() || shelf.filterFlow.value.hasFilters) return
@@ -410,10 +515,23 @@ class LibraryViewModel(
         val activeShelf = shelf.current
         val activeFilter = shelf.filterFlow.value
         val showResume = shelf.input.value.isBlank() && !activeFilter.hasFilters
-        activeShelf.project(mediaType, activeFilter, !showResume, state.value.onlineAllowedSourceKeys, groupTv)
+        activeShelf.project(
+            type = mediaType,
+            filter = activeFilter,
+            expanded = !showResume,
+            online = state.value.onlineAllowedSourceKeys,
+            group = groupTv,
+            groupMovies = groupMovies,
+            collections = collectionsById,
+            query = shelf.input.value,
+            allRows = shelf.rawLibrary
+        )
         state.value = state.value.copy(
             cards = activeShelf.cards,
+            matchedCollections = activeShelf.matchedCollections,
+            collections = collectionsById.values.sortedBy { it.effectiveName },
             items = activeShelf.displayed,
+            allItems = shelf.rawLibrary,
             readingCache = state.value.readingCache && !shelf.rawLoaded,
             hasCache = shelf.rawLibrary.isNotEmpty() || shelf.library.displayed.isNotEmpty() || activeShelf.displayed.isNotEmpty(),
             searching = shelf.searching,
@@ -512,8 +630,25 @@ class LibraryViewModel(
         launch { watchEnrichment(scope) }
         launch {
             store.observePreferences(scope).collect { prefs ->
-                if (store.isCurrent(scope) && groupTv != prefs.groupMultiSeasonTv) {
+                if (!store.isCurrent(scope)) return@collect
+                val tvChanged = groupTv != prefs.groupMultiSeasonTv
+                val movieChanged = groupMovies != prefs.groupMovieCollections
+                val movieTurnedOn = !groupMovies && prefs.groupMovieCollections
+                if (tvChanged || movieChanged) {
                     groupTv = prefs.groupMultiSeasonTv
+                    groupMovies = prefs.groupMovieCollections
+                    publish()
+                    if (movieTurnedOn && mediaType == MediaType.MOVIE) {
+                        sessionModel.requestMetadataEnrich()
+                    }
+                }
+            }
+        }
+        if (mediaType == MediaType.MOVIE) {
+            launch {
+                store.observeCollections(scope).collect { list ->
+                    if (!store.isCurrent(scope)) return@collect
+                    collectionsById = list.associate { it.collectionId to it.toCollectionRecord() }
                     publish()
                 }
             }

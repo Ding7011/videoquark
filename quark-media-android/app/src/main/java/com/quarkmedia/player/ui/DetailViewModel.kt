@@ -24,6 +24,9 @@ import com.quarkmedia.player.player.PlaybackSessionEngine
 import com.quarkmedia.player.player.ProgressStorage
 import kotlinx.coroutines.*
 import com.quarkmedia.player.data.local.LibraryItemEntity
+import com.quarkmedia.player.domain.CollectionLookupStatus
+import com.quarkmedia.player.domain.CollectionOverrideMode
+import com.quarkmedia.player.domain.CollectionRecord
 import com.quarkmedia.player.domain.LibraryGroupingEngine
 import com.quarkmedia.player.domain.TvSeasonSlot
 import kotlinx.coroutines.flow.combine
@@ -123,6 +126,8 @@ class DetailViewModel(
     val activeSeasonIndex = selectedIndex.asStateFlow()
     private val work = MutableStateFlow<LibraryItemEntity?>(null)
     val activeWorkState = work.asStateFlow()
+    private val collectionsState = MutableStateFlow<List<CollectionRecord>>(emptyList())
+    val collections = collectionsState.asStateFlow()
     private val prompt = MutableStateFlow<TvSeasonSlot?>(null)
     val nextSeasonPrompt = prompt.asStateFlow()
     private var target = route
@@ -191,7 +196,21 @@ class DetailViewModel(
                     }
                 }
             }
-        } else start(route)
+        } else {
+            if (linkedRoute && route is AppRoute.MovieDetail) {
+                viewModelScope.launch {
+                    store.observeActiveWorks(scope, MediaType.MOVIE).collect { rows ->
+                        if (active) work.value = rows.find { it.workId == activeWorkId.value }
+                    }
+                }
+                viewModelScope.launch {
+                    store.observeCollections(scope).collect { list ->
+                        if (active) collectionsState.value = list.map { it.toCollectionRecord() }
+                    }
+                }
+            }
+            start(route)
+        }
     }
 
     private fun recommend(entry: AppRoute.Detail, members: List<TvSeasonSlot>) {
@@ -352,10 +371,29 @@ class DetailViewModel(
         if (linkedRoute) {
             val latestWork = optional { store.getWork(scope, entry.workId) } ?: return
             if (latestWork.mediaType != effectiveType || latestWork.tmdbId != id) return
-            val stillAllowed = optional { store.listMediaSources(scope) }.orEmpty().any {
+            val latestSource = optional { store.listMediaSources(scope) }.orEmpty().firstOrNull {
                 it.sourceKey == latestWork.sourceKey && it.enabled && it.onlineMetadataEnabled
+            } ?: return
+            if (effectiveType == MediaType.MOVIE &&
+                latestWork.collectionLookupStatus != CollectionLookupStatus.HAS_COLLECTION
+            ) {
+                val col = detail.collection
+                optional {
+                    store.updateMovieCollectionLookup(
+                        scope = scope,
+                        workId = latestWork.workId,
+                        expectedConfigVersion = latestSource.configVersion,
+                        expectedTmdbId = id,
+                        collectionId = col?.collectionId,
+                        collectionName = col?.name,
+                        collectionPosterUrl = col?.posterUrl,
+                        collectionBackdropUrl = col?.backdropUrl,
+                        status = if (col != null) CollectionLookupStatus.HAS_COLLECTION
+                        else CollectionLookupStatus.NONE,
+                        nowMs = System.currentTimeMillis()
+                    )
+                }
             }
-            if (!stillAllowed) return
         }
         if (!valid(token)) return
         val previous = info.value
@@ -404,6 +442,28 @@ class DetailViewModel(
         if (!active || !linkedRoute || mediaType != MediaType.TV) return
         val id = activeWorkId.value
         viewModelScope.launch { optional { store.setWorkGroupHidden(scope, id, hidden) } }
+    }
+
+    fun setMovieCollectionOverride(mode: String, customCollectionId: String? = null) {
+        if (!active || !linkedRoute || mediaType != MediaType.MOVIE) return
+        val id = activeWorkId.value
+        viewModelScope.launch(Dispatchers.IO) {
+            optional { store.setMovieCollectionOverride(scope, id, mode, customCollectionId) }
+        }
+    }
+
+    fun createCustomCollectionForCurrentMovie(name: String, onDone: (String?) -> Unit = {}) {
+        if (!active || !linkedRoute || mediaType != MediaType.MOVIE) {
+            onDone(null)
+            return
+        }
+        val id = activeWorkId.value
+        viewModelScope.launch {
+            val created = withContext(Dispatchers.IO) {
+                optional { store.createCustomCollection(scope, name, listOf(id), System.currentTimeMillis()) }
+            }
+            onDone(created)
+        }
     }
 
     private suspend fun <T> optional(block: suspend () -> T): T? = try {

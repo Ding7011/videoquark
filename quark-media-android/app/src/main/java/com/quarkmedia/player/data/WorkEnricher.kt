@@ -2,6 +2,9 @@ package com.quarkmedia.player.data
 
 import com.quarkmedia.player.data.local.*
 import com.quarkmedia.player.data.tmdb.*
+import com.quarkmedia.player.domain.CollectionLookupStatus
+import com.quarkmedia.player.domain.CollectionSourceType
+import com.quarkmedia.player.domain.LibraryGroupingEngine
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -40,6 +43,34 @@ interface WorkEnrichmentStore {
         seriesTitle: String? = null,
         seriesPosterUrl: String? = null
     ): Boolean
+
+    suspend fun isGroupMovieCollectionsEnabled(scope: SessionScope): Boolean = true
+
+    suspend fun updateMovieCollectionLookup(
+        scope: SessionScope,
+        workId: String,
+        expectedConfigVersion: Long,
+        expectedTmdbId: String,
+        collectionId: String?,
+        collectionName: String?,
+        collectionPosterUrl: String?,
+        collectionBackdropUrl: String?,
+        status: String,
+        nowMs: Long
+    ): Boolean = false
+
+    suspend fun listCollections(scope: SessionScope): List<MediaCollectionEntity> = emptyList()
+
+    suspend fun upsertOfficialCollection(
+        scope: SessionScope,
+        collectionId: String,
+        name: String,
+        posterUrl: String?,
+        backdropUrl: String?,
+        overview: String?,
+        metaStatus: String,
+        nowMs: Long
+    ): Boolean = false
 }
 
 class AccountStoreWorkEnrichmentStore(private val accountStore: AccountStore) : WorkEnrichmentStore {
@@ -78,6 +109,41 @@ class AccountStoreWorkEnrichmentStore(private val accountStore: AccountStore) : 
     ) = accountStore.updateWorkMetaBackfill(
         scope, workId, expectedConfigVersion, expectedTmdbId, genreIds, regionCodes,
         posterUrl, year, rating, overview, status, checkedAt, seriesTitle, seriesPosterUrl
+    )
+
+    override suspend fun isGroupMovieCollectionsEnabled(scope: SessionScope): Boolean =
+        accountStore.loadPreferences(scope).groupMovieCollections
+
+    override suspend fun updateMovieCollectionLookup(
+        scope: SessionScope,
+        workId: String,
+        expectedConfigVersion: Long,
+        expectedTmdbId: String,
+        collectionId: String?,
+        collectionName: String?,
+        collectionPosterUrl: String?,
+        collectionBackdropUrl: String?,
+        status: String,
+        nowMs: Long
+    ) = accountStore.updateMovieCollectionLookup(
+        scope, workId, expectedConfigVersion, expectedTmdbId,
+        collectionId, collectionName, collectionPosterUrl, collectionBackdropUrl, status, nowMs
+    )
+
+    override suspend fun listCollections(scope: SessionScope) =
+        accountStore.listCollections(scope)
+
+    override suspend fun upsertOfficialCollection(
+        scope: SessionScope,
+        collectionId: String,
+        name: String,
+        posterUrl: String?,
+        backdropUrl: String?,
+        overview: String?,
+        metaStatus: String,
+        nowMs: Long
+    ) = accountStore.upsertOfficialCollection(
+        scope, collectionId, name, posterUrl, backdropUrl, overview, metaStatus, nowMs
     )
 }
 
@@ -188,6 +254,7 @@ class WorkEnricher(
             }
         }
 
+        val fetchedMovieDetailIds = hashSetOf<String>()
         if (!noToken && store.isCurrent(scope)) {
             val latestWorks = store.listActiveWorks(scope, mediaType).filter { it.sourceKey == source.sourceKey }
             val backfillTime = now()
@@ -253,6 +320,23 @@ class WorkEnricher(
                                 if (applied) {
                                     if (status == MetaEnrichStatus.COMPLETE) backfilled++ else backfillMissing++
                                 }
+                                if (work.mediaType == MediaType.MOVIE) {
+                                    fetchedMovieDetailIds.add(tmdbId)
+                                    val col = meta.collection
+                                    store.updateMovieCollectionLookup(
+                                        scope = scope,
+                                        workId = work.workId,
+                                        expectedConfigVersion = source.configVersion,
+                                        expectedTmdbId = tmdbId,
+                                        collectionId = col?.collectionId,
+                                        collectionName = col?.name,
+                                        collectionPosterUrl = col?.posterUrl,
+                                        collectionBackdropUrl = col?.backdropUrl,
+                                        status = if (col != null) CollectionLookupStatus.HAS_COLLECTION
+                                        else CollectionLookupStatus.NONE,
+                                        nowMs = now()
+                                    )
+                                }
                             }
                             TmdbBackfillResult.NotFound -> {
                                 val applied = store.updateWorkMetaBackfill(
@@ -270,8 +354,186 @@ class WorkEnricher(
                                     checkedAt = now()
                                 )
                                 if (applied) backfillMissing++
+                                if (work.mediaType == MediaType.MOVIE) {
+                                    fetchedMovieDetailIds.add(tmdbId)
+                                    store.updateMovieCollectionLookup(
+                                        scope = scope,
+                                        workId = work.workId,
+                                        expectedConfigVersion = source.configVersion,
+                                        expectedTmdbId = tmdbId,
+                                        collectionId = null,
+                                        collectionName = null,
+                                        collectionPosterUrl = null,
+                                        collectionBackdropUrl = null,
+                                        status = CollectionLookupStatus.NONE,
+                                        nowMs = now()
+                                    )
+                                }
                             }
                             else -> Unit
+                        }
+                    }
+                }
+            }
+        }
+
+        if (mediaType == MediaType.MOVIE && !noToken && store.isCurrent(scope) &&
+            store.isGroupMovieCollectionsEnabled(scope)
+        ) {
+            val movieWorks = store.listActiveWorks(scope, MediaType.MOVIE).filter { it.sourceKey == source.sourceKey }
+            val collectionCandidates = prioritize(
+                movieWorks.filter { work ->
+                    if (!work.tmdbMatched || work.tmdbId.isNullOrBlank()) return@filter false
+                    if (work.tmdbId in fetchedMovieDetailIds) return@filter false
+                    if (TmdbPrivacyFilter.isBlockedPersonalPath(work.parentPath, work.rawName)) return@filter false
+                    work.collectionLookupStatus == CollectionLookupStatus.PENDING ||
+                        work.collectionLookupStatus == CollectionLookupStatus.FAILED
+                },
+                visibleWorkIds
+            )
+            // Deduplicate movie collection lookups by tmdbId within this session/source pass.
+            val groupedByTmdbId = linkedMapOf<String, MutableList<LibraryItemEntity>>()
+            for (work in collectionCandidates) {
+                val tid = work.tmdbId ?: continue
+                groupedByTmdbId.getOrPut(tid) { mutableListOf() }.add(work)
+            }
+            for (batch in groupedByTmdbId.entries.toList().chunked(3)) {
+                currentCoroutineContext().ensureActive()
+                if (!store.isCurrent(scope) || noToken) break
+                val results = batch.map { (tid, worksForId) ->
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        Triple(tid, worksForId, tmdb.fetchBasicMetadata(MediaType.MOVIE, tid))
+                    }
+                }.awaitAll()
+
+                if (results.any { it.third == TmdbBackfillResult.SkippedNoToken }) {
+                    noToken = true
+                    break
+                }
+                transientErrors += results.count { it.third == TmdbBackfillResult.TransientError }
+
+                writes.withLock {
+                    if (!store.isCurrent(scope)) return@withLock
+                    for ((tid, worksForId, result) in results) {
+                        currentCoroutineContext().ensureActive()
+                        if (!store.isCurrent(scope)) break
+                        when (result) {
+                            is TmdbBackfillResult.Loaded -> {
+                                val meta = result.metadata
+                                val col = meta.collection
+                                val colStatus = if (col != null) CollectionLookupStatus.HAS_COLLECTION
+                                else CollectionLookupStatus.NONE
+                                for (work in worksForId) {
+                                    store.updateMovieCollectionLookup(
+                                        scope = scope,
+                                        workId = work.workId,
+                                        expectedConfigVersion = source.configVersion,
+                                        expectedTmdbId = tid,
+                                        collectionId = col?.collectionId,
+                                        collectionName = col?.name,
+                                        collectionPosterUrl = col?.posterUrl,
+                                        collectionBackdropUrl = col?.backdropUrl,
+                                        status = colStatus,
+                                        nowMs = now()
+                                    )
+                                }
+                            }
+                            TmdbBackfillResult.NotFound -> {
+                                for (work in worksForId) {
+                                    store.updateMovieCollectionLookup(
+                                        scope = scope,
+                                        workId = work.workId,
+                                        expectedConfigVersion = source.configVersion,
+                                        expectedTmdbId = tid,
+                                        collectionId = null,
+                                        collectionName = null,
+                                        collectionPosterUrl = null,
+                                        collectionBackdropUrl = null,
+                                        status = CollectionLookupStatus.NONE,
+                                        nowMs = now()
+                                    )
+                                }
+                            }
+                            TmdbBackfillResult.TransientError -> {
+                                // Record FAILED (never NONE) so transient errors retry on future passes.
+                                for (work in worksForId) {
+                                    store.updateMovieCollectionLookup(
+                                        scope = scope,
+                                        workId = work.workId,
+                                        expectedConfigVersion = source.configVersion,
+                                        expectedTmdbId = tid,
+                                        collectionId = null,
+                                        collectionName = null,
+                                        collectionPosterUrl = null,
+                                        collectionBackdropUrl = null,
+                                        status = CollectionLookupStatus.FAILED,
+                                        nowMs = now()
+                                    )
+                                }
+                            }
+                            TmdbBackfillResult.SkippedNoToken -> Unit
+                        }
+                    }
+                }
+            }
+
+            val fetchedMovieDetailIds = hashSetOf<String>()
+        if (!noToken && store.isCurrent(scope)) {
+                val allMovies = store.listActiveWorks(scope, MediaType.MOVIE)
+                val collections = store.listCollections(scope)
+                val pendingCollections = collections.filter { col ->
+                    if (col.sourceType != CollectionSourceType.TMDB || col.metaStatus != MetaEnrichStatus.PENDING) {
+                        return@filter false
+                    }
+                    val members = allMovies.filter { it.tmdbCollectionId == col.collectionId }
+                    members.any { it.sourceKey == source.sourceKey } &&
+                        LibraryGroupingEngine.countDistinctMovies(members) >= 2
+                }
+                for (batch in pendingCollections.chunked(3)) {
+                    currentCoroutineContext().ensureActive()
+                    if (!store.isCurrent(scope) || noToken) break
+                    val results = batch.map { col ->
+                        async(start = CoroutineStart.UNDISPATCHED) {
+                            col to tmdb.fetchCollectionDetail(col.collectionId)
+                        }
+                    }.awaitAll()
+                    if (results.any { it.second == TmdbCollectionDetailResult.SkippedNoToken }) {
+                        noToken = true
+                        break
+                    }
+                    transientErrors += results.count { it.second == TmdbCollectionDetailResult.TransientError }
+                    writes.withLock {
+                        if (!store.isCurrent(scope)) return@withLock
+                        for ((col, res) in results) {
+                            when (res) {
+                                is TmdbCollectionDetailResult.Loaded -> {
+                                    val detail = res.detail
+                                    store.upsertOfficialCollection(
+                                        scope = scope,
+                                        collectionId = col.collectionId,
+                                        name = detail.name,
+                                        posterUrl = detail.posterUrl,
+                                        backdropUrl = detail.backdropUrl,
+                                        overview = detail.overview,
+                                        metaStatus = MetaEnrichStatus.COMPLETE,
+                                        nowMs = now()
+                                    )
+                                }
+                                TmdbCollectionDetailResult.NotFound -> {
+                                    store.upsertOfficialCollection(
+                                        scope = scope,
+                                        collectionId = col.collectionId,
+                                        name = col.name,
+                                        posterUrl = col.posterUrl,
+                                        backdropUrl = col.backdropUrl,
+                                        overview = col.overview,
+                                        metaStatus = MetaEnrichStatus.MISSING,
+                                        nowMs = now()
+                                    )
+                                }
+                                TmdbCollectionDetailResult.TransientError,
+                                TmdbCollectionDetailResult.SkippedNoToken -> Unit
+                            }
                         }
                     }
                 }
