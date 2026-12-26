@@ -56,11 +56,12 @@ interface ScanStore {
     ): Long?
     suspend fun finishSourceScanBatch(
         scope: SessionScope, sourceKey: String, expectedConfigVersion: Long, scanBatchId: Long,
-        mode: ScanMode, rrCursor: Long, nowMs: Long
+        mode: ScanMode, rrCursor: Long, nowMs: Long, canPruneMissing: Boolean = mode != ScanMode.QUICK
     ): Boolean
     suspend fun recordFolderScan(
         scope: SessionScope, sourceKey: String, expectedConfigVersion: Long, scanBatchId: Long,
-        folder: ScannedFolderEntity, completeFiles: List<MediaFileEntity>?, allowMissingConfirm: Boolean
+        folder: ScannedFolderEntity, completeFiles: List<MediaFileEntity>?, allowMissingConfirm: Boolean,
+        completeChildFolderFids: Set<String>? = null
     ): FolderWriteResult
 }
 
@@ -85,13 +86,14 @@ class AccountStoreScanStore(private val store: AccountStore) : ScanStore {
     ) = store.beginSourceScanBatch(scope, sourceKey, expectedConfigVersion, nowMs)
     override suspend fun finishSourceScanBatch(
         scope: SessionScope, sourceKey: String, expectedConfigVersion: Long, scanBatchId: Long,
-        mode: ScanMode, rrCursor: Long, nowMs: Long
-    ) = store.finishSourceScanBatch(scope, sourceKey, expectedConfigVersion, scanBatchId, mode, rrCursor, nowMs)
+        mode: ScanMode, rrCursor: Long, nowMs: Long, canPruneMissing: Boolean
+    ) = store.finishSourceScanBatch(scope, sourceKey, expectedConfigVersion, scanBatchId, mode, rrCursor, nowMs, canPruneMissing)
     override suspend fun recordFolderScan(
         scope: SessionScope, sourceKey: String, expectedConfigVersion: Long, scanBatchId: Long,
-        folder: ScannedFolderEntity, completeFiles: List<MediaFileEntity>?, allowMissingConfirm: Boolean
+        folder: ScannedFolderEntity, completeFiles: List<MediaFileEntity>?, allowMissingConfirm: Boolean,
+        completeChildFolderFids: Set<String>?
     ) = store.recordFolderScan(scope, sourceKey, expectedConfigVersion, scanBatchId, folder, completeFiles,
-        allowMissingConfirm, deferPruneUntilFinish = true)
+        allowMissingConfirm, deferPruneUntilFinish = true, completeChildFolderFids = completeChildFolderFids)
 
     override fun toString() = "AccountStoreScanStore"
 }
@@ -341,6 +343,8 @@ class AccountScanCoordinator(
         private val key = source.sourceKey
         private val visited = hashSetOf<String>()
         private val known = linkedMapOf<String, ScannedFolderEntity>()
+        @Volatile
+        private var hadIncompleteBranch = false
 
         private fun blocked(folder: ScannedFolderEntity): Boolean {
             if (excluded.isEmpty()) return false
@@ -429,7 +433,10 @@ class AccountScanCoordinator(
                 }
             }
             currentCoroutineContext().ensureActive()
-            store.finishSourceScanBatch(scope, key, source.configVersion, batch, mode, cursor, now())
+            val unvisitedKnown = mode == ScanMode.ROUTINE &&
+                known.values.any { it.folderFid !in visited && !blocked(it) }
+            val canPrune = mode != ScanMode.QUICK && !hadIncompleteBranch && !unvisitedKnown
+            store.finishSourceScanBatch(scope, key, source.configVersion, batch, mode, cursor, now(), canPrune)
         }
 
         // Input is ordered by lastCompleteCheckAt, folderFid. Rotate only ties at the cutoff.
@@ -454,13 +461,17 @@ class AccountScanCoordinator(
         }
 
         private suspend fun write(
-            folder: ScannedFolderEntity, status: String, files: List<MediaFileEntity>? = null
+            folder: ScannedFolderEntity,
+            status: String,
+            files: List<MediaFileEntity>? = null,
+            childFolderFids: Set<String>? = null
         ): ScannedFolderEntity {
             currentCoroutineContext().ensureActive()
             val row = folder.copy(lastScanBatchId = batch, scanStatus = status,
                 lastCompleteCheckAt = if (files == null) folder.lastCompleteCheckAt else now())
             val result = store.recordFolderScan(scope, key, source.configVersion, batch, row, files,
-                allowMissingConfirm = files != null && mode != ScanMode.QUICK)
+                allowMissingConfirm = files != null && mode != ScanMode.QUICK,
+                completeChildFolderFids = childFolderFids)
             if (result.rejected) throw Superseded()
             return row
         }
@@ -470,6 +481,7 @@ class AccountScanCoordinator(
                 if (folder.depth > maxDepth) null
                 else owner.readDirectory(source, batch, folder.folderFid, folder.parentFid)
             } catch (e: CancellationException) {
+                hadIncompleteBranch = true
                 withContext(NonCancellable) {
                     if (store.isCurrent(scope)) write(folder, FolderScanStatus.CANCELLED)
                 }
@@ -477,11 +489,13 @@ class AccountScanCoordinator(
             } catch (e: Superseded) {
                 throw e
             } catch (e: Exception) {
+                hadIncompleteBranch = true
                 write(folder, FolderScanStatus.FAILED)
                 owner.failed((e as? CloudError)?.issue ?: Issue.NETWORK, checked = true)
                 return null
             }
             if (entries == null) {
+                hadIncompleteBranch = true
                 write(folder, FolderScanStatus.TRUNCATED)
                 owner.report { it.copy(truncatedFolders = it.truncatedFolders + 1,
                     checkedFolders = it.checkedFolders + if (folder.depth > maxDepth) 0 else 1) }
@@ -491,7 +505,8 @@ class AccountScanCoordinator(
             val files = entries.filter(Entry::isCandidateVideo).map {
                 MediaFileEntity(source.accountId, it.fid, key, folder.folderFid, it.name, it.bytes, it.updatedAt, batch)
             }
-            val complete = write(folder, FolderScanStatus.COMPLETE, files)
+            val directChildFids = entries.filter { it.folder && it.fid != "0" }.mapTo(hashSetOf()) { it.fid }
+            val complete = write(folder, FolderScanStatus.COMPLETE, files, directChildFids)
             currentCoroutineContext().ensureActive()
             if (!store.isCurrent(scope)) throw Superseded()
             owner.report { it.copy(checkedFolders = it.checkedFolders + 1, discoveredFiles = it.discoveredFiles + files.size) }

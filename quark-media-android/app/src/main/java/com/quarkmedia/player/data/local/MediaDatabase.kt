@@ -34,6 +34,7 @@ object FolderScanStatus {
     const val FAILED = "FAILED"
     const val TRUNCATED = "TRUNCATED"
     const val CANCELLED = "CANCELLED"
+    const val DETACHED = "DETACHED"
 }
 
 object TmdbMatchStatus {
@@ -304,6 +305,7 @@ private const val DIRECTORY_ITEMS = """
 private const val ACTIVE_WORKS = """
     WITH RECURSIVE hidden(fid) AS (
         SELECT folderFid FROM excluded_folders WHERE accountId = :id
+        UNION SELECT folderFid FROM scanned_folders WHERE accountId = :id AND scanStatus = 'DETACHED'
         UNION SELECT f.folderFid FROM scanned_folders f JOIN hidden h ON f.parentFid = h.fid
             WHERE f.accountId = :id
     )
@@ -541,10 +543,51 @@ interface MediaSourceDao {
     suspend fun upsertScanMeta(meta: SourceSyncMetaEntity)
 
     @Query("""
-        SELECT * FROM scanned_folders WHERE accountId = :id AND sourceKey = :key
+        SELECT * FROM scanned_folders WHERE accountId = :id AND sourceKey = :key AND scanStatus != 'DETACHED'
         ORDER BY lastCompleteCheckAt ASC, folderFid ASC
     """)
     suspend fun foldersForSource(id: String, key: String): List<ScannedFolderEntity>
+
+    @Query("""
+        SELECT * FROM scanned_folders WHERE accountId = :id AND sourceKey = :key AND parentFid = :parentFid
+    """)
+    suspend fun directChildren(id: String, key: String, parentFid: String): List<ScannedFolderEntity>
+
+    @Query("""
+        WITH RECURSIVE sub(fid) AS (
+            SELECT folderFid FROM scanned_folders
+            WHERE accountId = :id AND sourceKey = :key AND folderFid IN (:roots)
+            UNION SELECT f.folderFid FROM scanned_folders f JOIN sub s ON f.parentFid = s.fid
+            WHERE f.accountId = :id AND f.sourceKey = :key
+        )
+        UPDATE scanned_folders SET scanStatus = 'DETACHED'
+        WHERE accountId = :id AND sourceKey = :key AND folderFid IN (SELECT fid FROM sub)
+    """)
+    suspend fun detachSubtrees(id: String, key: String, roots: List<String>)
+
+    @Query("""
+        UPDATE scanned_folders
+        SET parentFid = :parentFid,
+            scanStatus = CASE WHEN scanStatus = 'DETACHED' THEN 'PENDING' ELSE scanStatus END
+        WHERE accountId = :id AND sourceKey = :key AND folderFid IN (:fids)
+          AND (scanStatus = 'DETACHED' OR parentFid != :parentFid)
+    """)
+    suspend fun reattachChildren(id: String, key: String, parentFid: String, fids: List<String>)
+
+    @Query("""
+        WITH RECURSIVE blocked(fid) AS (
+            SELECT folderFid FROM excluded_folders WHERE accountId = :id
+            UNION SELECT f.folderFid FROM scanned_folders f JOIN blocked b ON f.parentFid = b.fid
+                WHERE f.accountId = :id AND f.sourceKey = :key
+        )
+        SELECT EXISTS (
+            SELECT 1 FROM scanned_folders f
+            WHERE f.accountId = :id AND f.sourceKey = :key
+              AND f.scanStatus IN ('FAILED', 'TRUNCATED', 'CANCELLED', 'PENDING')
+              AND f.folderFid NOT IN (SELECT fid FROM blocked)
+        )
+    """)
+    suspend fun hasIncompleteFolders(id: String, key: String): Boolean
 
     @Query("""
         SELECT lastCompleteCheckAt FROM scanned_folders
@@ -575,19 +618,24 @@ interface MediaSourceDao {
 
     // Use the current file location, falling back to v1 folders only while still unlinked.
     @Query("""
-        WITH watched AS (
+        WITH RECURSIVE detached(fid) AS (
+            SELECT folderFid FROM scanned_folders WHERE accountId = :id AND sourceKey = :key AND scanStatus = 'DETACHED'
+            UNION SELECT f.folderFid FROM scanned_folders f JOIN detached d ON f.parentFid = d.fid
+                WHERE f.accountId = :id AND f.sourceKey = :key
+        ), watched AS (
             SELECT m.parentFolderFid AS fid, p.lastWatchedAt AS atMs, i.mediaType AS kind,
                 p.completed AS done, p.positionMs AS pos
             FROM watch_progress p
             JOIN work_files w ON w.accountId = p.accountId AND w.fileFid = p.fileFid
             JOIN media_files m ON m.accountId = w.accountId AND m.fileFid = w.fileFid
             JOIN library_items i ON i.accountId = w.accountId AND i.workId = w.workId
-            WHERE p.accountId = :id AND m.sourceKey = :key
+            WHERE p.accountId = :id AND m.sourceKey = :key AND m.parentFolderFid NOT IN (SELECT fid FROM detached)
             UNION ALL
             SELECT i.legacyFid, p.lastWatchedAt, i.mediaType, p.completed, p.positionMs
             FROM library_items i JOIN watch_progress p
               ON p.accountId = i.accountId AND p.containerFid = i.legacyFid
             WHERE i.accountId = :id AND i.sourceKey = :key AND i.folder = 1
+              AND i.legacyFid NOT IN (SELECT fid FROM detached)
               AND NOT EXISTS (SELECT 1 FROM work_files w WHERE w.accountId = i.accountId AND w.workId = i.workId)
         ), recent AS (
             SELECT fid FROM watched GROUP BY fid ORDER BY MAX(atMs) DESC, fid LIMIT 12
@@ -673,6 +721,9 @@ interface WorkFileDao {
             AND lastSeenBatchId = :batch
     """)
     suspend fun filesForBatch(id: String, key: String, folder: String, batch: Long): List<MediaFileEntity>
+
+    @Query("SELECT * FROM media_files WHERE accountId = :id AND fileFid IN (:fids)")
+    suspend fun filesByFids(id: String, fids: List<String>): List<MediaFileEntity>
 
     @Query("SELECT DISTINCT workId FROM work_files WHERE accountId = :id AND fileFid IN (:fids)")
     suspend fun owners(id: String, fids: List<String>): List<String>
@@ -852,55 +903,77 @@ val MIGRATION_1_2: Migration = object : Migration(1, 2) {
             ) else null
         }
         val names = prefs ?: AccountPrefEntity(id)
-        val tv = linkedSetOf<String>()
-        val movies = linkedSetOf<String>()
-        fun collect(type: String, fid: String?) {
+        val historyTv = linkedSetOf<String>()
+        val historyMovie = linkedSetOf<String>()
+        fun collectHistory(type: String, fid: String?) {
             if (fid.isNullOrBlank()) return
             when (type) {
-                MediaType.TV -> tv.add(fid)
-                MediaType.MOVIE -> movies.add(fid)
+                MediaType.TV -> historyTv.add(fid)
+                MediaType.MOVIE -> historyMovie.add(fid)
             }
         }
-        collect(MediaType.TV, names.tvDirFid)
-        collect(MediaType.MOVIE, names.movieDirFid)
-        // Recover the most recent known root for v1 readers; retain every root as a source.
+        // Historical sync_meta and library_items_v1 recover roots when preferences were never saved,
+        // without reactivating directories the user explicitly replaced in account_prefs.
         db.query("""
             SELECT mediaType, dirFid FROM sync_meta WHERE accountId = ?
             ORDER BY lastSyncedAt DESC, dirFid
         """, arrayOf(id)).use { rows ->
-            while (rows.moveToNext()) collect(rows.getString(0), rows.getString(1))
+            while (rows.moveToNext()) collectHistory(rows.getString(0), rows.getString(1))
         }
         db.query("""
             SELECT mediaType, dirFid FROM library_items_v1 WHERE accountId = ?
             GROUP BY mediaType, dirFid ORDER BY MAX(updatedAt) DESC, dirFid
         """, arrayOf(id)).use { rows ->
-            while (rows.moveToNext()) collect(rows.getString(0), rows.getString(1))
+            while (rows.moveToNext()) collectHistory(rows.getString(0), rows.getString(1))
         }
+
+        val activeTv = if (prefs != null) prefs.tvDirFid?.takeIf { it.isNotBlank() } else historyTv.firstOrNull()
+        val activeMovie = if (prefs != null) prefs.movieDirFid?.takeIf { it.isNotBlank() } else historyMovie.firstOrNull()
         if (prefs == null) {
             db.execSQL("""
                 INSERT INTO account_prefs (accountId, tvDirName, movieDirName, tvDirFid, movieDirFid)
                 VALUES (?, ?, ?, ?, ?)
-            """, arrayOf(id, names.tvDirName, names.movieDirName, tv.firstOrNull(), movies.firstOrNull()))
+            """, arrayOf(id, names.tvDirName, names.movieDirName, activeTv, activeMovie))
         }
 
-        fun insert(fid: String?, name: String, mode: String) {
+        fun insert(fid: String?, name: String, mode: String, enabled: Int, onlineMetadata: Int) {
             val key = if (fid == null) "pending:$mode" else "fid:$fid"
             db.execSQL("""
                 INSERT INTO media_sources (accountId, sourceKey, rootFid, targetName, displayName,
                     pathText, modeHint, enabled, onlineMetadataEnabled, configVersion, addedAt)
-                VALUES (?, ?, ?, ?, ?, '', ?, 1, 1, 1, 0)
-            """, arrayOf(id, key, fid, name, name, mode))
+                VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, 1, 0)
+            """, arrayOf<Any?>(id, key, fid, name, name, mode, enabled, onlineMetadata))
         }
-        for (fid in tv + movies) {
+
+        val activeRoots = listOfNotNull(activeTv, activeMovie).distinct()
+        for (fid in activeRoots) {
             val mode = when {
-                fid in tv && fid in movies -> SourceModeHint.AUTO
-                fid in tv -> SourceModeHint.TV
+                fid == activeTv && fid == activeMovie -> SourceModeHint.AUTO
+                fid == activeTv -> SourceModeHint.TV
                 else -> SourceModeHint.MOVIE
             }
-            insert(fid, if (fid in tv) names.tvDirName else names.movieDirName, mode)
+            insert(fid, if (fid == activeTv) names.tvDirName else names.movieDirName, mode, enabled = 1, onlineMetadata = 1)
         }
-        if (tv.isEmpty()) insert(null, names.tvDirName, SourceModeHint.TV)
-        if (movies.isEmpty()) insert(null, names.movieDirName, SourceModeHint.MOVIE)
+        if (activeTv == null) insert(null, names.tvDirName, SourceModeHint.TV, enabled = 1, onlineMetadata = 1)
+        if (activeMovie == null) insert(null, names.movieDirName, SourceModeHint.MOVIE, enabled = 1, onlineMetadata = 1)
+
+        // Keep superseded historical roots disabled & local-only so legacy rows never vanish,
+        // while preventing old directories from being reactivated or stealing the new directory name.
+        val activeSet = activeRoots.toHashSet()
+        for (fid in (historyTv + historyMovie)) {
+            if (fid in activeSet) continue
+            val mode = when {
+                fid in historyTv && fid in historyMovie -> SourceModeHint.AUTO
+                fid in historyTv -> SourceModeHint.TV
+                else -> SourceModeHint.MOVIE
+            }
+            val label = when (mode) {
+                SourceModeHint.TV -> "历史剧集目录"
+                SourceModeHint.MOVIE -> "历史电影目录"
+                else -> "历史目录"
+            }
+            insert(fid, label, mode, enabled = 0, onlineMetadata = 0)
+        }
     }
 
     private fun migrateSingleFiles(db: SupportSQLiteDatabase) {

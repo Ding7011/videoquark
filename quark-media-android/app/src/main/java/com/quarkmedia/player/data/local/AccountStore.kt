@@ -9,6 +9,7 @@ import com.quarkmedia.player.data.tmdb.TmdbMatch
 import com.quarkmedia.player.domain.AccountKey
 import com.quarkmedia.player.domain.AddSourceResult
 import com.quarkmedia.player.domain.MediaSourceValidator
+import com.quarkmedia.player.domain.WorkAggregator
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -503,14 +504,56 @@ class AccountStore(private val db: MediaDatabase) {
         batch
     }
 
+    // Idempotent repair for devices already upgraded to v2 before the migration fix:
+    // disables superseded v1 sync_meta sources that were never manually added or edited.
+    suspend fun reconcileMigratedSources(scope: SessionScope): Boolean = write(scope, false) { id ->
+        val prefs = db.accountPrefDao().get(id) ?: return@write false
+        if (!prefs.sourcesMigrated) return@write false
+        val dao = db.mediaSourceDao()
+        val sources = dao.list(id)
+        if (sources.isEmpty()) return@write false
+        val activeFids = listOfNotNull(
+            prefs.tvDirFid?.takeIf { it.isNotBlank() },
+            prefs.movieDirFid?.takeIf { it.isNotBlank() }
+        ).toHashSet()
+        var changed = false
+        for (source in sources) {
+            val root = source.rootFid ?: continue
+            if (source.addedAt == 0L && source.configVersion == 1L && source.pathText.isEmpty() &&
+                source.sourceKey == "fid:$root" && source.enabled && root !in activeFids
+            ) {
+                dao.upsert(source.copy(enabled = false, onlineMetadataEnabled = false, configVersion = 2L))
+                changed = true
+            }
+        }
+        val refreshed = if (changed) dao.list(id) else sources
+        if (prefs.tvDirFid.isNullOrBlank() &&
+            refreshed.none { it.enabled && (it.modeHint == MediaType.TV || it.modeHint == SourceModeHint.AUTO) } &&
+            dao.get(id, "pending:${MediaType.TV}") == null
+        ) {
+            dao.upsert(MediaSourceEntity(id, "pending:${MediaType.TV}", null, prefs.tvDirName, prefs.tvDirName, modeHint = MediaType.TV))
+            changed = true
+        }
+        if (prefs.movieDirFid.isNullOrBlank() &&
+            refreshed.none { it.enabled && (it.modeHint == MediaType.MOVIE || it.modeHint == SourceModeHint.AUTO) } &&
+            dao.get(id, "pending:${MediaType.MOVIE}") == null
+        ) {
+            dao.upsert(MediaSourceEntity(id, "pending:${MediaType.MOVIE}", null, prefs.movieDirName, prefs.movieDirName, modeHint = MediaType.MOVIE))
+            changed = true
+        }
+        changed
+    }
+
     suspend fun finishSourceScanBatch(
         scope: SessionScope, sourceKey: String, expectedConfigVersion: Long, scanBatchId: Long,
-        mode: ScanMode, rrCursor: Long, nowMs: Long
+        mode: ScanMode, rrCursor: Long, nowMs: Long, canPruneMissing: Boolean = mode != ScanMode.QUICK
     ): Boolean = write(scope, false) { id ->
         val dao = db.mediaSourceDao()
         if (!dao.canScan(id, sourceKey, expectedConfigVersion, scanBatchId, "", "")) return@write false
         val meta = dao.scanMeta(id, sourceKey) ?: return@write false
-        if (mode != ScanMode.QUICK) pruneMissing(id, sourceKey, null, scanBatchId)
+        if (canPruneMissing && mode != ScanMode.QUICK && !dao.hasIncompleteFolders(id, sourceKey)) {
+            pruneMissing(id, sourceKey, null, scanBatchId)
+        }
         dao.upsertScanMeta(meta.copy(
             lastQuickAt = if (mode == ScanMode.DEEP) meta.lastQuickAt else nowMs,
             lastFullAt = if (mode == ScanMode.DEEP) nowMs else meta.lastFullAt,
@@ -522,7 +565,8 @@ class AccountStore(private val db: MediaDatabase) {
     suspend fun recordFolderScan(
         scope: SessionScope, sourceKey: String, expectedConfigVersion: Long, scanBatchId: Long,
         folder: ScannedFolderEntity, completeFiles: List<MediaFileEntity>?, allowMissingConfirm: Boolean,
-        deferPruneUntilFinish: Boolean = false
+        deferPruneUntilFinish: Boolean = false,
+        completeChildFolderFids: Set<String>? = null
     ): FolderWriteResult = write(scope, FolderWriteResult(true)) { id ->
         val dao = db.mediaSourceDao()
         val fid = folder.folderFid
@@ -542,44 +586,55 @@ class AccountStore(private val db: MediaDatabase) {
             lastScanBatchId = scanBatchId,
             lastCompleteCheckAt = if (complete) folder.lastCompleteCheckAt else dao.lastCompleteCheck(id, sourceKey, fid) ?: 0L
         ))
+        if (complete && completeChildFolderFids != null) {
+            val vanished = dao.directChildren(id, sourceKey, fid)
+                .map { it.folderFid }
+                .filter { it !in completeChildFolderFids }
+            for (chunk in vanished.chunked(900)) dao.detachSubtrees(id, sourceKey, chunk)
+            for (chunk in completeChildFolderFids.chunked(900)) dao.reattachChildren(id, sourceKey, fid, chunk)
+        }
         if (files != null) {
             val links = db.workFileDao()
             links.upsertFiles(files)
             if (allowMissingConfirm) {
                 links.markMissing(id, sourceKey, fid, scanBatchId)
                 // A later folder in a multi-folder scan can still claim this file and its work link.
-                if (!deferPruneUntilFinish) pruneMissing(id, sourceKey, fid, scanBatchId)
+                if (!deferPruneUntilFinish && !dao.hasIncompleteFolders(id, sourceKey)) {
+                    pruneMissing(id, sourceKey, fid, scanBatchId)
+                }
             }
         }
         FolderWriteResult(false)
     }
 
-    suspend fun folderHistory(scope: SessionScope, folder: ScannedFolderEntity): FolderHistory? = read(scope) { id ->
-        db.withTransaction {
-            val folders = db.mediaSourceDao()
-            val library = db.libraryDao()
-            val files = db.workFileDao()
-            val key = folder.sourceKey
-            val fid = folder.folderFid
-            val ancestors = mutableListOf<String>()
-            val visited = hashSetOf(fid)
-            var parent = folder.parentFid
-            while (parent.isNotBlank() && visited.add(parent)) {
-                val row = folders.folder(id, key, parent) ?: break
-                ancestors.add(row.folderName)
-                parent = row.parentFid
-            }
-            val links = files.folderLinks(id, key, fid)
-            val owners = links.map { it.workId }.distinct().chunked(900).flatMap { ids ->
-                // A partial move must not take the remaining files in the former directory with it.
-                val elsewhere = files.linkedElsewhere(id, key, fid, ids).toSet()
-                library.byWorkIds(id, ids).filterNot { it.workId in elsewhere }
-            }
-            val linked = links.mapTo(hashSetOf()) { it.fileFid }
-            val detached = library.detachedWorks(id, key, fid).filter { it.fid !in linked }.distinctBy { it.fid }
-            val anchors = detached.map { WorkFileEntity(id, it.workId, it.fid, WorkFileRole.FEATURE) }
-            FolderHistory(ancestors.asReversed(), owners + detached + library.legacyFolders(id, key, fid), links + anchors)
+    private suspend fun readFolderHistory(id: String, folder: ScannedFolderEntity): FolderHistory {
+        val folders = db.mediaSourceDao()
+        val library = db.libraryDao()
+        val files = db.workFileDao()
+        val key = folder.sourceKey
+        val fid = folder.folderFid
+        val ancestors = mutableListOf<String>()
+        val visited = hashSetOf(fid)
+        var parent = folder.parentFid
+        while (parent.isNotBlank() && visited.add(parent)) {
+            val row = folders.folder(id, key, parent) ?: break
+            ancestors.add(row.folderName)
+            parent = row.parentFid
         }
+        val links = files.folderLinks(id, key, fid)
+        val owners = links.map { it.workId }.distinct().chunked(900).flatMap { ids ->
+            // A partial move must not take the remaining files in the former directory with it.
+            val elsewhere = files.linkedElsewhere(id, key, fid, ids).toSet()
+            library.byWorkIds(id, ids).filterNot { it.workId in elsewhere }
+        }
+        val linked = links.mapTo(hashSetOf()) { it.fileFid }
+        val detached = library.detachedWorks(id, key, fid).filter { it.fid !in linked }.distinctBy { it.fid }
+        val anchors = detached.map { WorkFileEntity(id, it.workId, it.fid, WorkFileRole.FEATURE) }
+        return FolderHistory(ancestors.asReversed(), owners + detached + library.legacyFolders(id, key, fid), links + anchors)
+    }
+
+    suspend fun folderHistory(scope: SessionScope, folder: ScannedFolderEntity): FolderHistory? = read(scope) { id ->
+        db.withTransaction { readFolderHistory(id, folder) }
     }
 
     suspend fun commitFolderAggregation(
@@ -588,6 +643,7 @@ class AccountStore(private val db: MediaDatabase) {
     ): Boolean = write(scope, false) { id ->
         val sources = db.mediaSourceDao()
         val folder = sources.folder(id, sourceKey, folderFid) ?: return@write false
+        val source = sources.get(id, sourceKey) ?: return@write false
         if (folder.lastScanBatchId != scanBatchId || folder.scanStatus != FolderScanStatus.COMPLETE ||
             !sources.canScan(id, sourceKey, expectedConfigVersion, scanBatchId, folderFid, folder.parentFid)
         ) return@write false
@@ -614,15 +670,41 @@ class AccountStore(private val db: MediaDatabase) {
                 files.linkedElsewhere(id, sourceKey, folderFid, chunk).isNotEmpty()
             ) return@write false
         }
+
+        // Guard against concurrent manual pin/lock changes between folderHistory() and commit().
+        val currentRows = (replaced + ids).chunked(900).flatMap { library.byWorkIds(id, it) }
+        val incomingById = works.associateBy { it.workId }
+        val manualDrift = currentRows.any { cur ->
+            val inc = incomingById[cur.workId]
+            cur.userPinnedMediaType != inc?.userPinnedMediaType ||
+                cur.groupingLocked != inc?.groupingLocked ||
+                (cur.classificationSource == ClassificationSource.MANUAL && inc?.classificationSource != ClassificationSource.MANUAL)
+        }
+        val finalWorks: List<LibraryItemEntity>
+        val finalWorkFiles: List<WorkFileEntity>
+        if (manualDrift) {
+            val freshHistory = readFolderHistory(id, folder)
+            val currentMediaFiles = fids.chunked(900).flatMap { files.filesByFids(id, it) }
+            val reaggregated = WorkAggregator.aggregate(
+                folder, freshHistory.ancestorNames, currentMediaFiles, source, freshHistory.works, freshHistory.links
+            )
+            finalWorks = reaggregated.works
+            finalWorkFiles = reaggregated.workFiles
+        } else {
+            finalWorks = works
+            finalWorkFiles = workFiles
+        }
+        val finalIds = finalWorks.mapTo(hashSetOf()) { it.workId }
+
         // Keep unseen links until two complete independent scans confirm their absence.
         for (chunk in seen.chunked(900)) files.deleteFileLinks(id, chunk)
-        for (chunk in (replaced - ids).chunked(900)) library.deleteReplaced(id, chunk)
-        if (folder.parentFid.isNotEmpty() && workFiles.any { it.role != WorkFileRole.EXTRA }) {
+        for (chunk in (replaced - finalIds).chunked(900)) library.deleteReplaced(id, chunk)
+        if (folder.parentFid.isNotEmpty() && finalWorkFiles.any { it.role != WorkFileRole.EXTRA }) {
             library.deleteEmptyLegacyContainer(id, sourceKey, folder.parentFid)
         }
-        library.upsertAll(works)
-        files.upsertLinks(workFiles)
-        if (previous.any { it.fileFid !in seen } || replaced.any { it !in ids }) {
+        library.upsertAll(finalWorks)
+        files.upsertLinks(finalWorkFiles)
+        if (previous.any { it.fileFid !in seen } || replaced.any { it !in finalIds }) {
             for (chunk in replaced.chunked(900)) library.recountEpisodes(id, chunk)
         }
         true
@@ -915,10 +997,12 @@ class AccountStore(private val db: MediaDatabase) {
             val sources = db.mediaSourceDao()
             val links = db.workFileDao()
             val excluded = sources.listExcludedFolders(id)
+            val scanned = sources.listScannedFolders(id)
+            val hasDetached = scanned.any { it.scanStatus == FolderScanStatus.DETACHED }
             ProgressResolver(
                 id, links.watchedWorks(id), links.watchedLinks(id), sources.list(id), excluded,
-                scannedFolders = if (excluded.isEmpty()) emptyList() else sources.listScannedFolders(id),
-                mediaFiles = if (excluded.isEmpty()) emptyList() else links.watchedFiles(id)
+                scannedFolders = if (excluded.isEmpty() && !hasDetached) emptyList() else scanned,
+                mediaFiles = if (excluded.isEmpty() && !hasDetached) emptyList() else links.watchedFiles(id)
             ).resolve(records)
         }
     }

@@ -15,7 +15,11 @@ class ProgressResolver(
     mediaFiles: List<MediaFileEntity> = emptyList()
 ) {
     private val enabled = sources.filter { it.accountId == accountId && it.enabled }.associateBy { it.sourceKey }
-    private val excluded = excludedFolders.filter { it.accountId == accountId }.mapTo(hashSetOf()) { it.folderFid }
+    private val excluded = buildSet {
+        excludedFolders.filter { it.accountId == accountId }.mapTo(this) { it.folderFid }
+        scannedFolders.filter { it.accountId == accountId && it.scanStatus == FolderScanStatus.DETACHED }
+            .mapTo(this) { it.folderFid }
+    }
     private val parents = scannedFolders.filter { it.accountId == accountId }
         .associate { (it.sourceKey to it.folderFid) to it.parentFid }
     private val files = mediaFiles.filter { it.accountId == accountId }.associateBy { it.fileFid }

@@ -56,6 +56,7 @@ import okhttp3.Request
 
 private const val SMALL_VIDEO_THRESHOLD_BYTES = 30L * 1024L * 1024L
 private const val AGGREGATOR_REVISION = 2
+private const val SOURCE_RECONCILE_REVISION = 1
 
 @UnstableApi
 class AppActivity : ComponentActivity() {
@@ -210,9 +211,16 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
         val id = scope.accountId ?: return
         val prefs = getApplication<Application>().getSharedPreferences("kino_runtime", android.content.Context.MODE_PRIVATE)
         val key = "aggregator_rev_$id"
-        if (prefs.getInt(key, 1) >= AGGREGATOR_REVISION) return
         tasks.launch(Dispatchers.IO) {
             try {
+                val sourceKey = "source_reconcile_rev_$id"
+                if (prefs.getInt(sourceKey, 0) < SOURCE_RECONCILE_REVISION) {
+                    accountStore.reconcileMigratedSources(scope)
+                    if (accountStore.isCurrent(scope)) {
+                        prefs.edit().putInt(sourceKey, SOURCE_RECONCILE_REVISION).apply()
+                    }
+                }
+                if (prefs.getInt(key, 1) >= AGGREGATOR_REVISION) return@launch
                 val snapshots = accountStore.listCompleteFolderSnapshots(scope)
                 for (snapshot in snapshots) {
                     if (!accountStore.isCurrent(scope)) return@launch

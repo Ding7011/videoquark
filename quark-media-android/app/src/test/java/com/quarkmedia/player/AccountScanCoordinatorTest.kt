@@ -38,7 +38,7 @@ class AccountScanCoordinatorTest {
         override suspend fun listExcludedFolderFids(scope: SessionScope) = excluded.toSet()
         override suspend fun listPriorityFolderFids(scope: SessionScope, sourceKey: String) = priority.toList()
         override suspend fun listScannedFoldersForSource(scope: SessionScope, sourceKey: String) =
-            folders.values.filter { it.sourceKey == sourceKey }
+            folders.values.filter { it.sourceKey == sourceKey && it.scanStatus != FolderScanStatus.DETACHED }
                 .sortedWith(compareBy({ it.lastCompleteCheckAt }, { it.folderFid }))
         override suspend fun rotationCursor(scope: SessionScope, sourceKey: String) = cursors[sourceKey] ?: 0L
 
@@ -72,10 +72,10 @@ class AccountScanCoordinatorTest {
 
         override suspend fun finishSourceScanBatch(
             scope: SessionScope, sourceKey: String, expectedConfigVersion: Long, scanBatchId: Long,
-            mode: ScanMode, rrCursor: Long, nowMs: Long
+            mode: ScanMode, rrCursor: Long, nowMs: Long, canPruneMissing: Boolean
         ): Boolean {
             if (!canScan(scope, sourceKey, expectedConfigVersion, scanBatchId, "", "")) return false
-            if (mode != ScanMode.QUICK) {
+            if (canPruneMissing && mode != ScanMode.QUICK) {
                 for (file in files.values.toList()) {
                     if (file.sourceKey == sourceKey && file.lastMissingBatchId == scanBatchId &&
                         file.missingCheckCount >= 2 && file.parentFolderFid !in excluded
@@ -92,7 +92,8 @@ class AccountScanCoordinatorTest {
 
         override suspend fun recordFolderScan(
             scope: SessionScope, sourceKey: String, expectedConfigVersion: Long, scanBatchId: Long,
-            folder: ScannedFolderEntity, completeFiles: List<MediaFileEntity>?, allowMissingConfirm: Boolean
+            folder: ScannedFolderEntity, completeFiles: List<MediaFileEntity>?, allowMissingConfirm: Boolean,
+            completeChildFolderFids: Set<String>?
         ): FolderWriteResult {
             val fid = folder.folderFid
             if (!canScan(scope, sourceKey, expectedConfigVersion, scanBatchId, fid, folder.parentFid)) {
@@ -102,6 +103,30 @@ class AccountScanCoordinatorTest {
             assertEquals(folder.scanStatus == FolderScanStatus.COMPLETE, completeFiles != null)
             val previous = folders[fid]?.lastCompleteCheckAt ?: 0L
             folders[fid] = if (completeFiles != null) folder else folder.copy(lastCompleteCheckAt = previous)
+            if (completeFiles != null && completeChildFolderFids != null) {
+                val vanished = folders.values.filter {
+                    it.sourceKey == sourceKey && it.parentFid == fid && it.folderFid !in completeChildFolderFids
+                }.map { it.folderFid }
+                val queue = ArrayDeque(vanished)
+                while (queue.isNotEmpty()) {
+                    val cur = queue.removeFirst()
+                    val row = folders[cur] ?: continue
+                    folders[cur] = row.copy(scanStatus = FolderScanStatus.DETACHED)
+                    folders.values.filter { it.sourceKey == sourceKey && it.parentFid == cur && it.scanStatus != FolderScanStatus.DETACHED }
+                        .forEach { queue.add(it.folderFid) }
+                }
+                for (childFid in completeChildFolderFids) {
+                    val existing = folders[childFid]
+                    if (existing != null && existing.sourceKey == sourceKey &&
+                        (existing.scanStatus == FolderScanStatus.DETACHED || existing.parentFid != fid)
+                    ) {
+                        folders[childFid] = existing.copy(
+                            parentFid = fid,
+                            scanStatus = if (existing.scanStatus == FolderScanStatus.DETACHED) FolderScanStatus.PENDING else existing.scanStatus
+                        )
+                    }
+                }
+            }
             confirmations += allowMissingConfirm
             if (completeFiles != null) {
                 for (file in completeFiles) {
@@ -526,5 +551,53 @@ class AccountScanCoordinatorTest {
         assertEquals(AccountScanState(), state)
         assertEquals(1, snapshots.size)
         assertEquals(1, store.finished.size)
+    }
+
+    @Test fun detachedTreeStopsBeingPolledAndCrossParentMoveReclaimsIt() = scenario {
+        drive.pages["root"] = page(dir("a"), dir("b"))
+        drive.pages["a"] = page(video("v"))
+        drive.pages["b"] = page()
+        scan()
+        // Folder 'a' leaves root -> marked DETACHED and never polled on subsequent ROUTINE scans.
+        drive.pages["root"] = page(dir("b"))
+        repeat(2) { scan() }
+        drive.calls.clear()
+        scan(ScanMode.ROUTINE)
+        assertFalse("detached folder should not be polled: ${drive.calls}", "a" in drive.calls)
+
+        // Folder 'a' reappears under 'b' -> reclaimed cleanly with its video intact.
+        drive.pages["b"] = page(dir("a"))
+        drive.calls.clear()
+        scan()
+        assertTrue("a" in drive.calls)
+        assertEquals("b", store.folders["a"]?.parentFid)
+        assertEquals(FolderScanStatus.COMPLETE, store.folders["a"]?.scanStatus)
+        assertTrue("v" in store.files)
+    }
+
+    @Test fun moveToFailedBranchDefersPruningUntilBranchRecovers() = scenario {
+        drive.pages["root"] = page(dir("a"), dir("b"))
+        drive.pages["a"] = page(video("v"))
+        drive.pages["b"] = page()
+        scan()
+        store.workFiles += "v"
+
+        // Move 'v' from 'a' to 'b', while 'b' fails with NETWORK for two consecutive deep scans.
+        drive.pages["a"] = page()
+        drive.listing = { fid, _ ->
+            if (fid == "b") throw CloudError(Issue.NETWORK)
+            drive.pages[fid] ?: page()
+        }
+        repeat(2) { scan() }
+        assertTrue("work_file link must survive while another branch failed", "v" in store.workFiles)
+        assertTrue("media_file must survive while another branch failed", "v" in store.files)
+
+        // Once 'b' recovers with 'v', ownership transfers cleanly and missingCount resets to 0.
+        drive.pages["b"] = page(video("v"))
+        drive.listing = { fid, _ -> drive.pages[fid] ?: page() }
+        scan()
+        assertEquals("b", store.files["v"]?.parentFolderFid)
+        assertEquals(0, store.files["v"]?.missingCheckCount)
+        assertTrue("v" in store.workFiles)
     }
 }
