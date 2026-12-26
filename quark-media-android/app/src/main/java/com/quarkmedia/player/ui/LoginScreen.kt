@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -147,16 +148,59 @@ fun LoginScreen(model: AppSessionViewModel) {
             verticalArrangement = Arrangement.Center
         ) {
             if (overlay) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = model::cancelLogin) { Text("返回") }
-                    Text((mode as? LoginMode.Reauth)?.let { "重新扫码 · ${it.expectedLabel}" } ?: "添加夸克账号")
+                Row(
+                    Modifier
+                        .widthIn(max = AdaptiveLayout.LoginWideMaxWidth)
+                        .fillMaxWidth()
+                        .padding(bottom = if (compact) 8.dp else 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = model::cancelLogin, modifier = Modifier.size(QuarkSpacing.MinTouchTarget)) {
+                        Icon(QuarkIcons.Back, contentDescription = "返回", tint = palette.ink)
+                    }
+                    Text(
+                        text = (mode as? LoginMode.Reauth)?.let { "重新验证 · ${it.expectedLabel}" } ?: "添加夸克账号",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = palette.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
             val mismatch = state as? LoginState.AccountMismatchConfirmation
             if (mismatch != null) {
-                Text("需要续期的是「${mismatch.expected}」，扫码识别为「${mismatch.actual}」。")
-                Button(onClick = model::confirmLogin) { Text("改为登录此账号") }
-                TextButton(onClick = model::refreshLogin) { Text("重新扫码") }
+                Surface(
+                    modifier = Modifier.widthIn(max = 440.dp).fillMaxWidth(),
+                    shape = RoundedCornerShape(QuarkSpacing.SheetRadius),
+                    color = palette.card,
+                    shadowElevation = 2.dp
+                ) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Text("扫码账号与待续期账号不一致", style = MaterialTheme.typography.titleLarge, color = palette.ink)
+                        Text(
+                            "需要续期的是「${mismatch.expected}」，但当前扫码识别为「${mismatch.actual}」。不会覆盖原账号数据，你可以选择直接切换登录此账号，或重新使用原账号扫码。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.sub
+                        )
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = model::refreshLogin,
+                                modifier = Modifier.weight(1f).heightIn(min = 46.dp)
+                            ) { Text("重新扫码") }
+                            Button(
+                                onClick = model::confirmLogin,
+                                modifier = Modifier.weight(1f).heightIn(min = 46.dp)
+                            ) { Text("改为登录此账号") }
+                        }
+                    }
+                }
             } else if (wide) {
                 Row(
                     Modifier.widthIn(max = AdaptiveLayout.LoginWideMaxWidth).fillMaxWidth(),

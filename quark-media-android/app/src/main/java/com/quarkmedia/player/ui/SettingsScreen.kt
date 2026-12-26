@@ -15,6 +15,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -93,8 +94,7 @@ private class SettingsForm(
 
 private enum class Confirmation(val title: String, val confirm: String, val description: String? = null) {
     Discard("放弃未保存的修改？", "放弃修改"),
-    ClearHistory("清除当前账号观看记录？", "清除记录", "仅清除当前账号在本机的观看记录，清除后无法恢复。"),
-    Logout("退出夸克账号？", "退出登录", "将清除本机的夸克登录信息，未保存的修改会丢失。网盘文件和已保存的个人 TMDB 令牌会保留。")
+    ClearHistory("清除当前账号观看记录？", "清除记录", "仅清除当前账号在本机的观看记录，清除后无法恢复。")
 }
 
 @Stable
@@ -116,6 +116,7 @@ fun SettingsScreen(
     leaveController: SettingsLeaveController? = null
 ) {
     val snapshot by model.activeSessionState.collectAsStateWithLifecycle()
+    val savedAccounts by model.savedAccounts.collectAsStateWithLifecycle()
     val session = snapshot.scope ?: return
     val drive = snapshot.verifiedDrive
     val hasCustom by model.secretVault.customTmdbTokenConfigured.collectAsStateWithLifecycle()
@@ -132,6 +133,8 @@ fun SettingsScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     var confirmation by remember(session) { mutableStateOf<Confirmation?>(null) }
     var sourceToDelete by remember(session) { mutableStateOf<MediaSourceEntity?>(null) }
+    var aliasTarget by remember(session) { mutableStateOf<SavedAccountEntity?>(null) }
+    var removeAccountTarget by remember(session) { mutableStateOf<SavedAccountEntity?>(null) }
     var pickerMode by remember(session) { mutableStateOf<FolderPickerMode?>(null) }
     var scannedFolders by remember(session) { mutableStateOf<List<ScannedFolderEntity>>(emptyList()) }
     var pendingLeave by remember(session) { mutableStateOf<(() -> Unit)?>(null) }
@@ -248,6 +251,32 @@ fun SettingsScreen(
                         .padding(horizontal = padding)
                         .padding(bottom = 30.dp)
                 ) {
+                    AccountsSection(
+                        busy = form.busy,
+                        snapshot = snapshot,
+                        accounts = savedAccounts,
+                        onSwitch = { account -> requestLeave { model.switchAccount(account.accountId) } },
+                        onReauthCurrent = { requestLeave(model::requestReauth) },
+                        onRetryVerify = model::retrySessionVerification,
+                        onEditAlias = { aliasTarget = it },
+                        onRequestRemove = { removeAccountTarget = it },
+                        onAddAccount = { requestLeave(model::addAccount) },
+                        onGuestLogout = {
+                            requestLeave {
+                                form.busy = true
+                                form.token = ""
+                                model.logout()
+                            }
+                        }
+                    )
+                    if (drive == null && session.persistent) {
+                        Note(
+                            "当前账号尚未完成网盘校验，暂时无法选择网盘目录或发起扫描。",
+                            warning = snapshot.authState == SessionAuthState.Expired ||
+                                snapshot.authState == SessionAuthState.IdentityMismatch
+                        )
+                    }
+
                     MediaSourcesSection(
                         persistent = session.persistent,
                         busy = form.busy,
@@ -340,10 +369,6 @@ fun SettingsScreen(
 
                     TokenSection(form, hasCustom, hasDefault)
                     HistorySection(form, confirm = { confirmation = it })
-                    if (drive == null) Text("账号尚未通过校验，暂时无法选择网盘目录或扫描")
-                    TextButton(onClick = { requestLeave(model::addAccount) }) { Text("添加夸克账号") }
-                    AccountChoices(model, requestLeave)
-                    LogoutSection(form, confirm = { confirmation = it })
                     Text(
                         "Kino · v${BuildConfig.VERSION_NAME}",
                         Modifier.fillMaxWidth().padding(top = 34.dp),
@@ -455,11 +480,6 @@ fun SettingsScreen(
                     when (action) {
                         Confirmation.Discard -> (proceed ?: onBack)()
                         Confirmation.ClearHistory -> tasks.launch { form.clearHistory() }
-                        Confirmation.Logout -> {
-                            form.busy = true
-                            form.token = ""
-                            model.logout()
-                        }
                     }
                 }) { Text(action.confirm, color = if (destructive) palette.alert else palette.brand) }
             },
@@ -469,6 +489,43 @@ fun SettingsScreen(
                     pendingLeave = null
                 }) {
                     Text(if (action == Confirmation.Discard) "继续编辑" else "取消")
+                }
+            }
+        )
+    }
+
+    aliasTarget?.let { target ->
+        AccountAliasDialog(
+            account = target,
+            onDismiss = { aliasTarget = null },
+            onSave = { nextAlias ->
+                aliasTarget = null
+                model.updateAccountAlias(target.accountId, nextAlias) { ok ->
+                    form.feedback = if (ok) "已更新账号备注" else "备注更新失败，请重试"
+                }
+            }
+        )
+    }
+
+    removeAccountTarget?.let { target ->
+        val isCurrent = target.accountId == snapshot.accountId
+        AccountRemoveDialog(
+            account = target,
+            isCurrent = isCurrent,
+            hasOtherAccounts = savedAccounts.size > 1,
+            onDismiss = { removeAccountTarget = null },
+            onConfirm = { clearLocalData ->
+                removeAccountTarget = null
+                if (isCurrent) {
+                    requestLeave {
+                        form.busy = true
+                        form.token = ""
+                        model.removeAccount(target.accountId, clearLocalData)
+                    }
+                } else {
+                    model.removeAccount(target.accountId, clearLocalData)
+                    form.feedback = if (clearLocalData) "已移除「${target.label}」并清空本机数据"
+                    else "已移除「${target.label}」"
                 }
             }
         )
@@ -943,18 +1000,185 @@ private fun HistorySection(form: SettingsForm, confirm: (Confirmation) -> Unit) 
 }
 
 @Composable
-private fun LogoutSection(form: SettingsForm, confirm: (Confirmation) -> Unit) {
+private fun AccountsSection(
+    busy: Boolean,
+    snapshot: ActiveSessionState,
+    accounts: List<SavedAccountEntity>,
+    onSwitch: (SavedAccountEntity) -> Unit,
+    onReauthCurrent: () -> Unit,
+    onRetryVerify: () -> Unit,
+    onEditAlias: (SavedAccountEntity) -> Unit,
+    onRequestRemove: (SavedAccountEntity) -> Unit,
+    onAddAccount: () -> Unit,
+    onGuestLogout: () -> Unit
+) {
     val palette = QuarkTheme.palette
-    SettingsGroup("账号") {
-        TextButton(
-            modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp),
-            colors = ButtonDefaults.textButtonColors(contentColor = palette.alert),
-            enabled = !form.busy,
-            onClick = { confirm(Confirmation.Logout) }
-        ) {
-            Icon(QuarkIcons.Exit, null, Modifier.size(20.dp))
-            Spacer(Modifier.width(9.dp))
-            Text("退出登录")
+    val currentAccount = accounts.firstOrNull { it.accountId == snapshot.accountId }
+    val atLimit = accounts.size >= MAX_SAVED_ACCOUNTS
+
+    SettingsGroup("夸克账号") {
+        if (snapshot.isGuest || snapshot.scope?.persistent != true) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                AccountAvatar(null, size = 38.dp)
+                Column(Modifier.weight(1f)) {
+                    Text("临时游客会话", style = MaterialTheme.typography.titleMedium, color = palette.ink)
+                    Text("仅浏览网盘首页，不会保存媒体库与观看进度", style = MaterialTheme.typography.bodySmall, color = palette.sub)
+                }
+            }
+            HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = palette.rule)
+            TextButton(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                enabled = !busy,
+                onClick = onGuestLogout
+            ) {
+                Icon(QuarkIcons.Exit, null, Modifier.size(18.dp), tint = palette.alert)
+                Spacer(Modifier.width(8.dp))
+                Text("退出游客会话", color = palette.alert)
+            }
+        } else {
+            accounts.forEachIndexed { index, account ->
+                if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = palette.rule)
+                val isCurrent = account.accountId == snapshot.accountId
+                val (statusLabel, isAlert) = accountStatusText(account, snapshot)
+                val showDot = isAlert && (
+                    account.sessionStatus == AccountSessionStatus.EXPIRED ||
+                        (isCurrent && (snapshot.authState == SessionAuthState.Expired ||
+                            snapshot.authState == SessionAuthState.IdentityMismatch))
+                    )
+                var menuOpen by remember(account.accountId) { mutableStateOf(false) }
+
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    AccountAvatar(account, size = 38.dp, showExpiredDot = showDot)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = account.label,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = palette.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            account.vipLabel?.let { AccountVipBadge(it) }
+                        }
+                        val subLine = buildString {
+                            if (account.alias.isNotBlank() && account.alias != account.displayName) {
+                                append(account.displayName)
+                                append(" · ")
+                            }
+                            append(statusLabel)
+                        }
+                        Text(
+                            text = subLine,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isAlert) palette.alert else palette.sub,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (isCurrent) {
+                            when (snapshot.authState) {
+                                SessionAuthState.Expired, SessionAuthState.IdentityMismatch ->
+                                    TextButton(
+                                        enabled = !busy,
+                                        onClick = onReauthCurrent,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                    ) { Text("重新扫码", color = palette.alert) }
+                                is SessionAuthState.TransientError ->
+                                    TextButton(
+                                        enabled = !busy,
+                                        onClick = onRetryVerify,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                    ) { Text("重试") }
+                                else -> Unit
+                            }
+                            TextButton(
+                                enabled = !busy,
+                                onClick = { onEditAlias(account) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) { Text("备注") }
+                        } else {
+                            TextButton(
+                                enabled = !busy,
+                                onClick = { onSwitch(account) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    if (account.sessionStatus == AccountSessionStatus.EXPIRED) "重新扫码" else "切换",
+                                    color = if (account.sessionStatus == AccountSessionStatus.EXPIRED) palette.alert else palette.brand
+                                )
+                            }
+                            KinoMenuBox(
+                                expanded = menuOpen,
+                                onDismissRequest = { menuOpen = false },
+                                menuContent = {
+                                    DropdownMenuItem(
+                                        text = { Text("修改备注") },
+                                        onClick = {
+                                            menuOpen = false
+                                            onEditAlias(account)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("移除账号", color = palette.alert) },
+                                        onClick = {
+                                            menuOpen = false
+                                            onRequestRemove(account)
+                                        }
+                                    )
+                                }
+                            ) {
+                                TextButton(
+                                    enabled = !busy,
+                                    onClick = { menuOpen = true },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) { Text("更多", color = palette.sub) }
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = palette.rule)
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    enabled = !busy && !atLimit,
+                    onClick = onAddAccount
+                ) {
+                    Text(
+                        if (atLimit) "已达上限（$MAX_SAVED_ACCOUNTS/$MAX_SAVED_ACCOUNTS）" else "+ 添加夸克账号",
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+                if (currentAccount != null) {
+                    VerticalDivider(Modifier.height(22.dp), thickness = 0.5.dp, color = palette.rule)
+                    TextButton(
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        enabled = !busy,
+                        onClick = { onRequestRemove(currentAccount) }
+                    ) {
+                        Icon(QuarkIcons.Exit, null, Modifier.size(18.dp), tint = palette.alert)
+                        Spacer(Modifier.width(6.dp))
+                        Text("退出当前账号", color = palette.alert)
+                    }
+                }
+            }
         }
     }
+    Note("本机最多可保存 $MAX_SAVED_ACCOUNTS 个夸克账号，各自媒体源、海报墙与观看进度完全独立隔离。")
 }

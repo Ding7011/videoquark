@@ -176,6 +176,12 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
     fun removeAccount(accountId: String, clearLocalData: Boolean = false) {
         sessions.removeAccount(accountId, clearLocalData)
     }
+    fun updateAccountAlias(accountId: String, alias: String, onDone: (Boolean) -> Unit = {}) {
+        tasks.launch {
+            val ok = withContext(Dispatchers.IO) { accountStore.updateAccountAlias(accountId, alias) }
+            onDone(ok)
+        }
+    }
     fun reportSessionExpired(scope: SessionScope) { sessions.reportSessionExpired(scope) }
     fun requestReauth() { sessions.requestReauth() }
     fun addAccount() { sessions.addAccount() }
@@ -587,22 +593,17 @@ internal fun AccountChoices(model: AppSessionViewModel, beforeSwitch: (() -> Uni
     val others = rows.filter { it.accountId != active.accountId }
     if (others.isEmpty()) return
     var expanded by remember(active.scope) { mutableStateOf(false) }
-    TextButton(onClick = { expanded = true }) { Text("切换账号") }
-    if (expanded) AlertDialog(
-        onDismissRequest = { expanded = false },
-        title = { Text("切换账号") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                others.forEach { row ->
-                    TextButton(onClick = {
-                        expanded = false
-                        beforeSwitch { model.switchAccount(row.accountId) }
-                    }) { Text(row.label + if (row.sessionStatus == AccountSessionStatus.EXPIRED) " · 重新扫码" else "") }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = { expanded = false }) { Text("取消") } }
-    )
+    AccountSwitcherMenu(
+        model = model,
+        expanded = expanded,
+        onDismiss = { expanded = false },
+        beforeAction = beforeSwitch
+    ) {
+        TextButton(
+            onClick = { expanded = true },
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+        ) { Text("切换账号") }
+    }
 }
 
 @UnstableApi
@@ -612,27 +613,7 @@ internal fun SessionNotice(
     session: ActiveSessionState,
     reauth: () -> Unit = model::requestReauth
 ) {
-    val auth = session.authState
-    val text = when (auth) {
-        SessionAuthState.Verified -> return
-        SessionAuthState.Verifying -> "正在校验账号，可浏览本地缓存"
-        SessionAuthState.IdentityMismatch -> "账号身份不符，已暂停网盘访问"
-        SessionAuthState.Expired -> session.credentialWarning ?: Issue.SESSION.message
-        is SessionAuthState.TransientError -> auth.issue.message
-    }
-    Column {
-        Text(text, color = QuarkTheme.palette.sub)
-        Row {
-            when (auth) {
-                is SessionAuthState.TransientError ->
-                    TextButton(onClick = model::retrySessionVerification) { Text("重试校验") }
-                SessionAuthState.Expired, SessionAuthState.IdentityMismatch ->
-                    TextButton(onClick = reauth) { Text("重新扫码") }
-                else -> Unit
-            }
-            AccountChoices(model)
-        }
-    }
+    SessionNoticeBanner(model, session, reauth)
 }
 
 @Composable
