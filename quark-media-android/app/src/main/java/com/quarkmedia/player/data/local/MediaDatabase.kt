@@ -618,6 +618,9 @@ interface WorkFileDao {
     @Upsert
     suspend fun upsertLinks(links: List<WorkFileEntity>)
 
+    @Query("SELECT * FROM work_files WHERE accountId = :id AND workId = :workId ORDER BY sortOrder, fileFid")
+    suspend fun listLinksForWork(id: String, workId: String): List<WorkFileEntity>
+
     @Query("""
         SELECT m.*, w.role, w.sortOrder, w.episodeGroupKey FROM work_files w
         JOIN media_files m ON m.accountId = w.accountId AND m.fileFid = w.fileFid

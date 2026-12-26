@@ -7,6 +7,7 @@ import com.quarkmedia.player.data.local.MediaType
 import com.quarkmedia.player.data.local.SessionScope
 import com.quarkmedia.player.data.local.WorkFileRole
 import com.quarkmedia.player.data.local.WorkMediaFile
+import com.quarkmedia.player.data.tmdb.TmdbCatalog
 import com.quarkmedia.player.data.tmdb.TmdbDetail
 import com.quarkmedia.player.domain.CloudError
 import com.quarkmedia.player.domain.Entry
@@ -197,25 +198,61 @@ class DetailViewModel(
     private suspend fun loadMetadata() {
         val cached = if (linkedRoute) optional { store.getWork(scope, route.workId) } else null
         if (!store.isCurrent(scope) || linkedRoute && cached == null) return
+        val effectiveType = cached?.mediaType ?: mediaType
+        val cachedGenres = cached?.let {
+            TmdbCatalog.genreNames(effectiveType, TmdbCatalog.parseGenreIds(it.genreIds)).take(3)
+        }.orEmpty()
         if (cached != null && optional { store.listMediaSources(scope) }.orEmpty().none {
                 it.sourceKey == cached.sourceKey && it.enabled && it.onlineMetadataEnabled
             }) {
-            info.value = TmdbDetail(cached.title, cached.overview, cached.rating, cached.year, null, emptyList(), emptyList())
+            info.value = TmdbDetail(cached.title, cached.overview, cached.rating, cached.year, null, cachedGenres, emptyList())
             return
         }
         if (cached != null) {
             info.value = TmdbDetail(info.value.title, cached.overview, cached.rating, cached.year,
-                cached.posterUrl ?: route.posterUrl, emptyList(), emptyList())
+                cached.posterUrl ?: route.posterUrl, cachedGenres, emptyList())
         }
-        val id = route.tmdbId?.takeIf { it.isNotBlank() } ?: cached?.tmdbId?.takeIf { it.isNotBlank() } ?: return
-        val season = (route as? AppRoute.TvDetail)?.seasonNumber ?: 1
-        val detail = optional { sessionModel.tmdbClient.fetchDetail(mediaType, id, season) } ?: return
+        val id = cached?.tmdbId?.takeIf { it.isNotBlank() } ?: route.tmdbId?.takeIf { it.isNotBlank() } ?: return
+        val season = cached?.seasonNumber ?: (route as? AppRoute.TvDetail)?.seasonNumber ?: 1
+        val detail = optional { sessionModel.tmdbClient.fetchDetail(effectiveType, id, season) } ?: return
         if (!store.isCurrent(scope)) return
         val previous = info.value
         info.value = TmdbDetail(
             previous.title, detail.overview ?: previous.overview, detail.rating ?: previous.rating,
-            detail.year ?: previous.year, detail.posterUrl ?: previous.posterUrl, detail.genres, detail.cast
+            detail.year ?: previous.year, detail.posterUrl ?: previous.posterUrl,
+            detail.genres.ifEmpty { previous.genres }, detail.cast
         )
+    }
+
+    fun pinWorkMediaType(targetMediaType: String, onDone: (Boolean) -> Unit = {}) {
+        if (!active || !linkedRoute) {
+            onDone(false)
+            return
+        }
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                optional { store.pinWorkMediaType(scope, route.workId, targetMediaType) } == true
+            }
+            if (ok) sessionModel.requestMetadataEnrich()
+            onDone(ok)
+        }
+    }
+
+    fun reidentifyWork(onDone: (Boolean) -> Unit = {}) {
+        if (!active || !linkedRoute) {
+            onDone(false)
+            return
+        }
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                optional { store.resetWorkForReidentify(scope, route.workId) } == true
+            }
+            if (ok) {
+                info.value = TmdbDetail(info.value.title, null, null, null, null, emptyList(), emptyList())
+                sessionModel.requestMetadataEnrich()
+            }
+            onDone(ok)
+        }
     }
 
     private suspend fun <T> optional(block: suspend () -> T): T? = try {

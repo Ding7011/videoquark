@@ -3,6 +3,8 @@ package com.quarkmedia.player.data.local
 import androidx.room.Embedded
 import androidx.room.withTransaction
 import com.quarkmedia.player.data.ScanMode
+import com.quarkmedia.player.data.tmdb.TmdbCatalog
+import com.quarkmedia.player.data.tmdb.TmdbMatch
 import com.quarkmedia.player.domain.AccountKey
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -567,6 +569,217 @@ class AccountStore(private val db: MediaDatabase) {
                 tmdbMatched = item.tmdbMatched, tmdbCheckedAt = item.tmdbCheckedAt, tmdbStatus = status)))
             true
         }
+
+    suspend fun updateWorkTmdbResult(
+        scope: SessionScope,
+        workId: String,
+        expectedConfigVersion: Long,
+        expectedSourceNameHash: String,
+        match: TmdbMatch?,
+        checkedAt: Long,
+        allowReclassify: Boolean
+    ): Boolean = write(scope, false) { id ->
+        val dao = db.libraryDao()
+        val row = dao.getWork(id, workId) ?: return@write false
+        val source = db.mediaSourceDao().get(id, row.sourceKey) ?: return@write false
+        if (!source.enabled || !source.onlineMetadataEnabled || source.configVersion != expectedConfigVersion ||
+            row.sourceNameHash != expectedSourceNameHash
+        ) return@write false
+
+        if (match == null) {
+            if (row.tmdbMatched) return@write false
+            dao.upsertAll(listOf(row.copy(
+                tmdbMatched = false,
+                tmdbCheckedAt = checkedAt,
+                tmdbStatus = TmdbMatchStatus.NO_MATCH
+            )))
+            return@write true
+        }
+
+        val reclassify = allowReclassify &&
+            MediaType.isValid(match.mediaType) &&
+            match.mediaType != row.mediaType &&
+            row.userPinnedMediaType == null &&
+            !row.groupingLocked &&
+            row.classificationSource != ClassificationSource.MANUAL &&
+            source.modeHint == SourceModeHint.AUTO
+        val nextMediaType = if (reclassify) match.mediaType else row.mediaType
+        val nextEpisodeCount = if (reclassify) {
+            syncWorkFileRolesForMediaType(id, row, nextMediaType)
+        } else {
+            row.actualEpisodeCount
+        }
+        val nextClassification = if (reclassify) ClassificationSource.TMDB else row.classificationSource
+        val nextSeason = if (nextMediaType == MediaType.TV) match.seasonNumber.coerceAtLeast(1) else 1
+        val encodedGenres = TmdbCatalog.encodeGenreIds(match.genreIds).ifEmpty {
+            if (row.tmdbId == match.tmdbId) row.genreIds else ""
+        }
+        val encodedRegions = TmdbCatalog.encodeRegionCodes(match.regionCodes).ifEmpty {
+            if (row.tmdbId == match.tmdbId) row.regionCodes else ""
+        }
+        val metaComplete = encodedGenres.isNotEmpty() && encodedRegions.isNotEmpty()
+        val nextTmdbStatus = if (match.posterUrl.isNullOrBlank()) {
+            TmdbMatchStatus.MATCHED_NO_POSTER
+        } else {
+            TmdbMatchStatus.MATCHED
+        }
+        dao.upsertAll(listOf(row.copy(
+            mediaType = nextMediaType,
+            actualEpisodeCount = nextEpisodeCount,
+            tmdbId = match.tmdbId,
+            seasonNumber = nextSeason,
+            posterUrl = match.posterUrl,
+            year = match.year ?: row.year,
+            rating = match.rating,
+            overview = match.overview,
+            tmdbMatched = true,
+            tmdbCheckedAt = checkedAt,
+            genreIds = encodedGenres,
+            regionCodes = encodedRegions,
+            tmdbStatus = nextTmdbStatus,
+            metaEnrichStatus = if (metaComplete) MetaEnrichStatus.COMPLETE else MetaEnrichStatus.PENDING,
+            metaCheckedAt = if (metaComplete) checkedAt else 0L,
+            classificationSource = nextClassification
+        )))
+        true
+    }
+
+    suspend fun updateWorkMetaBackfill(
+        scope: SessionScope,
+        workId: String,
+        expectedConfigVersion: Long,
+        expectedTmdbId: String,
+        genreIds: List<Int>,
+        regionCodes: List<String>,
+        posterUrl: String?,
+        year: String?,
+        rating: String?,
+        overview: String?,
+        status: String,
+        checkedAt: Long
+    ): Boolean = write(scope, false) { id ->
+        val dao = db.libraryDao()
+        val row = dao.getWork(id, workId) ?: return@write false
+        val source = db.mediaSourceDao().get(id, row.sourceKey) ?: return@write false
+        if (!source.enabled || !source.onlineMetadataEnabled || source.configVersion != expectedConfigVersion ||
+            !row.tmdbMatched || row.tmdbId != expectedTmdbId
+        ) return@write false
+
+        val encodedGenres = TmdbCatalog.encodeGenreIds(genreIds).ifEmpty { row.genreIds }
+        val encodedRegions = TmdbCatalog.encodeRegionCodes(regionCodes).ifEmpty { row.regionCodes }
+        val nextPoster = row.posterUrl?.takeIf { it.isNotBlank() } ?: posterUrl
+        val nextTmdbStatus = if (row.tmdbStatus == TmdbMatchStatus.MATCHED_NO_POSTER && !nextPoster.isNullOrBlank()) {
+            TmdbMatchStatus.MATCHED
+        } else {
+            row.tmdbStatus
+        }
+        dao.upsertAll(listOf(row.copy(
+            posterUrl = nextPoster,
+            year = row.year?.takeIf { it.isNotBlank() } ?: year,
+            rating = row.rating?.takeIf { it.isNotBlank() } ?: rating,
+            overview = row.overview?.takeIf { it.isNotBlank() } ?: overview,
+            genreIds = encodedGenres,
+            regionCodes = encodedRegions,
+            tmdbStatus = nextTmdbStatus,
+            metaEnrichStatus = status,
+            metaCheckedAt = checkedAt
+        )))
+        true
+    }
+
+    suspend fun pinWorkMediaType(scope: SessionScope, workId: String, targetMediaType: String): Boolean =
+        write(scope, false) { id ->
+            if (!MediaType.isValid(targetMediaType)) return@write false
+            val dao = db.libraryDao()
+            val row = dao.getWork(id, workId) ?: return@write false
+            if (row.mediaType == targetMediaType && row.userPinnedMediaType == targetMediaType &&
+                row.classificationSource == ClassificationSource.MANUAL && row.groupingLocked
+            ) return@write true
+
+            val typeChanged = row.mediaType != targetMediaType
+            val nextEpisodeCount = if (typeChanged) {
+                syncWorkFileRolesForMediaType(id, row, targetMediaType)
+            } else {
+                row.actualEpisodeCount
+            }
+            val updated = if (typeChanged) {
+                row.copy(
+                    mediaType = targetMediaType,
+                    actualEpisodeCount = nextEpisodeCount,
+                    tmdbId = null,
+                    seasonNumber = if (targetMediaType == MediaType.TV) row.seasonNumber.coerceAtLeast(1) else 1,
+                    posterUrl = null,
+                    rating = null,
+                    overview = null,
+                    tmdbMatched = false,
+                    tmdbCheckedAt = 0L,
+                    genreIds = "",
+                    regionCodes = "",
+                    tmdbStatus = TmdbMatchStatus.PENDING,
+                    metaEnrichStatus = MetaEnrichStatus.PENDING,
+                    metaCheckedAt = 0L,
+                    classificationSource = ClassificationSource.MANUAL,
+                    userPinnedMediaType = targetMediaType,
+                    groupingLocked = true
+                )
+            } else {
+                row.copy(
+                    classificationSource = ClassificationSource.MANUAL,
+                    userPinnedMediaType = targetMediaType,
+                    groupingLocked = true
+                )
+            }
+            dao.upsertAll(listOf(updated))
+            true
+        }
+
+    suspend fun resetWorkForReidentify(scope: SessionScope, workId: String): Boolean =
+        write(scope, false) { id ->
+            val dao = db.libraryDao()
+            val row = dao.getWork(id, workId) ?: return@write false
+            val nextClassification = if (row.classificationSource == ClassificationSource.TMDB) {
+                ClassificationSource.AUTO_RULE
+            } else {
+                row.classificationSource
+            }
+            dao.upsertAll(listOf(row.copy(
+                tmdbId = null,
+                posterUrl = null,
+                rating = null,
+                overview = null,
+                tmdbMatched = false,
+                tmdbCheckedAt = 0L,
+                genreIds = "",
+                regionCodes = "",
+                tmdbStatus = TmdbMatchStatus.PENDING,
+                metaEnrichStatus = MetaEnrichStatus.PENDING,
+                metaCheckedAt = 0L,
+                classificationSource = nextClassification
+            )))
+            true
+        }
+
+    private suspend fun syncWorkFileRolesForMediaType(
+        id: String,
+        row: LibraryItemEntity,
+        targetMediaType: String
+    ): Int? {
+        val dao = db.workFileDao()
+        val links = dao.listLinksForWork(id, row.workId)
+        val main = links.filter { it.role != WorkFileRole.EXTRA }
+        if (main.isEmpty()) {
+            return if (targetMediaType == MediaType.TV) row.actualEpisodeCount else null
+        }
+        return if (targetMediaType == MediaType.TV) {
+            val updated = main.map { it.copy(role = WorkFileRole.EPISODE) }
+            dao.upsertLinks(updated)
+            updated.map { it.episodeGroupKey.ifEmpty { "file:${it.fileFid}" } }.distinct().size
+        } else {
+            val role = if (main.size > 1) WorkFileRole.VERSION else WorkFileRole.FEATURE
+            dao.upsertLinks(main.map { it.copy(role = role, episodeGroupKey = "") })
+            null
+        }
+    }
 
     fun observeHomeResume(scope: SessionScope, mediaType: String): Flow<ResolvedResume?> =
         observe<ResolvedResume?>(scope, null) {

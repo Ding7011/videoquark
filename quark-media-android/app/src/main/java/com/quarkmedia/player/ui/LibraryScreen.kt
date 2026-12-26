@@ -157,8 +157,11 @@ fun LibraryScreen(
                     val recent = state.recent
                     val progress = state.progress
                     if (keyword.isBlank() && recent != null && progress != null) {
+                        val allowRemote = recent.sourceKey !in state.localOnlySourceKeys
                         item(key = RESUME_KEY, span = { GridItemSpan(maxLineSpan) }) {
-                            ContinueWatching(recent, progress, wide = wideContent) { openDetail(recent.detail(progress.fileFid)) }
+                            ContinueWatching(recent, progress, wide = wideContent, allowRemotePoster = allowRemote) {
+                                openDetail(recent.detail(progress.fileFid))
+                            }
                         }
                     }
                     when {
@@ -173,7 +176,9 @@ fun LibraryScreen(
                                 }
                             }
                             items(state.items, key = { it.workId }) { item ->
-                                LibraryCard(item) { openDetail(item.detail()) }
+                                LibraryCard(item, allowRemotePoster = item.sourceKey !in state.localOnlySourceKeys) {
+                                    openDetail(item.detail())
+                                }
                             }
                         }
                         state.searching || (state.loading && !state.hasCache) ->
@@ -382,9 +387,11 @@ internal fun LibraryItemEntity.detail(resumeFid: String? = null): AppRoute.Detai
 }
 
 @Composable
-private fun Poster(item: LibraryItemEntity, modifier: Modifier) {
+private fun Poster(item: LibraryItemEntity, modifier: Modifier, allowRemotePoster: Boolean = true) {
     val fallback = painterResource(FallbackPosters.forFid(item.workId))
-    val imageModel = remember(item.posterUrl) { TmdbNameParser.resolveImageUrl(item.posterUrl) }
+    val imageModel = remember(item.posterUrl, allowRemotePoster) {
+        if (allowRemotePoster) TmdbNameParser.resolveImageUrl(item.posterUrl) else null
+    }
     AsyncImage(
         model = imageModel,
         contentDescription = null,
@@ -402,6 +409,7 @@ private fun ContinueWatching(
     item: LibraryItemEntity,
     progress: WatchProgressEntity,
     wide: Boolean,
+    allowRemotePoster: Boolean = true,
     open: () -> Unit
 ) {
     val palette = QuarkTheme.palette
@@ -417,7 +425,7 @@ private fun ContinueWatching(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(if (wide) 16.dp else 14.dp)
         ) {
-            Poster(item, Modifier.width(if (wide) 68.dp else 54.dp))
+            Poster(item, Modifier.width(if (wide) 68.dp else 54.dp), allowRemotePoster = allowRemotePoster)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 LibraryTitle(item)
                 val duration = progress.durationMs
@@ -481,10 +489,10 @@ private fun LibraryItemEntity.subtitle(): String {
 }
 
 @Composable
-private fun LibraryCard(item: LibraryItemEntity, open: () -> Unit) {
+private fun LibraryCard(item: LibraryItemEntity, allowRemotePoster: Boolean = true, open: () -> Unit) {
     Column(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "查看详情", onClick = open)) {
         Box {
-            Poster(item, Modifier.fillMaxWidth())
+            Poster(item, Modifier.fillMaxWidth(), allowRemotePoster = allowRemotePoster)
             val tv = item.mediaType == MediaType.TV
             val badge = if (tv) item.actualEpisodeCount?.takeIf { it > 0 }?.let { "$it 集" }
                 else item.rating?.takeIf { it.isNotBlank() }

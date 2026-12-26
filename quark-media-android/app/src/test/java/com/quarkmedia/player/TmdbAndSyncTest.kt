@@ -3,13 +3,31 @@ package com.quarkmedia.player
 import com.quarkmedia.player.data.LibrarySyncManager
 import com.quarkmedia.player.data.LibrarySyncStore
 import com.quarkmedia.player.data.SyncOutcome
+import com.quarkmedia.player.data.WorkEnricher
+import com.quarkmedia.player.data.WorkEnrichmentStore
 import com.quarkmedia.player.data.local.AccountPrefEntity
+import com.quarkmedia.player.data.local.ClassificationSource
 import com.quarkmedia.player.data.local.LibraryItemEntity
+import com.quarkmedia.player.data.local.MediaSourceEntity
+import com.quarkmedia.player.data.local.MediaType
 import com.quarkmedia.player.data.local.MediaType.MOVIE
 import com.quarkmedia.player.data.local.MediaType.TV
+import com.quarkmedia.player.data.local.MetaEnrichStatus
+import com.quarkmedia.player.data.local.ProgressResolver
 import com.quarkmedia.player.data.local.SessionScope
+import com.quarkmedia.player.data.local.SourceModeHint
+import com.quarkmedia.player.data.local.TmdbMatchStatus
+import com.quarkmedia.player.data.local.WatchProgressEntity
+import com.quarkmedia.player.data.local.WorkFileEntity
+import com.quarkmedia.player.data.local.WorkFileRole
 import com.quarkmedia.player.data.tmdb.*
 import com.quarkmedia.player.domain.*
+import com.quarkmedia.player.player.MediaStreamRefresher
+import com.quarkmedia.player.player.PlaybackCoordinator
+import com.quarkmedia.player.player.PlaybackEngine
+import com.quarkmedia.player.player.PlaybackOperationToken
+import com.quarkmedia.player.player.PlaybackStatus
+import com.quarkmedia.player.player.ProgressStorage
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -566,6 +584,422 @@ class TmdbAndSyncTest {
             assertEquals(0, pending.await().matched)
             assertEquals(0, store.metadataWrites)
             assertEquals(0L, store["a"].tmdbCheckedAt)
+        }
+    }
+
+    @Test fun tmdbCatalogMapsGenresRegionsAndFiltersPersonalPaths() {
+        assertEquals("科幻", TmdbCatalog.genreName(MOVIE, 878))
+        assertEquals("科幻奇幻", TmdbCatalog.genreName(TV, 10765))
+        assertEquals(listOf("动作", "科幻"), TmdbCatalog.genreNames(MOVIE, listOf(28, 878, 28, 99999)))
+        assertEquals("中国大陆", TmdbCatalog.regionName("cn"))
+        assertEquals("日本", TmdbCatalog.regionName("JP"))
+        assertEquals("ZZ", TmdbCatalog.regionName("zz"))
+        assertEquals("28,878", TmdbCatalog.encodeGenreIds(listOf(28, -1, 0, 878, 28)))
+        assertEquals(listOf(28, 878), TmdbCatalog.parseGenreIds("28, 878, bad, 0"))
+        assertEquals("CN,US", TmdbCatalog.encodeRegionCodes(listOf("cn", "US", "bad", "CN")))
+        assertEquals(listOf("CN", "US"), TmdbCatalog.parseRegionCodes("cn, us, 123"))
+
+        assertTrue(TmdbPrivacyFilter.isBlockedPersonalPath("/手机相册/2025", "旅行.mp4"))
+        assertTrue(TmdbPrivacyFilter.isBlockedPersonalPath("/工作文档/会议", "demo.mp4"))
+        assertTrue(TmdbPrivacyFilter.isBlockedPersonalPath("/DCIM/Camera", "clip.mp4"))
+        assertTrue(TmdbPrivacyFilter.isBlockedPersonalPath("/杂项", "IMG_20250401_123456.mp4"))
+        assertFalse(TmdbPrivacyFilter.isBlockedPersonalPath("/影视/番剧", "工作细胞.mkv"))
+        assertFalse(TmdbPrivacyFilter.isBlockedPersonalPath("/电影/科幻", "星际穿越.2014.4K.mkv"))
+    }
+
+    @Test fun multiSearchFiltersPersonAndReclassifiesOnlyOnHighConfidence() = runTest {
+        val paths = mutableListOf<String>()
+        val multiClient = client { req ->
+            paths.add(req.url.encodedPath)
+            when (req.url.encodedPath) {
+                "/3/search/multi" -> when (req.url.queryParameter("query")) {
+                    "狂飙" -> TmdbResponse(
+                        200,
+                        """{"results":[
+                            {"media_type":"person","id":9,"name":"狂飙演员"},
+                            {"media_type":"tv","id":208771,"name":"狂飙","original_name":"狂飙",
+                             "first_air_date":"2023-01-14","vote_average":8.5,"vote_count":180,
+                             "poster_path":"/kb.jpg","overview":"主简介","genre_ids":[80,18],"origin_country":["CN"]}
+                        ]}"""
+                    )
+                    "沙丘" -> TmdbResponse(
+                        200,
+                        """{"results":[
+                            {"media_type":"tv","id":301,"name":"沙丘","first_air_date":"2000-12-03",
+                             "vote_average":7.0,"vote_count":120,"poster_path":"/dune_tv.jpg","genre_ids":[10765]},
+                            {"media_type":"movie","id":438631,"title":"沙丘","release_date":"2021-09-15",
+                             "vote_average":7.8,"vote_count":8000,"poster_path":"/dune_m.jpg","genre_ids":[878,12]}
+                        ]}"""
+                    )
+                    "模糊影片" -> TmdbResponse(
+                        200,
+                        """{"results":[
+                            {"media_type":"person","id":5,"name":"模糊影片"},
+                            {"media_type":"tv","id":999,"name":"完全无关的剧集","first_air_date":"2015-01-01",
+                             "vote_average":6.0,"vote_count":50,"poster_path":"/other.jpg","genre_ids":[18]}
+                        ]}"""
+                    )
+                    else -> empty
+                }
+                "/3/tv/208771/season/1" -> TmdbResponse(200, """{"poster_path":"/kb_s1.jpg","overview":"第一季简介"}""")
+                else -> error("unexpected path ${req.url.encodedPath}")
+            }
+        }
+
+        val reclassified = multiClient.matchMulti("狂飙 (2023)", MOVIE, allowReclassify = true) as TmdbLookupResult.Matched
+        assertEquals(TV, reclassified.match.mediaType)
+        assertEquals("208771", reclassified.match.tmdbId)
+        assertEquals(listOf(80, 18), reclassified.match.genreIds)
+        assertEquals(listOf("CN"), reclassified.match.regionCodes)
+        assertTrue(reclassified.match.posterUrl!!.endsWith("/kb_s1.jpg"))
+        assertTrue("/3/tv/208771/season/1" in paths)
+
+        // When allowReclassify = false, TV-only hit must not switch a MOVIE query.
+        assertSame(TmdbLookupResult.NoMatch, multiClient.matchMulti("狂飙 (2023)", MOVIE, allowReclassify = false))
+
+        // Ambiguous movie+tv with identical title preserves preferred local mediaType (MOVIE).
+        val preserved = multiClient.matchMulti("沙丘", MOVIE, allowReclassify = true) as TmdbLookupResult.Matched
+        assertEquals(MOVIE, preserved.match.mediaType)
+        assertEquals("438631", preserved.match.tmdbId)
+        assertEquals(listOf(878, 12), preserved.match.genreIds)
+
+        // Low-confidence unrelated TV result must NOT reclassify a MOVIE.
+        assertSame(TmdbLookupResult.NoMatch, multiClient.matchMulti("模糊影片", MOVIE, allowReclassify = true))
+    }
+
+    @Test fun fetchBasicMetadataExtractsGenresRegionsAndDistinguishesNotFound() = runTest {
+        val paths = mutableListOf<String>()
+        val metaClient = client { req ->
+            paths.add(req.url.encodedPath)
+            when (req.url.encodedPath) {
+                "/3/movie/157336" -> TmdbResponse(
+                    200,
+                    """{"id":157336,"title":"星际穿越","release_date":"2014-11-05","vote_average":8.43,
+                        "poster_path":"/interstellar.jpg","overview":"简介",
+                        "genres":[{"id":12,"name":"冒险"},{"id":18,"name":"剧情"},{"id":878,"name":"科幻"}],
+                        "production_countries":[{"iso_3166_1":"GB"},{"iso_3166_1":"US"}]}"""
+                )
+                "/3/tv/404" -> TmdbResponse(404)
+                "/3/tv/503" -> TmdbResponse(503)
+                else -> error("unexpected ${req.url.encodedPath}")
+            }
+        }
+
+        val loaded = metaClient.fetchBasicMetadata(MOVIE, "157336") as TmdbBackfillResult.Loaded
+        assertEquals(listOf(12, 18, 878), loaded.metadata.genreIds)
+        assertEquals(listOf("GB", "US"), loaded.metadata.regionCodes)
+        assertEquals("2014", loaded.metadata.year)
+        assertEquals("8.4", loaded.metadata.rating)
+        assertEquals(listOf("/3/movie/157336"), paths) // No /credits or /season calls
+
+        assertSame(TmdbBackfillResult.NotFound, metaClient.fetchBasicMetadata(TV, "404"))
+        assertSame(TmdbBackfillResult.TransientError, metaClient.fetchBasicMetadata(TV, "503"))
+        assertSame(TmdbBackfillResult.SkippedNoToken, client(null).fetchBasicMetadata(MOVIE, "157336"))
+    }
+
+    @Test fun workEnricherRespectsLocalOnlyModePrivacyPathsAndBackfillsOldItems() = runTest {
+        val localSource = MediaSourceEntity("account", "src:local", "root1", "本地", "本地",
+            modeHint = SourceModeHint.AUTO, enabled = true, onlineMetadataEnabled = false, configVersion = 1L)
+        val autoSource = MediaSourceEntity("account", "src:auto", "root2", "影视", "影视",
+            modeHint = SourceModeHint.AUTO, enabled = true, onlineMetadataEnabled = true, configVersion = 3L)
+
+        val localWork = workRow("w:local", "src:local", MOVIE, "流浪地球", recognitionName = "流浪地球")
+        val blankRecWork = workRow("w:blank", "src:auto", MOVIE, "01.mp4", recognitionName = "")
+        val personalWork = workRow("w:album", "src:auto", MOVIE, "旅行.mp4", recognitionName = "旅行", parentPath = "/手机相册/2025")
+        val autoReclassifyWork = workRow("w:kb", "src:auto", MOVIE, "狂飙 (2023).mp4", recognitionName = "狂飙 (2023)")
+        val pinnedWork = workRow("w:pin", "src:auto", MOVIE, "狂飙 (2023).mp4", recognitionName = "狂飙 (2023)",
+            userPinnedMediaType = MOVIE, classificationSource = ClassificationSource.MANUAL, groupingLocked = true)
+        val oldMatchedWork = workRow("w:old", "src:auto", MOVIE, "星际穿越.mkv", recognitionName = "星际穿越",
+            tmdbId = "157336", tmdbMatched = true, tmdbStatus = TmdbMatchStatus.MATCHED,
+            metaEnrichStatus = MetaEnrichStatus.PENDING, posterUrl = "https://image.tmdb.org/t/p/w500/old.jpg")
+
+        val store = WorkMemoryStore(
+            sources = listOf(localSource, autoSource),
+            works = listOf(localWork, blankRecWork, personalWork, autoReclassifyWork, pinnedWork, oldMatchedWork)
+        )
+        val calls = mutableListOf<String>()
+        val tmdb = client { req ->
+            calls.add("${req.url.encodedPath}?${req.url.queryParameter("query").orEmpty()}")
+            when (req.url.encodedPath) {
+                "/3/search/multi" -> TmdbResponse(
+                    200,
+                    """{"results":[{"media_type":"tv","id":208771,"name":"狂飙","first_air_date":"2023-01-14",
+                        "vote_average":8.5,"vote_count":200,"poster_path":"/kb.jpg","genre_ids":[80,18],"origin_country":["CN"]}]}"""
+                )
+                "/3/tv/208771/season/1" -> TmdbResponse(200, """{"poster_path":"/kb_s1.jpg"}""")
+                "/3/search/movie" -> TmdbResponse(
+                    200,
+                    """{"results":[{"id":555,"title":"狂飙电影","release_date":"2023-05-01","vote_average":7.2,
+                        "poster_path":"/kbm.jpg","genre_ids":[28]}]}"""
+                )
+                "/3/movie/157336" -> TmdbResponse(
+                    200,
+                    """{"id":157336,"genres":[{"id":878,"name":"科幻"}],"production_countries":[{"iso_3166_1":"US"}]}"""
+                )
+                "/3/movie/555" -> TmdbResponse(
+                    200,
+                    """{"id":555,"genres":[{"id":28,"name":"动作"}],"production_countries":[{"iso_3166_1":"CN"}]}"""
+                )
+                else -> empty
+            }
+        }
+
+        val enricher = WorkEnricher(store, tmdb) { 10_000L }
+
+        // Local-only source emits ZERO TMDB calls.
+        enricher.enrichSource(session, localSource, MOVIE)
+        assertTrue(calls.isEmpty())
+
+        // Auto source skips blank recognitionName & personal path, reclassifies unpinned work via /search/multi,
+        // keeps pinned work on /search/movie, and backfills old matched item via /movie/157336 without re-searching.
+        val summary = enricher.enrichSource(session, autoSource, MOVIE)
+        assertEquals(2, summary.matched)
+        assertEquals(1, summary.reclassified)
+        assertEquals(2, summary.backfilled)
+
+        assertEquals(TV, store["w:kb"].mediaType)
+        assertEquals(ClassificationSource.TMDB, store["w:kb"].classificationSource)
+        assertEquals("80,18", store["w:kb"].genreIds)
+        assertEquals("CN", store["w:kb"].regionCodes)
+        assertEquals(MetaEnrichStatus.COMPLETE, store["w:kb"].metaEnrichStatus)
+
+        assertEquals(MOVIE, store["w:pin"].mediaType)
+        assertEquals(MOVIE, store["w:pin"].userPinnedMediaType)
+        assertEquals("555", store["w:pin"].tmdbId)
+        assertEquals("28", store["w:pin"].genreIds)
+        assertEquals("CN", store["w:pin"].regionCodes)
+
+        assertEquals("878", store["w:old"].genreIds)
+        assertEquals("US", store["w:old"].regionCodes)
+        assertEquals(MetaEnrichStatus.COMPLETE, store["w:old"].metaEnrichStatus)
+        assertFalse(calls.any { it.startsWith("/3/search/") && it.contains("星际穿越") })
+        assertFalse(calls.any { it.contains("旅行") || it.contains("01") })
+
+        // Stale configVersion write is strictly rejected.
+        val staleSource = autoSource.copy(configVersion = 2L)
+        store.putWork(workRow("w:stale", "src:auto", MOVIE, "新片.mp4", recognitionName = "新片"))
+        assertEquals(0, enricher.enrichSource(session, staleSource, MOVIE).matched)
+    }
+
+    @Test fun midPlaybackReclassificationAlignsProgressAndRejectsStaleTimestamp() = runTest {
+        val activeScope = MutableStateFlow<SessionScope?>(session)
+        var currentWork = workRow("w:film1", "src:auto", MOVIE, "狂飙.mp4", recognitionName = "狂飙").copy(fid = "file1")
+        val workFile = WorkFileEntity("account", "w:film1", "file1", WorkFileRole.FEATURE)
+        val source = MediaSourceEntity("account", "src:auto", "root", "影视", "影视", enabled = true)
+        val records = mutableListOf<WatchProgressEntity>()
+        var clock = 1_000L
+
+        val storage = object : ProgressStorage {
+            override suspend fun load(scope: SessionScope, mediaType: String, containerFid: String, fileFid: String) =
+                ProgressResolver("account", listOf(currentWork), listOf(workFile), listOf(source))
+                    .resolveWorkResume(records, currentWork.workId)?.takeIf { it.fileFid == fileFid }
+
+            override suspend fun latestForContainer(scope: SessionScope, mediaType: String, containerFid: String) =
+                ProgressResolver("account", listOf(currentWork), listOf(workFile), listOf(source))
+                    .resolveWorkResume(records, currentWork.workId)
+
+            override suspend fun save(
+                scope: SessionScope, mediaType: String, containerFid: String, fileFid: String,
+                positionMs: Long, durationMs: Long, completed: Boolean, preferredQuality: String?, nowMs: Long
+            ): Boolean {
+                val latest = records.filter { it.fileFid == fileFid }.maxByOrNull { it.lastWatchedAt }
+                if (!ProgressResolver.shouldAcceptProgressWrite(latest, nowMs)) return false
+                // Align to the work's latest mediaType & containerFid just like AccountStore.saveProgressForFile.
+                val next = WatchProgressEntity("account", currentWork.mediaType, currentWork.fid, fileFid,
+                    positionMs, durationMs, completed, preferredQuality, nowMs)
+                records.removeAll {
+                    it.mediaType == next.mediaType && it.containerFid == next.containerFid && it.fileFid == next.fileFid
+                }
+                records.add(next)
+                return true
+            }
+        }
+
+        val engine = FakePlaybackEngine()
+        val drive = object : Drive {
+            override suspend fun list(folder: String, page: Int) = error("unused")
+            override suspend fun begin() = error("unused")
+            override suspend fun poll(code: LoginChallenge) = error("unused")
+            override suspend fun authorize(confirmed: Scan.Confirmed) = error("unused")
+            override suspend fun streams(entry: Entry) = listOf(Stream("1080p", "https://stream.example/1.m3u8"))
+            override fun close() {}
+        }
+        val coordinator = PlaybackCoordinator(backgroundScope, drive, engine, storage, activeScope, nowMs = { clock }, elapsedMs = { clock })
+
+        // Start playback while work is still classified as MOVIE.
+        coordinator.open(MOVIE, "file1", listOf(Entry("file1", "狂飙.mp4", false)), initialIndex = 0, allowAutoNext = false)
+        testScheduler.runCurrent()
+
+        engine.position = 120_000L
+        engine.duration = 2_400_000L
+        clock = 2_000L
+        coordinator.onPaused()
+        assertEquals(MOVIE, records.single().mediaType)
+
+        // Mid-playback reclassification switches the work to TV (manual pin or TMDB).
+        currentWork = currentWork.copy(
+            mediaType = TV,
+            userPinnedMediaType = TV,
+            classificationSource = ClassificationSource.MANUAL,
+            groupingLocked = true
+        )
+
+        // Next progress save writes under TV automatically.
+        engine.position = 2_400_000L
+        clock = 5_000L
+        coordinator.onEnded()
+        assertTrue(records.any { it.mediaType == TV && it.completed && it.lastWatchedAt == 5_000L })
+
+        // Stale out-of-order write from an earlier timestamp is rejected.
+        assertFalse(storage.save(session, MOVIE, "file1", "file1", 50_000L, 2_400_000L, false, "1080p", 3_000L))
+
+        // ProgressResolver shows NO ghost unfinished card on MOVIE or TV.
+        val resolver = ProgressResolver("account", listOf(currentWork), listOf(workFile), listOf(source))
+        assertNull(resolver.resolveHomeResume(records, MOVIE))
+        assertNull(resolver.resolveHomeResume(records, TV))
+        assertTrue(resolver.resolveWorkResume(records, currentWork.workId)!!.completed)
+    }
+
+    private fun workRow(
+        workId: String,
+        sourceKey: String,
+        mediaType: String,
+        rawName: String,
+        recognitionName: String,
+        parentPath: String = "/影视",
+        tmdbId: String? = null,
+        tmdbMatched: Boolean = false,
+        tmdbStatus: String = TmdbMatchStatus.PENDING,
+        metaEnrichStatus: String = MetaEnrichStatus.PENDING,
+        posterUrl: String? = null,
+        classificationSource: String = ClassificationSource.AUTO_RULE,
+        userPinnedMediaType: String? = null,
+        groupingLocked: Boolean = false
+    ) = LibraryItemEntity(
+        accountId = "account",
+        mediaType = mediaType,
+        dirFid = "root",
+        fid = workId,
+        title = recognitionName.ifBlank { rawName },
+        rawName = rawName,
+        folder = false,
+        fileType = 1,
+        sizeBytes = 1000L,
+        updatedAt = 100L,
+        syncBatchId = 1L,
+        tmdbId = tmdbId,
+        posterUrl = posterUrl,
+        tmdbMatched = tmdbMatched,
+        sourceNameHash = TmdbNameParser.sourceNameHash(recognitionName),
+        workId = workId,
+        sourceKey = sourceKey,
+        primaryFolderFid = "root",
+        parentPath = parentPath,
+        recognitionName = recognitionName,
+        tmdbStatus = tmdbStatus,
+        metaEnrichStatus = metaEnrichStatus,
+        classificationSource = classificationSource,
+        userPinnedMediaType = userPinnedMediaType,
+        groupingLocked = groupingLocked
+    )
+
+    private class FakePlaybackEngine : PlaybackEngine {
+        override val status = MutableStateFlow(PlaybackStatus())
+        var position = 0L
+        var duration = 0L
+        override fun currentPositionMs() = position
+        override fun durationMs() = duration
+        override fun isPlayWhenReady() = true
+        override fun start(
+            stream: Stream, requestedAt: Long, positionMs: Long, autoPlay: Boolean,
+            operation: PlaybackOperationToken, refresher: MediaStreamRefresher,
+            onRecovered: (List<Stream>, Int) -> Unit
+        ) {
+            position = positionMs
+            status.value = PlaybackStatus(firstFrameMs = 1L)
+        }
+        override fun foreground() {}
+        override fun background() {}
+        override fun stop() {}
+    }
+
+    private inner class WorkMemoryStore(
+        sources: List<MediaSourceEntity>,
+        works: List<LibraryItemEntity>
+    ) : WorkEnrichmentStore {
+        private val sourceMap = sources.associateBy { it.sourceKey }.toMutableMap()
+        private val workMap = works.associateBy { it.workId }.toMutableMap()
+
+        operator fun get(workId: String) = workMap.getValue(workId)
+        fun putWork(work: LibraryItemEntity) { workMap[work.workId] = work }
+
+        override fun isCurrent(scope: SessionScope) = scope.matches(session)
+
+        override suspend fun listActiveWorks(scope: SessionScope, mediaType: String) =
+            workMap.values.filter { it.mediaType == mediaType && sourceMap[it.sourceKey]?.enabled == true }
+
+        override suspend fun updateWorkTmdbResult(
+            scope: SessionScope, workId: String, expectedConfigVersion: Long, expectedSourceNameHash: String,
+            match: TmdbMatch?, checkedAt: Long, allowReclassify: Boolean
+        ): Boolean {
+            val row = workMap[workId] ?: return false
+            val source = sourceMap[row.sourceKey] ?: return false
+            if (!source.enabled || !source.onlineMetadataEnabled || source.configVersion != expectedConfigVersion ||
+                row.sourceNameHash != expectedSourceNameHash
+            ) return false
+            if (match == null) {
+                if (row.tmdbMatched) return false
+                workMap[workId] = row.copy(tmdbMatched = false, tmdbCheckedAt = checkedAt, tmdbStatus = TmdbMatchStatus.NO_MATCH)
+                return true
+            }
+            val reclassify = allowReclassify && MediaType.isValid(match.mediaType) && match.mediaType != row.mediaType &&
+                row.userPinnedMediaType == null && !row.groupingLocked &&
+                row.classificationSource != ClassificationSource.MANUAL &&
+                source.modeHint == SourceModeHint.AUTO
+            val genres = TmdbCatalog.encodeGenreIds(match.genreIds)
+            val regions = TmdbCatalog.encodeRegionCodes(match.regionCodes)
+            val metaDone = genres.isNotEmpty() && regions.isNotEmpty()
+            workMap[workId] = row.copy(
+                mediaType = if (reclassify) match.mediaType else row.mediaType,
+                classificationSource = if (reclassify) ClassificationSource.TMDB else row.classificationSource,
+                tmdbId = match.tmdbId,
+                seasonNumber = if ((if (reclassify) match.mediaType else row.mediaType) == TV) match.seasonNumber else 1,
+                posterUrl = match.posterUrl,
+                year = match.year ?: row.year,
+                rating = match.rating,
+                overview = match.overview,
+                tmdbMatched = true,
+                tmdbCheckedAt = checkedAt,
+                genreIds = genres,
+                regionCodes = regions,
+                tmdbStatus = if (match.posterUrl.isNullOrBlank()) TmdbMatchStatus.MATCHED_NO_POSTER else TmdbMatchStatus.MATCHED,
+                metaEnrichStatus = if (metaDone) MetaEnrichStatus.COMPLETE else MetaEnrichStatus.PENDING,
+                metaCheckedAt = if (metaDone) checkedAt else 0L
+            )
+            return true
+        }
+
+        override suspend fun updateWorkMetaBackfill(
+            scope: SessionScope, workId: String, expectedConfigVersion: Long, expectedTmdbId: String,
+            genreIds: List<Int>, regionCodes: List<String>, posterUrl: String?, year: String?, rating: String?,
+            overview: String?, status: String, checkedAt: Long
+        ): Boolean {
+            val row = workMap[workId] ?: return false
+            val source = sourceMap[row.sourceKey] ?: return false
+            if (!source.enabled || !source.onlineMetadataEnabled || source.configVersion != expectedConfigVersion ||
+                !row.tmdbMatched || row.tmdbId != expectedTmdbId
+            ) return false
+            workMap[workId] = row.copy(
+                genreIds = TmdbCatalog.encodeGenreIds(genreIds).ifEmpty { row.genreIds },
+                regionCodes = TmdbCatalog.encodeRegionCodes(regionCodes).ifEmpty { row.regionCodes },
+                posterUrl = row.posterUrl ?: posterUrl,
+                year = row.year ?: year,
+                rating = row.rating ?: rating,
+                overview = row.overview ?: overview,
+                metaEnrichStatus = status,
+                metaCheckedAt = checkedAt
+            )
+            return true
         }
     }
 

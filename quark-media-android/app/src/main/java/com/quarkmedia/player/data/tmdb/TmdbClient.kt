@@ -255,8 +255,27 @@ class TmdbMatch(
     val posterUrl: String?,
     val year: String?,
     val rating: String?,
-    val overview: String?
+    val overview: String?,
+    val mediaType: String = "",
+    val genreIds: List<Int> = emptyList(),
+    val regionCodes: List<String> = emptyList()
 )
+
+class TmdbBasicMetadata(
+    val genreIds: List<Int>,
+    val regionCodes: List<String>,
+    val posterUrl: String? = null,
+    val year: String? = null,
+    val rating: String? = null,
+    val overview: String? = null
+)
+
+sealed interface TmdbBackfillResult {
+    class Loaded(val metadata: TmdbBasicMetadata) : TmdbBackfillResult
+    data object NotFound : TmdbBackfillResult
+    data object SkippedNoToken : TmdbBackfillResult
+    data object TransientError : TmdbBackfillResult
+}
 
 sealed interface TmdbLookupResult {
     class Matched(val match: TmdbMatch) : TmdbLookupResult
@@ -370,9 +389,15 @@ class TmdbClient internal constructor(
         rateLimitedUntilMs.updateAndGet { maxOf(it, until) }
     }
 
-    internal suspend fun get(url: HttpUrl): JSONObject? = permits.withPermit {
+    private sealed interface HttpOutcome {
+        class Ok(val json: JSONObject) : HttpOutcome
+        data object NotFound : HttpOutcome
+        data object Failed : HttpOutcome
+    }
+
+    private suspend fun getOutcome(url: HttpUrl): HttpOutcome = permits.withPermit {
         withContext(context) {
-            val request = request(url) ?: return@withContext null
+            val request = request(url) ?: return@withContext HttpOutcome.Failed
             repeat(2) {
                 awaitRateLimit()
                 currentCoroutineContext().ensureActive()
@@ -381,20 +406,27 @@ class TmdbClient internal constructor(
                 } catch (_: Exception) {
                     currentCoroutineContext().ensureActive()
                     delayFn(1_000)
-                    return@withContext null
+                    return@withContext HttpOutcome.Failed
                 }
                 when (response.code) {
                     429 -> rateLimit(response.retryAfter)
-                    in 200..299 -> return@withContext JSONObject(response.body)
+                    in 200..299 -> return@withContext try {
+                        HttpOutcome.Ok(JSONObject(response.body))
+                    } catch (_: Exception) {
+                        HttpOutcome.Failed
+                    }
+                    404 -> return@withContext HttpOutcome.NotFound
                     else -> {
                         if (response.code == 408 || response.code in 500..599) delayFn(1_000)
-                        return@withContext null
+                        return@withContext HttpOutcome.Failed
                     }
                 }
             }
-            null
+            HttpOutcome.Failed
         }
     }
+
+    internal suspend fun get(url: HttpUrl): JSONObject? = (getOutcome(url) as? HttpOutcome.Ok)?.json
 
     private fun endpoint(path: String) = "https://$allowedApiHost/3/$path".toHttpUrl().newBuilder()
         .addQueryParameter("language", "zh-CN")
@@ -418,7 +450,7 @@ class TmdbClient internal constructor(
                 val id = hit.text("id")?.takeIf(ID::matches) ?: return TmdbLookupResult.TransientError
                 val number = if (tv) title.seasonNumber else 1
                 val season = if (tv) season(id, number) else null
-                return TmdbLookupResult.Matched(metadata(hit, id, number, season))
+                return TmdbLookupResult.Matched(metadata(hit, id, number, season, mediaType))
             }
             TmdbLookupResult.NoMatch
         } catch (_: NoToken) {
@@ -429,13 +461,116 @@ class TmdbClient internal constructor(
         }
     }
 
+    suspend fun matchMulti(
+        rawName: String,
+        preferredMediaType: String,
+        allowReclassify: Boolean = true
+    ): TmdbLookupResult {
+        if (!MediaType.isValid(preferredMediaType)) return TmdbLookupResult.TransientError
+        return try {
+            val parsed = TmdbNameParser.parseLibraryTitle(rawName)
+            val hasSeasonClue = parsed.seasonNumber > 1 || parsed.mainTitle != parsed.title ||
+                EPISODE_CLUE.containsMatchIn(rawName)
+            val rawCandidates = linkedSetOf<TmdbQuery>().apply {
+                addAll(TmdbNameParser.searchCandidates(parsed.mainTitle))
+                if (parsed.mainTitle != parsed.title) {
+                    addAll(TmdbNameParser.searchCandidates(parsed.title))
+                }
+            }.toList()
+            if (rawCandidates.isEmpty()) return TmdbLookupResult.NoMatch
+
+            val fallbackYear = rawCandidates.firstNotNullOfOrNull { it.year.takeIf(String::isNotEmpty) }
+            val mergedQueries = linkedMapOf<String, String>()
+            for (candidate in rawCandidates) {
+                val prev = mergedQueries[candidate.query]
+                if (prev == null || (prev.isEmpty() && candidate.year.isNotEmpty())) {
+                    mergedQueries[candidate.query] = candidate.year
+                }
+            }
+
+            for ((query, queryYear) in mergedQueries) {
+                val url = endpoint("search/multi")
+                    .addQueryParameter("query", query)
+                    .addQueryParameter("include_adult", "false")
+                    .addQueryParameter("page", "1")
+                val results = get(url.build())?.optJSONArray("results") ?: return TmdbLookupResult.TransientError
+                if (results.length() == 0) continue
+
+                val targetYear = queryYear.ifEmpty { fallbackYear.orEmpty() }.toIntOrNull()
+                val scored = mutableListOf<ScoredHit>()
+                var filteredRank = 0
+                for (i in 0 until results.length()) {
+                    val obj = results.optJSONObject(i) ?: continue
+                    val kind = obj.text("media_type") ?: continue
+                    // Always filter out people and unsupported media_type entries first.
+                    if (kind != MediaType.MOVIE && kind != MediaType.TV) continue
+                    val id = obj.text("id")?.takeIf(ID::matches) ?: continue
+                    scored.add(
+                        scoreMultiHit(
+                            hit = obj,
+                            id = id,
+                            mediaType = kind,
+                            query = query,
+                            targetYear = targetYear,
+                            hasSeasonClue = hasSeasonClue,
+                            preferredMediaType = preferredMediaType,
+                            filteredRank = filteredRank++
+                        )
+                    )
+                }
+                if (scored.isEmpty()) continue
+
+                val chosen = chooseMultiHit(scored, preferredMediaType, allowReclassify) ?: continue
+                val tv = chosen.mediaType == MediaType.TV
+                val number = if (tv) parsed.seasonNumber else 1
+                val season = if (tv) season(chosen.id, number) else null
+                return TmdbLookupResult.Matched(metadata(chosen.hit, chosen.id, number, season, chosen.mediaType))
+            }
+            TmdbLookupResult.NoMatch
+        } catch (_: NoToken) {
+            TmdbLookupResult.SkippedNoToken
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            TmdbLookupResult.TransientError
+        }
+    }
+
+    suspend fun fetchBasicMetadata(mediaType: String, tmdbId: String): TmdbBackfillResult {
+        if (!MediaType.isValid(mediaType) || !ID.matches(tmdbId)) return TmdbBackfillResult.TransientError
+        return try {
+            when (val outcome = getOutcome(endpoint("$mediaType/$tmdbId").build())) {
+                is HttpOutcome.Ok -> {
+                    val detail = outcome.json
+                    val match = metadata(detail, tmdbId, 1, null, mediaType)
+                    TmdbBackfillResult.Loaded(
+                        TmdbBasicMetadata(
+                            genreIds = match.genreIds,
+                            regionCodes = match.regionCodes,
+                            posterUrl = match.posterUrl,
+                            year = match.year,
+                            rating = match.rating,
+                            overview = match.overview
+                        )
+                    )
+                }
+                HttpOutcome.NotFound -> TmdbBackfillResult.NotFound
+                HttpOutcome.Failed -> TmdbBackfillResult.TransientError
+            }
+        } catch (_: NoToken) {
+            TmdbBackfillResult.SkippedNoToken
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            TmdbBackfillResult.TransientError
+        }
+    }
+
     suspend fun fetchDetail(mediaType: String, tmdbId: String, seasonNumber: Int = 1): TmdbDetail? {
         if (!MediaType.isValid(mediaType) || !ID.matches(tmdbId)) return null
         return try {
             val path = "$mediaType/$tmdbId"
             val detail = get(endpoint(path).build()) ?: return null
             val season = if (mediaType == MediaType.TV && seasonNumber > 0) season(tmdbId, seasonNumber) else null
-            val match = metadata(detail, tmdbId, seasonNumber, season)
+            val match = metadata(detail, tmdbId, seasonNumber, season, mediaType)
             val credits = get(endpoint("$path/credits").build())
             val cast = credits?.objects("cast")?.mapNotNull {
                 val name = it.text("name") ?: return@mapNotNull null
@@ -458,16 +593,147 @@ class TmdbClient internal constructor(
         null
     }
 
-    private fun metadata(hit: JSONObject, id: String, number: Int, season: JSONObject?): TmdbMatch {
+    private fun metadata(
+        hit: JSONObject,
+        id: String,
+        number: Int,
+        season: JSONObject?,
+        mediaType: String
+    ): TmdbMatch {
         val date = hit.text("release_date") ?: hit.text("first_air_date")
         val rating = hit.optDouble("vote_average").takeIf { it.isFinite() && it > 0 }
         return TmdbMatch(
-            id, number,
-            TmdbNameParser.imageUrl(season?.text("poster_path")) ?: TmdbNameParser.imageUrl(hit.text("poster_path")),
-            date?.take(4), rating?.let { String.format(Locale.ROOT, "%.1f", it) },
-            season?.text("overview") ?: hit.text("overview")
+            tmdbId = id,
+            seasonNumber = number,
+            posterUrl = TmdbNameParser.imageUrl(season?.text("poster_path")) ?: TmdbNameParser.imageUrl(hit.text("poster_path")),
+            year = date?.take(4),
+            rating = rating?.let { String.format(Locale.ROOT, "%.1f", it) },
+            overview = season?.text("overview") ?: hit.text("overview"),
+            mediaType = mediaType,
+            genreIds = extractGenreIds(hit),
+            regionCodes = extractRegionCodes(hit)
         )
     }
+
+    private fun extractGenreIds(obj: JSONObject): List<Int> {
+        val ids = linkedSetOf<Int>()
+        obj.optJSONArray("genre_ids")?.let { array ->
+            for (i in 0 until array.length()) {
+                val value = array.optInt(i, -1)
+                if (value > 0) ids.add(value)
+            }
+        }
+        obj.objects("genres").forEach { genre ->
+            val value = genre.optInt("id", -1)
+            if (value > 0) ids.add(value)
+        }
+        return ids.toList()
+    }
+
+    private fun extractRegionCodes(obj: JSONObject): List<String> {
+        val codes = linkedSetOf<String>()
+        obj.optJSONArray("origin_country")?.let { array ->
+            for (i in 0 until array.length()) {
+                val code = array.optString(i).trim().uppercase(Locale.ROOT)
+                if (ISO_REGION.matches(code)) codes.add(code)
+            }
+        }
+        obj.objects("production_countries").forEach { country ->
+            val code = country.text("iso_3166_1")?.uppercase(Locale.ROOT) ?: return@forEach
+            if (ISO_REGION.matches(code)) codes.add(code)
+        }
+        return codes.toList()
+    }
+
+    private class ScoredHit(
+        val hit: JSONObject,
+        val id: String,
+        val mediaType: String,
+        val filteredRank: Int,
+        val titleScore: Int,
+        val exactYearMatch: Boolean,
+        val yearConflict: Boolean,
+        val totalScore: Int
+    )
+
+    private fun scoreMultiHit(
+        hit: JSONObject,
+        id: String,
+        mediaType: String,
+        query: String,
+        targetYear: Int?,
+        hasSeasonClue: Boolean,
+        preferredMediaType: String,
+        filteredRank: Int
+    ): ScoredHit {
+        val normQuery = normalizeTitle(query)
+        val names = listOfNotNull(
+            hit.text("title"), hit.text("original_title"), hit.text("name"), hit.text("original_name")
+        ).map(::normalizeTitle).filter { it.isNotEmpty() }
+
+        val titleScore = names.maxOfOrNull { candidate ->
+            when {
+                normQuery.isEmpty() -> 0
+                candidate == normQuery -> 60
+                (candidate.contains(normQuery) || normQuery.contains(candidate)) &&
+                    minOf(candidate.length, normQuery.length).toFloat() / maxOf(candidate.length, normQuery.length) >= 0.6f -> 35
+                minOf(candidate.length, normQuery.length) >= 2 &&
+                    (candidate.contains(normQuery) || normQuery.contains(candidate)) -> 15
+                else -> 0
+            }
+        } ?: 0
+
+        val hitYear = (hit.text("release_date") ?: hit.text("first_air_date"))?.take(4)?.toIntOrNull()
+        val yearDelta = if (targetYear != null && hitYear != null) kotlin.math.abs(targetYear - hitYear) else null
+        val exactYearMatch = yearDelta == 0
+        val yearConflict = yearDelta != null && yearDelta > 1
+        val yearScore = when {
+            yearDelta == null -> 0
+            yearDelta == 0 -> 25
+            yearDelta == 1 -> 10
+            else -> -15
+        }
+
+        val seasonScore = when {
+            !hasSeasonClue -> 0
+            mediaType == MediaType.TV -> 20
+            else -> -15
+        }
+
+        val preferredBonus = if (mediaType == preferredMediaType) 8 else 0
+        val voteCount = hit.optInt("vote_count", 0)
+        val qualityBonus = (if (voteCount >= 50) 4 else if (voteCount >= 10) 2 else 0) +
+            (if (hit.text("poster_path") != null) 2 else 0)
+        val rankBonus = if (filteredRank == 0) 6 else 0
+
+        val total = titleScore + yearScore + seasonScore + preferredBonus + qualityBonus + rankBonus
+        return ScoredHit(hit, id, mediaType, filteredRank, titleScore, exactYearMatch, yearConflict, total)
+    }
+
+    private fun chooseMultiHit(
+        scored: List<ScoredHit>,
+        preferredMediaType: String,
+        allowReclassify: Boolean
+    ): ScoredHit? {
+        val comparator = compareByDescending<ScoredHit> { it.totalScore }.thenBy { it.filteredRank }
+        val sameTypeBest = scored.filter { it.mediaType == preferredMediaType }.minWithOrNull(comparator)
+        if (!allowReclassify) return sameTypeBest
+
+        val overallBest = scored.minWithOrNull(comparator) ?: return null
+        if (overallBest.mediaType == preferredMediaType) return overallBest
+
+        val strongTitle = overallBest.titleScore >= 60 || (overallBest.titleScore >= 35 && overallBest.exactYearMatch)
+        val clearMargin = sameTypeBest == null || overallBest.totalScore - sameTypeBest.totalScore >= 20
+        val highConfidence = strongTitle && !overallBest.yearConflict && overallBest.totalScore >= 65 && clearMargin
+        if (highConfidence) return overallBest
+
+        return sameTypeBest?.takeIf {
+            it.titleScore >= 15 || it.exactYearMatch || it.filteredRank == 0
+        }
+    }
+
+    private fun normalizeTitle(text: String): String =
+        text.lowercase(Locale.ROOT).replace(NON_TITLE_CHARS, "")
 
     private fun JSONObject.text(key: String) =
         optString(key).trim().takeIf { it.isNotEmpty() && it != "null" }
@@ -481,5 +747,8 @@ class TmdbClient internal constructor(
         val BEARER = Regex("""^Bearer(?:\s+|$)""", RegexOption.IGNORE_CASE)
         val WHITESPACE = Regex("""\s+""")
         val ID = Regex("[1-9][0-9]*")
+        val ISO_REGION = Regex("^[A-Z]{2}$")
+        val NON_TITLE_CHARS = Regex("""[\s\p{P}\p{S}]+""")
+        val EPISODE_CLUE = Regex("""(?i)(?<![a-z])(?:s\d{1,2}e\d{1,4}|ep?\s*\d{1,4})(?!\d)|第\s*\d+\s*[集话話]""")
     }
 }

@@ -112,11 +112,17 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
     private val guest = MutableStateFlow(false)
     private val startup = MutableStateFlow<StartupState>(StartupState.Restoring)
     private val login = MutableStateFlow<LoginState>(LoginState.Generating)
+    private val metadataEnrichTrigger = MutableStateFlow(0L)
     val drive: StateFlow<QuarkDrive?> = activeDrive.asStateFlow()
     val sessionScope: StateFlow<SessionScope?> = accountStore.activeScope
     val guestSession: StateFlow<Boolean> = guest.asStateFlow()
     val startupState: StateFlow<StartupState> = startup.asStateFlow()
+    val enrichSignal: StateFlow<Long> = metadataEnrichTrigger.asStateFlow()
     internal val loginState = login.asStateFlow()
+
+    fun requestMetadataEnrich() {
+        metadataEnrichTrigger.value++
+    }
 
     private val tasks = viewModelScope
     private var loginJob: Job? = null

@@ -625,4 +625,65 @@ class MediaDatabaseTest {
         assertTrue(db.watchProgressDao().listForAccount(id).isEmpty())
         assertTrue(store.listMediaSources(store.activate(accountB)).isEmpty())
     }
+
+    @Test
+    fun workTmdbCalibrationBackfillAndManualPinPreserveProgressAndSyncWorkFileRoles() = scenario {
+        val scope = migrate {
+            prefs(null, "films")
+            legacyItem(MOVIE, "films", "file")
+        }
+        val source = store.listMediaSources(scope).single { it.rootFid == "films" }
+        assertTrue(store.upsertMediaSource(scope, source.copy(modeHint = SourceModeHint.AUTO)))
+        val updatedSource = store.listMediaSources(scope).single { it.rootFid == "films" }
+        val work = store.listActiveWorks(scope, MOVIE).single()
+        assertTrue(store.saveProgressForFile(scope, MOVIE, work.fid, "file", 45, 100, false, "1080p", 10))
+
+        // TMDB multi-search high-confidence reclassification MOVIE -> TV syncs work_files role to EPISODE.
+        val match = com.quarkmedia.player.data.tmdb.TmdbMatch(
+            tmdbId = "208771", seasonNumber = 1, posterUrl = "https://image.tmdb.org/t/p/w500/kb.jpg",
+            year = "2023", rating = "8.5", overview = "简介", mediaType = TV,
+            genreIds = listOf(80, 18), regionCodes = emptyList()
+        )
+        assertTrue(store.updateWorkTmdbResult(scope, work.workId, updatedSource.configVersion, work.sourceNameHash,
+            match, checkedAt = 20L, allowReclassify = true))
+        val reclassified = requireNotNull(store.getWork(scope, work.workId))
+        assertEquals(TV, reclassified.mediaType)
+        assertEquals(ClassificationSource.TMDB, reclassified.classificationSource)
+        assertEquals("80,18", reclassified.genreIds)
+        assertEquals(MetaEnrichStatus.PENDING, reclassified.metaEnrichStatus)
+        assertEquals(1, reclassified.actualEpisodeCount)
+        assertEquals(WorkFileRole.EPISODE, store.listWorkFiles(scope, work.workId).single().role)
+
+        // Backfill fills regionCodes and completes metaEnrichStatus.
+        assertTrue(store.updateWorkMetaBackfill(scope, work.workId, updatedSource.configVersion, "208771",
+            listOf(80, 18), listOf("CN"), null, null, null, null, MetaEnrichStatus.COMPLETE, checkedAt = 30L))
+        val backfilled = requireNotNull(store.getWork(scope, work.workId))
+        assertEquals("CN", backfilled.regionCodes)
+        assertEquals(MetaEnrichStatus.COMPLETE, backfilled.metaEnrichStatus)
+
+        // Manual pin TV -> MOVIE locks grouping, syncs role back to FEATURE, clears stale TMDB match, preserves progress.
+        assertTrue(store.pinWorkMediaType(scope, work.workId, MOVIE))
+        val pinned = requireNotNull(store.getWork(scope, work.workId))
+        assertEquals(MOVIE, pinned.mediaType)
+        assertEquals(MOVIE, pinned.userPinnedMediaType)
+        assertEquals(ClassificationSource.MANUAL, pinned.classificationSource)
+        assertTrue(pinned.groupingLocked)
+        assertNull(pinned.tmdbId)
+        assertEquals(WorkFileRole.FEATURE, store.listWorkFiles(scope, work.workId).single().role)
+        assertEquals(45L, store.resolveHomeResume(scope, MOVIE)?.record?.positionMs)
+        assertNull(store.resolveHomeResume(scope, TV))
+
+        // Late TMDB response attempting to flip back to TV is blocked by manual pin.
+        assertTrue(store.updateWorkTmdbResult(scope, work.workId, updatedSource.configVersion, pinned.sourceNameHash,
+            match, checkedAt = 40L, allowReclassify = true))
+        assertEquals(MOVIE, requireNotNull(store.getWork(scope, work.workId)).mediaType)
+        assertEquals(ClassificationSource.MANUAL, requireNotNull(store.getWork(scope, work.workId)).classificationSource)
+
+        // Reset for re-identify clears TMDB fields while preserving manual pin.
+        assertTrue(store.resetWorkForReidentify(scope, work.workId))
+        val reset = requireNotNull(store.getWork(scope, work.workId))
+        assertEquals(MOVIE, reset.userPinnedMediaType)
+        assertEquals(TmdbMatchStatus.PENDING, reset.tmdbStatus)
+        assertFalse(reset.tmdbMatched)
+    }
 }

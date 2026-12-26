@@ -3,10 +3,9 @@ package com.quarkmedia.player.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.util.UnstableApi
-import com.quarkmedia.player.data.AccountStoreSyncStore
-import com.quarkmedia.player.data.LibrarySyncManager
-import com.quarkmedia.player.data.LibrarySyncStore
+import com.quarkmedia.player.data.AccountStoreWorkEnrichmentStore
 import com.quarkmedia.player.data.ScanMode
+import com.quarkmedia.player.data.WorkEnricher
 import com.quarkmedia.player.data.local.MediaSourceEntity
 import com.quarkmedia.player.data.local.ResolvedResume
 import com.quarkmedia.player.data.local.AccountPrefEntity
@@ -43,6 +42,7 @@ internal data class LibraryUiState(
     val pendingNewCount: Int = 0,
     val recent: LibraryItemEntity? = null,
     val progress: WatchProgressEntity? = null,
+    val localOnlySourceKeys: Set<String> = emptySet(),
     val position: LibraryPosition = LibraryPosition()
 ) {
     val loading get() = syncing || readingCache
@@ -214,30 +214,59 @@ class LibraryViewModel(
         }
     }
 
+    fun pinWorkMediaType(workId: String, targetMediaType: String) {
+        val scope = sessionModel.sessionScope.value ?: return
+        if (!scope.persistent) return
+        viewModelScope.launch(Dispatchers.IO) {
+            if (store.pinWorkMediaType(scope, workId, targetMediaType)) {
+                sessionModel.requestMetadataEnrich()
+            }
+        }
+    }
+
+    fun reidentifyWork(workId: String) {
+        val scope = sessionModel.sessionScope.value ?: return
+        if (!scope.persistent) return
+        viewModelScope.launch(Dispatchers.IO) {
+            if (store.resetWorkForReidentify(scope, workId)) {
+                sessionModel.requestMetadataEnrich()
+            }
+        }
+    }
+
     private suspend fun watchEnrichment(scope: SessionScope) {
         val vault = sessionModel.secretVault
         var lastTokenRev = vault.tmdbTokenRevision.value
-        combine(
-            store.observeMediaSources(scope),
+        var lastSignal = sessionModel.enrichSignal.value
+        val enricher = WorkEnricher(AccountStoreWorkEnrichmentStore(store), sessionModel.tmdbClient)
+        val triggers = combine(
             vault.tmdbTokenConfigured,
             vault.tmdbTokenRevision,
-            visibleWorkIds,
+            sessionModel.enrichSignal,
             sessionModel.scanCoordinator.state.map { it.running }.distinctUntilChanged()
-        ) { sources, configured, tokenRev, visible, scanning ->
-            if (!configured || scanning) null else Triple(sources, visible, tokenRev)
+        ) { configured, tokenRev, signal, scanning ->
+            if (!configured || scanning) null else tokenRev to signal
+        }
+        combine(
+            store.observeMediaSources(scope),
+            visibleWorkIds,
+            triggers
+        ) { sources, visible, trigger ->
+            if (trigger == null) null else Triple(sources, visible, trigger)
         }.collectLatest { request ->
             if (request == null) return@collectLatest
             delay(220)
-            val (sources, visible, tokenRev) = request
-            val force = retryNoMatch || tokenRev != lastTokenRev
+            val (sources, visible, trigger) = request
+            val (tokenRev, signal) = trigger
+            val force = retryNoMatch || tokenRev != lastTokenRev || signal != lastSignal
             lastTokenRev = tokenRev
+            lastSignal = signal
             retryNoMatch = false
-            val anchors = library.latest.orEmpty().associate { it.workId to it.fid }
             for (source in sources.filter { it.enabled && it.onlineMetadataEnabled && it.rootFid != null }) {
                 if (!store.isCurrent(scope)) break
                 try {
                     withContext(Dispatchers.IO) {
-                        enrich(scope, source, visible.mapNotNull(anchors::get), force)
+                        enricher.enrichSource(scope, source, mediaType, visible, forceRetry = force)
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -246,21 +275,6 @@ class LibraryViewModel(
                 }
             }
         }
-    }
-
-    // Reuse the existing throttling and retry policy, scoped to this source and its active works.
-    private suspend fun enrich(scope: SessionScope, source: MediaSourceEntity, anchors: List<String>, force: Boolean) {
-        val adapter = object : LibrarySyncStore by AccountStoreSyncStore(store) {
-            override suspend fun listLibrary(scope: SessionScope, mediaType: String, dirFid: String) =
-                store.listActiveWorks(scope, mediaType).filter {
-                    it.sourceKey == source.sourceKey && it.recognitionName.isNotBlank()
-                }.map { it.copy(rawName = it.recognitionName) }
-
-            override suspend fun updateTmdbMetadata(scope: SessionScope, item: LibraryItemEntity) =
-                store.updateWorkMetadata(scope, item, source.configVersion)
-        }
-        LibrarySyncManager(adapter, sessionModel.tmdbClient).enrichLibrary(
-            scope, mediaType, requireNotNull(source.rootFid), anchors, forceRetryNoMatch = force)
     }
 
     private suspend fun watchSession(scope: SessionScope, drive: Drive) = coroutineScope {
@@ -310,10 +324,17 @@ class LibraryViewModel(
                 scan.truncatedFolders > 0 && scan.lastIssue == null -> Issue.REPEAT
                 else -> scan.lastIssue
             }
-            Triple(scan.running, issue, (missing ?: relevant.firstOrNull())?.displayName.orEmpty())
-        }.collect { (running, issue, name) ->
+            val localOnly = sources.filter { !it.onlineMetadataEnabled }.mapTo(hashSetOf()) { it.sourceKey }
+            Pair(Triple(scan.running, issue, (missing ?: relevant.firstOrNull())?.displayName.orEmpty()), localOnly)
+        }.collect { (status, localOnly) ->
+            val (running, issue, name) = status
             if (store.isCurrent(scope)) {
-                state.value = state.value.copy(syncing = running, issue = issue, folderName = name)
+                state.value = state.value.copy(
+                    syncing = running,
+                    issue = issue,
+                    folderName = name,
+                    localOnlySourceKeys = localOnly
+                )
             }
         }
     }
