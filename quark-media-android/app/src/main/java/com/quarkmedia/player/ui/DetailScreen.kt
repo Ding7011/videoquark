@@ -159,21 +159,24 @@ fun DetailScreen(
 
             Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
                 if (!fullscreen) {
+                    val versions = episode?.versions.orEmpty()
+                    val hasSeriesFiles = versions.size > 1 || page.seriesExtras.isNotEmpty()
+                    val hasWorkCorrection = session?.persistent == true && route.workId.isNotBlank()
                     DetailTopBar(
                         title = heading,
                         hasNext = playback.hasNextEpisode,
+                        hasActions = hasSeriesFiles || hasWorkCorrection,
                         maxWidth = topBarMaxWidth,
                         back = back,
                         next = model::selectNextEpisode
                     ) {
-                        val versions = episode?.versions.orEmpty()
-                        if (versions.size > 1 || page.seriesExtras.isNotEmpty()) {
+                        if (hasSeriesFiles) {
                             SeriesFilesMenu(
                                 versions, page.seriesExtras, current.items.getOrNull(current.currentIndex),
                                 model::selectVersion, model::selectExtra
                             )
                         }
-                        if (session?.persistent == true && route.workId.isNotBlank()) {
+                        if (hasWorkCorrection) {
                             WorkCorrectionMenu(
                                 mediaType = mediaType,
                                 onMoveToOpposite = { targetType ->
@@ -300,11 +303,10 @@ private fun WorkCorrectionMenu(
     var expanded by remember { mutableStateOf(false) }
     val oppositeType = if (mediaType == MediaType.TV) MediaType.MOVIE else MediaType.TV
     val oppositeLabel = if (mediaType == MediaType.TV) "移至电影" else "移至剧集"
-    Box {
-        TextButton(onClick = { expanded = true }) {
-            Text("更多")
-        }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+    KinoMenuBox(
+        expanded = expanded,
+        onDismissRequest = { expanded = false },
+        menuContent = {
             DropdownMenuItem(
                 text = { Text(oppositeLabel) },
                 onClick = {
@@ -320,6 +322,10 @@ private fun WorkCorrectionMenu(
                 }
             )
         }
+    ) {
+        TextButton(onClick = { expanded = true }) {
+            Text("更多")
+        }
     }
 }
 
@@ -329,11 +335,10 @@ private fun SeriesFilesMenu(
     chooseVersion: (String) -> Unit, chooseExtra: (Entry) -> Unit
 ) {
     var expanded by remember(current) { mutableStateOf(false) }
-    Box {
-        TextButton(onClick = { expanded = true }) {
-            Text(if (versions.size > 1) "文件版本" else "花絮")
-        }
-        DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+    KinoMenuBox(
+        expanded = expanded,
+        onDismissRequest = { expanded = false },
+        menuContent = {
             if (versions.size > 1) {
                 versions.forEach { entry ->
                     DropdownMenuItem(
@@ -352,13 +357,22 @@ private fun SeriesFilesMenu(
                 )
             }
         }
+    ) {
+        TextButton(onClick = { expanded = true }) {
+            Text(if (versions.size > 1) "文件版本" else "花絮")
+        }
     }
 }
 
 @Composable
 private fun DetailTopBar(
-    title: String, hasNext: Boolean, maxWidth: Dp, back: () -> Unit, next: () -> Unit,
-    files: @Composable () -> Unit
+    title: String,
+    hasNext: Boolean,
+    hasActions: Boolean,
+    maxWidth: Dp,
+    back: () -> Unit,
+    next: () -> Unit,
+    actions: @Composable RowScope.() -> Unit
 ) {
     val palette = QuarkTheme.palette
     val touch = Modifier.size(QuarkSpacing.MinTouchTarget)
@@ -367,13 +381,22 @@ private fun DetailTopBar(
         verticalAlignment = Alignment.CenterVertically
     ) {
         IconButton(onClick = back, modifier = touch) { Icon(QuarkIcons.Back, "返回片库", tint = palette.ink) }
-        Text(title, Modifier.weight(1f).semantics { heading() }, color = palette.ink,
-            style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
-        files()
+        Text(
+            title,
+            Modifier.weight(1f).semantics { heading() },
+            color = palette.ink,
+            style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
         if (hasNext) {
             IconButton(onClick = next, modifier = touch) { Icon(QuarkIcons.Next, "下一集", tint = palette.ink) }
-        } else Spacer(touch)
+        }
+        actions()
+        if (!hasNext && !hasActions) {
+            Spacer(touch)
+        }
     }
 }
 

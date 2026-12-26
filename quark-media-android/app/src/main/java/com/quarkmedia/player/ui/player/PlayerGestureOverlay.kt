@@ -54,6 +54,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import com.quarkmedia.player.ui.theme.AdaptiveLayout
+import com.quarkmedia.player.ui.theme.KinoMenuBox
 import com.quarkmedia.player.ui.theme.QuarkIcons
 import com.quarkmedia.player.ui.theme.QuarkInsets
 import com.quarkmedia.player.ui.theme.QuarkSpacing
@@ -514,7 +515,15 @@ private fun FullscreenBar(
                 Text(pickerTitle, color = Color.White)
             }
         }
-        Box {
+        SpeedMenuBox(
+            expanded = speedExpanded,
+            selectedSpeed = selectedSpeed,
+            onDismiss = { setSpeedExpanded(false) },
+            onSelect = {
+                setSpeedExpanded(false)
+                onSelectSpeed(it)
+            }
+        ) {
             val speedLabel = if (selectedSpeed == 1.0f) "倍速" else formatPlaybackSpeed(selectedSpeed)
             TextButton(
                 onClick = { setSpeedExpanded(true) },
@@ -525,26 +534,12 @@ private fun FullscreenBar(
                 Text(speedLabel, color = Color.White)
                 Icon(QuarkIcons.Down, null, Modifier.size(18.dp), tint = Color.White)
             }
-            SpeedDropdownMenu(
-                expanded = speedExpanded,
-                selectedSpeed = selectedSpeed,
-                onDismiss = { setSpeedExpanded(false) },
-                onSelect = {
-                    setSpeedExpanded(false)
-                    onSelectSpeed(it)
-                }
-            )
         }
         if (labels.isNotEmpty()) {
-            Box {
-                TextButton(
-                    onClick = { setExpanded(true) },
-                    modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "切换画质" }
-                ) {
-                    Text(labels.getOrNull(selected) ?: "画质", color = Color.White)
-                    Icon(QuarkIcons.Down, null, Modifier.size(18.dp), tint = Color.White)
-                }
-                DropdownMenu(expanded = expanded, onDismissRequest = { setExpanded(false) }) {
+            KinoMenuBox(
+                expanded = expanded,
+                onDismissRequest = { setExpanded(false) },
+                menuContent = {
                     labels.forEachIndexed { index, label ->
                         DropdownMenuItem(
                             text = { Text(label) },
@@ -558,6 +553,14 @@ private fun FullscreenBar(
                             }
                         )
                     }
+                }
+            ) {
+                TextButton(
+                    onClick = { setExpanded(true) },
+                    modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "切换画质" }
+                ) {
+                    Text(labels.getOrNull(selected) ?: "画质", color = Color.White)
+                    Icon(QuarkIcons.Down, null, Modifier.size(18.dp), tint = Color.White)
                 }
             }
         }
@@ -724,25 +727,31 @@ private fun FullscreenPickerDrawer(
 }
 
 @Composable
-internal fun SpeedDropdownMenu(
+internal fun SpeedMenuBox(
     expanded: Boolean,
     selectedSpeed: Float,
     onDismiss: () -> Unit,
-    onSelect: (Float) -> Unit
+    onSelect: (Float) -> Unit,
+    anchor: @Composable () -> Unit
 ) {
-    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
-        SPEED_OPTIONS.forEach { option ->
-            val current = option == selectedSpeed
-            DropdownMenuItem(
-                text = { Text(formatPlaybackSpeed(option)) },
-                modifier = Modifier.semantics { selected = current },
-                trailingIcon = if (current) {
-                    { Icon(QuarkIcons.Check, null, Modifier.size(18.dp)) }
-                } else null,
-                onClick = { onSelect(option) }
-            )
-        }
-    }
+    KinoMenuBox(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        menuContent = {
+            SPEED_OPTIONS.forEach { option ->
+                val current = option == selectedSpeed
+                DropdownMenuItem(
+                    text = { Text(formatPlaybackSpeed(option)) },
+                    modifier = Modifier.semantics { selected = current },
+                    trailingIcon = if (current) {
+                        { Icon(QuarkIcons.Check, null, Modifier.size(18.dp)) }
+                    } else null,
+                    onClick = { onSelect(option) }
+                )
+            }
+        },
+        anchor = anchor
+    )
 }
 
 @Composable

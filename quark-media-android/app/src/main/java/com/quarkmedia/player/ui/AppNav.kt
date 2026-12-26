@@ -58,6 +58,7 @@ import okhttp3.Request
 private const val SMALL_VIDEO_THRESHOLD_BYTES = 30L * 1024L * 1024L
 private const val AGGREGATOR_REVISION = 5
 private const val SOURCE_RECONCILE_REVISION = 1
+private const val TMDB_PARSER_REVISION = 2
 
 @UnstableApi
 class AppActivity : ComponentActivity() {
@@ -221,24 +222,34 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
                         prefs.edit { putInt(sourceKey, SOURCE_RECONCILE_REVISION) }
                     }
                 }
-                if (prefs.getInt(key, 1) >= AGGREGATOR_REVISION) return@launch
-                val filterSmall = accountStore.loadPreferences(scope).filterSmallFiles
-                val snapshots = accountStore.listCompleteFolderSnapshots(scope)
-                var allApplied = true
-                for (snapshot in snapshots) {
-                    if (!accountStore.isCurrent(scope)) return@launch
-                    val ok = accountStore.reaggregateFolderOffline(
-                        scope = scope,
-                        sourceKey = snapshot.source.sourceKey,
-                        expectedConfigVersion = snapshot.source.configVersion,
-                        folderFid = snapshot.folder.folderFid,
-                        filterSmallFiles = filterSmall,
-                        smallFileThresholdBytes = SMALL_VIDEO_THRESHOLD_BYTES
-                    )
-                    if (!ok) allApplied = false
+                val parserKey = "tmdb_parser_rev_$id"
+                var needsEnrich = false
+                if (prefs.getInt(key, 1) < AGGREGATOR_REVISION) {
+                    val filterSmall = accountStore.loadPreferences(scope).filterSmallFiles
+                    val snapshots = accountStore.listCompleteFolderSnapshots(scope)
+                    var allApplied = true
+                    for (snapshot in snapshots) {
+                        if (!accountStore.isCurrent(scope)) return@launch
+                        val ok = accountStore.reaggregateFolderOffline(
+                            scope = scope,
+                            sourceKey = snapshot.source.sourceKey,
+                            expectedConfigVersion = snapshot.source.configVersion,
+                            folderFid = snapshot.folder.folderFid,
+                            filterSmallFiles = filterSmall,
+                            smallFileThresholdBytes = SMALL_VIDEO_THRESHOLD_BYTES
+                        )
+                        if (!ok) allApplied = false
+                    }
+                    if (allApplied && accountStore.isCurrent(scope)) {
+                        prefs.edit { putInt(key, AGGREGATOR_REVISION) }
+                        needsEnrich = true
+                    }
                 }
-                if (allApplied && accountStore.isCurrent(scope)) {
-                    prefs.edit { putInt(key, AGGREGATOR_REVISION) }
+                if (prefs.getInt(parserKey, 1) < TMDB_PARSER_REVISION && accountStore.isCurrent(scope)) {
+                    prefs.edit { putInt(parserKey, TMDB_PARSER_REVISION) }
+                    needsEnrich = true
+                }
+                if (needsEnrich && accountStore.isCurrent(scope)) {
                     requestMetadataEnrich()
                 }
             } catch (e: CancellationException) {
@@ -479,11 +490,12 @@ fun AppNavHost(
     val reducedMotion = rememberReducedMotion()
     // Keep the pending route through restoration and retries, but never across a new login.
     var nav by rememberSaveable(stateSaver = navigationSaver) { mutableStateOf(Navigation()) }
-    Crossfade(
-        targetState = startup,
-        animationSpec = tween(durationMillis = if (reducedMotion) 0 else 200),
-        label = "startup"
-    ) { state ->
+    InWindowMenuHost {
+        Crossfade(
+            targetState = startup,
+            animationSpec = tween(durationMillis = if (reducedMotion) 0 else 200),
+            label = "startup"
+        ) { state ->
         val route = when (state) {
             StartupState.Restoring -> return@Crossfade CenteredPage {
                 CircularProgressIndicator()
@@ -592,6 +604,7 @@ fun AppNavHost(
                 }
             }
         }
+    }
     }
 }
 

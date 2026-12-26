@@ -1,10 +1,14 @@
 package com.quarkmedia.player
 
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.quarkmedia.player.ui.SettingsLeaveController
 import com.quarkmedia.player.ui.theme.AdaptiveLayout
 import com.quarkmedia.player.ui.theme.DetailLayoutMode
+import com.quarkmedia.player.ui.theme.InWindowMenuBounds
+import com.quarkmedia.player.ui.theme.InWindowMenuInsets
 import com.quarkmedia.player.ui.theme.WindowWidthTier
+import com.quarkmedia.player.ui.theme.computeInWindowMenuOffset
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -195,5 +199,50 @@ class AdaptiveLayoutTest {
         assertEquals("tv", target)
         deferred?.invoke()
         assertEquals("movie", target)
+    }
+
+    @Test
+    fun inWindowMenuAlignsRightAndOpensBelowForTopRightTabletAnchor() {
+        val offset = computeInWindowMenuOffset(
+            anchor = InWindowMenuBounds(left = 2400, top = 64, right = 2540, bottom = 160),
+            menuWidth = 320,
+            menuHeight = 200,
+            containerWidth = 2560,
+            containerHeight = 1600,
+            safeInsets = InWindowMenuInsets(left = 0, top = 48, right = 0, bottom = 32),
+            marginPx = 16,
+            gapPx = 8
+        )
+        assertEquals(IntOffset(2220, 168), offset)
+    }
+
+    @Test
+    fun inWindowMenuFlipsAboveWhenBottomRoomIsTight() {
+        val offset = computeInWindowMenuOffset(
+            anchor = InWindowMenuBounds(left = 900, top = 1480, right = 1040, bottom = 1560),
+            menuWidth = 260,
+            menuHeight = 360,
+            containerWidth = 1080,
+            containerHeight = 1600,
+            safeInsets = InWindowMenuInsets(left = 0, top = 60, right = 0, bottom = 32),
+            marginPx = 16,
+            gapPx = 8
+        )
+        assertEquals(IntOffset(780, 1112), offset)
+    }
+
+    @Test
+    fun inWindowMenuClampsInsideHorizontalAndCutoutSafeInsets() {
+        val offset = computeInWindowMenuOffset(
+            anchor = InWindowMenuBounds(left = 10, top = 20, right = 90, bottom = 80),
+            menuWidth = 300,
+            menuHeight = 180,
+            containerWidth = 720,
+            containerHeight = 1280,
+            safeInsets = InWindowMenuInsets(left = 40, top = 70, right = 24, bottom = 40),
+            marginPx = 16,
+            gapPx = 8
+        )
+        assertEquals(IntOffset(56, 88), offset)
     }
 }

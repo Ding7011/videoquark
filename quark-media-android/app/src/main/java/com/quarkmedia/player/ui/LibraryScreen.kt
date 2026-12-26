@@ -744,16 +744,10 @@ private fun ResultsHeaderRow(
                 style = MaterialTheme.typography.bodyMedium.tabular
             )
             if (!guest) {
-                Box {
-                    TextButton(
-                        onClick = { sortMenuExpanded = true },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
-                        Text(sortBy.label(mediaType), style = MaterialTheme.typography.labelLarge, color = palette.ink)
-                        Spacer(Modifier.width(4.dp))
-                        Icon(QuarkIcons.Down, contentDescription = "切换排序", Modifier.size(16.dp), tint = palette.sub)
-                    }
-                    DropdownMenu(expanded = sortMenuExpanded, onDismissRequest = { sortMenuExpanded = false }) {
+                KinoMenuBox(
+                    expanded = sortMenuExpanded,
+                    onDismissRequest = { sortMenuExpanded = false },
+                    menuContent = {
                         LibrarySort.entries.forEach { option ->
                             DropdownMenuItem(
                                 text = {
@@ -772,6 +766,15 @@ private fun ResultsHeaderRow(
                                 }
                             )
                         }
+                    }
+                ) {
+                    TextButton(
+                        onClick = { sortMenuExpanded = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(sortBy.label(mediaType), style = MaterialTheme.typography.labelLarge, color = palette.ink)
+                        Spacer(Modifier.width(4.dp))
+                        Icon(QuarkIcons.Down, contentDescription = "切换排序", Modifier.size(16.dp), tint = palette.sub)
                     }
                 }
             }

@@ -332,7 +332,7 @@ class LibraryViewModel(
     private suspend fun watchEnrichment(scope: SessionScope) {
         val vault = sessionModel.secretVault
         var lastTokenRev = vault.tmdbTokenRevision.value
-        var lastSignal = sessionModel.enrichSignal.value
+        var lastSignal = 0L
         val enricher = WorkEnricher(AccountStoreWorkEnrichmentStore(store), sessionModel.tmdbClient)
         val triggers = combine(
             vault.tmdbTokenConfigured,

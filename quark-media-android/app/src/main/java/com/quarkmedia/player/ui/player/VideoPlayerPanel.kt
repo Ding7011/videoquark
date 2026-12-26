@@ -548,7 +548,15 @@ private fun QualityAndSpeedBar(
             } else {
                 Spacer(Modifier.weight(1f))
             }
-            Box {
+            SpeedMenuBox(
+                expanded = speedMenuOpen,
+                selectedSpeed = selectedSpeed,
+                onDismiss = { speedMenuOpen = false },
+                onSelect = {
+                    speedMenuOpen = false
+                    onSelectSpeed(it)
+                }
+            ) {
                 val activeSpeed = selectedSpeed != 1.0f
                 val speedText = if (activeSpeed) formatPlaybackSpeed(selectedSpeed) else "倍速"
                 FilterChip(
@@ -566,15 +574,6 @@ private fun QualityAndSpeedBar(
                         selectedTrailingIconColor = palette.onBrand
                     ),
                     border = null
-                )
-                SpeedDropdownMenu(
-                    expanded = speedMenuOpen,
-                    selectedSpeed = selectedSpeed,
-                    onDismiss = { speedMenuOpen = false },
-                    onSelect = {
-                        speedMenuOpen = false
-                        onSelectSpeed(it)
-                    }
                 )
             }
         }
