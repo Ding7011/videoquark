@@ -402,6 +402,69 @@ interface MediaSourceDao {
     @Query("SELECT * FROM scanned_folders WHERE accountId = :accountId")
     suspend fun listScannedFolders(accountId: String): List<ScannedFolderEntity>
 
+    @Query("SELECT * FROM source_sync_meta WHERE accountId = :id AND sourceKey = :key")
+    suspend fun scanMeta(id: String, key: String): SourceSyncMetaEntity?
+
+    @Upsert
+    suspend fun upsertScanMeta(meta: SourceSyncMetaEntity)
+
+    @Query("""
+        SELECT * FROM scanned_folders WHERE accountId = :id AND sourceKey = :key
+        ORDER BY lastCompleteCheckAt ASC, folderFid ASC
+    """)
+    suspend fun foldersForSource(id: String, key: String): List<ScannedFolderEntity>
+
+    @Query("""
+        SELECT lastCompleteCheckAt FROM scanned_folders
+        WHERE accountId = :id AND sourceKey = :key AND folderFid = :fid
+    """)
+    suspend fun lastCompleteCheck(id: String, key: String, fid: String): Long?
+
+    @Query("SELECT folderFid FROM excluded_folders WHERE accountId = :id")
+    suspend fun excludedFids(id: String): List<String>
+
+    // UNION also terminates on malformed cycles. Include the incoming parent for newly found folders.
+    @Query("""
+        WITH RECURSIVE ancestors(fid) AS (
+            SELECT :fid UNION SELECT :parent
+            UNION SELECT f.parentFid FROM scanned_folders f JOIN ancestors a ON a.fid = f.folderFid
+                WHERE f.accountId = :id AND f.sourceKey = :key AND f.parentFid != ''
+        )
+        SELECT EXISTS (
+            SELECT 1 FROM media_sources s
+            WHERE s.accountId = :id AND s.sourceKey = :key AND s.enabled = 1 AND s.configVersion = :version
+            AND (:batch IS NULL OR :batch = (SELECT latestScanBatchId FROM source_sync_meta
+                WHERE accountId = :id AND sourceKey = :key))
+            AND NOT EXISTS (SELECT 1 FROM excluded_folders e WHERE e.accountId = :id
+                AND (e.folderFid = s.rootFid OR e.folderFid IN (SELECT fid FROM ancestors)))
+        )
+    """)
+    suspend fun canScan(id: String, key: String, version: Long, batch: Long?, fid: String, parent: String): Boolean
+
+    // Use the current file location, falling back to v1 folders only while still unlinked.
+    @Query("""
+        WITH watched AS (
+            SELECT m.parentFolderFid AS fid, p.lastWatchedAt AS atMs, i.mediaType AS kind,
+                p.completed AS done, p.positionMs AS pos
+            FROM watch_progress p
+            JOIN work_files w ON w.accountId = p.accountId AND w.fileFid = p.fileFid
+            JOIN media_files m ON m.accountId = w.accountId AND m.fileFid = w.fileFid
+            JOIN library_items i ON i.accountId = w.accountId AND i.workId = w.workId
+            WHERE p.accountId = :id AND m.sourceKey = :key
+            UNION ALL
+            SELECT i.legacyFid, p.lastWatchedAt, i.mediaType, p.completed, p.positionMs
+            FROM library_items i JOIN watch_progress p
+              ON p.accountId = i.accountId AND p.containerFid = i.legacyFid
+            WHERE i.accountId = :id AND i.sourceKey = :key AND i.folder = 1
+              AND NOT EXISTS (SELECT 1 FROM work_files w WHERE w.accountId = i.accountId AND w.workId = i.workId)
+        ), recent AS (
+            SELECT fid FROM watched GROUP BY fid ORDER BY MAX(atMs) DESC, fid LIMIT 12
+        )
+        SELECT fid FROM watched WHERE fid IN (SELECT fid FROM recent) OR (kind = 'tv' AND done = 0 AND pos > 0)
+        GROUP BY fid ORDER BY MAX(atMs) DESC, fid
+    """)
+    suspend fun priorityFolders(id: String, key: String): List<String>
+
     @Query("UPDATE library_items SET sourceKey = :target WHERE accountId = :id AND sourceKey = :old")
     suspend fun moveWorks(id: String, old: String, target: String)
 
@@ -452,6 +515,36 @@ interface WorkFileDao {
 
     @Upsert
     suspend fun upsertFile(file: MediaFileEntity)
+
+    @Upsert
+    suspend fun upsertFiles(files: List<MediaFileEntity>)
+
+    // Files seen anywhere in this batch already carry its id. No unbounded NOT IN parameter list.
+    @Query("""
+        UPDATE media_files SET missingCheckCount = missingCheckCount + 1, lastMissingBatchId = :batch
+        WHERE accountId = :id AND sourceKey = :key AND parentFolderFid = :parent
+          AND lastSeenBatchId != :batch AND lastMissingBatchId != :batch
+    """)
+    suspend fun markMissing(id: String, key: String, parent: String, batch: Long)
+
+    @Query("""
+        WITH RECURSIVE hidden(fid) AS (
+            SELECT folderFid FROM excluded_folders WHERE accountId = :id
+            UNION SELECT f.folderFid FROM scanned_folders f JOIN hidden h ON h.fid = f.parentFid
+                WHERE f.accountId = :id AND f.sourceKey = :key
+        )
+        SELECT fileFid FROM media_files WHERE accountId = :id AND sourceKey = :key
+          AND (:parent IS NULL OR parentFolderFid = :parent)
+          AND lastMissingBatchId = :batch AND lastSeenBatchId != :batch AND missingCheckCount >= 2
+          AND parentFolderFid NOT IN (SELECT fid FROM hidden)
+    """)
+    suspend fun confirmedMissing(id: String, key: String, parent: String?, batch: Long): List<String>
+
+    @Query("DELETE FROM work_files WHERE accountId = :id AND fileFid IN (:fids)")
+    suspend fun deleteFileLinks(id: String, fids: List<String>)
+
+    @Query("DELETE FROM media_files WHERE accountId = :id AND sourceKey = :key AND fileFid IN (:fids)")
+    suspend fun deleteMissingFiles(id: String, key: String, fids: List<String>)
 
     @Query("""
         SELECT i.* FROM work_files w JOIN library_items i

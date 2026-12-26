@@ -30,6 +30,8 @@ import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.util.UnstableApi
+import com.quarkmedia.player.data.AccountScanCoordinator
+import com.quarkmedia.player.data.AccountStoreScanStore
 import com.quarkmedia.player.data.LibrarySyncManager
 import com.quarkmedia.player.data.QuarkDrive
 import com.quarkmedia.player.data.Responses
@@ -83,6 +85,7 @@ sealed interface StartupState {
 class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
     val database = MediaDatabase.create(app)
     val accountStore = AccountStore(database)
+    val scanCoordinator = AccountScanCoordinator(AccountStoreScanStore(accountStore), viewModelScope)
     val secretVault by lazy { SecretVault(app) }
     val tmdbClient by lazy { TmdbClient(secretVault) }
     val syncManager by lazy { LibrarySyncManager(accountStore, tmdbClient) }
@@ -165,6 +168,7 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun activate(client: QuarkDrive, access: SessionAccess) {
+        scanCoordinator.cancelForSession()
         accountStore.activate(access.account)
         activeDrive.value = client
         guest.value = !access.persistent
@@ -233,6 +237,7 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun releaseSession(clearCookies: Boolean) {
+        scanCoordinator.cancelForSession()
         try {
             coordinator?.prepareForLogout()
         } catch (_: Exception) {
@@ -254,6 +259,7 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        scanCoordinator.cancelForSession()
         leaving = true
         // viewModelScope is already cancelled. Drain ongoing logout before closing Room.
         CoroutineScope(Dispatchers.Main.immediate).launch {

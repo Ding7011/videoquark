@@ -282,6 +282,45 @@ class CoreTest {
         }
     }
 
+    @Test fun retryAfterIsBoundedAndOnlyRateLimitsCarryACooldown() {
+        for ((header, ms) in listOf(null to 2_000L, "-1" to 2_000L, "1.2" to 2_000L,
+            "0" to 1_000L, " 7 " to 7_000L, "61" to 60_000L, "9".repeat(30) to 60_000L)) {
+            val error = assertThrows(CloudError::class.java) {
+                Responses.checkStatus(429, retryAfterHeader = header)
+            }
+            assertEquals(Issue.RATE_LIMITED, error.issue)
+            assertEquals(ms, error.retryAfterMs)
+        }
+        for (key in listOf("status", "code")) {
+            val error = assertThrows(CloudError::class.java) {
+                Responses.checkStatus(200, JSONObject().put(key, 429), retryAfterHeader = "3")
+            }
+            assertEquals(Issue.RATE_LIMITED, error.issue)
+            assertEquals(3_000L, error.retryAfterMs)
+        }
+        val busy = assertThrows(CloudError::class.java) { Responses.checkStatus(503, retryAfterHeader = "4") }
+        assertEquals(Issue.BUSY, busy.issue)
+        assertNull(busy.retryAfterMs)
+    }
+
+    @Test fun driveForwardsRetryAfterForHttpAndBodyLimits() = runTest {
+        for (status in listOf(429, 200)) {
+            val drive = QuarkDrive { jar ->
+                offlineClient(jar) { request ->
+                    response(request.url.toString(), code = status, json = """{"code":429}""")
+                        .newBuilder().header("Retry-After", "5").build()
+                }
+            }
+            try {
+                val error = runCatching { drive.list("0", 1) }.exceptionOrNull() as CloudError
+                assertEquals(Issue.RATE_LIMITED, error.issue)
+                assertEquals(5_000L, error.retryAfterMs)
+            } finally {
+                drive.close()
+            }
+        }
+    }
+
     @Test fun badResponseIsNotAnEmptyDirectory() {
         assertThrows(CloudError::class.java) { Responses.page(JSONObject(), 1, 50) }
         assertEquals(Issue.SESSION, assertThrows(CloudError::class.java) {

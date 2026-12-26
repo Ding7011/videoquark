@@ -35,6 +35,7 @@ enum class Issue(val message: String) {
     NETWORK("连接失败，请检查网络后重试"),
     TIMEOUT("请求超时，请检查网络后重试"),
     BUSY("服务暂时不可用，请稍后重试"),
+    RATE_LIMITED("请求过于频繁，正在稍后重试"),
     EXPIRED("二维码已过期，请重新获取"),
     UNCONFIRMED("尚未完成授权，请重新扫码"),
     SESSION("登录已失效，请重新扫码"),
@@ -47,7 +48,7 @@ enum class Issue(val message: String) {
     REPEAT("网盘返回重复的分页，已停止加载"),
     VIDEO("无法播放该视频，请更换画质或重试")
 }
-class CloudError(val issue: Issue) : Exception(issue.name)
+class CloudError(val issue: Issue, val retryAfterMs: Long? = null) : Exception(issue.name)
 
 sealed interface Scan {
     data object Waiting : Scan

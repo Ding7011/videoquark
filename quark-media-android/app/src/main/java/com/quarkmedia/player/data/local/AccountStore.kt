@@ -1,6 +1,7 @@
 package com.quarkmedia.player.data.local
 
 import androidx.room.withTransaction
+import com.quarkmedia.player.data.ScanMode
 import com.quarkmedia.player.domain.AccountKey
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -18,6 +19,10 @@ class SessionScope internal constructor(val account: AccountKey?, val generation
 
     fun matches(other: SessionScope?): Boolean =
         other != null && generation == other.generation && accountId == other.accountId
+}
+
+data class FolderWriteResult(val rejected: Boolean) {
+    override fun toString() = "FolderWriteResult(rejected=$rejected)"
 }
 
 class AccountStore(private val db: MediaDatabase) {
@@ -242,12 +247,17 @@ class AccountStore(private val db: MediaDatabase) {
     suspend fun setSourceOnlineMetadataEnabled(scope: SessionScope, sourceKey: String, enabled: Boolean): Boolean =
         write(scope, false) { db.mediaSourceDao().setOnlineMetadataEnabled(it, sourceKey, enabled) > 0 }
 
-    suspend fun resolvePendingSource(scope: SessionScope, sourceKey: String, rootFid: String): Boolean =
+    suspend fun resolvePendingSource(
+        scope: SessionScope, sourceKey: String, rootFid: String, expectedConfigVersion: Long? = null
+    ): Boolean =
         write(scope, false) { id ->
             if (rootFid.isBlank() || rootFid == "0") return@write false
             val dao = db.mediaSourceDao()
             val pending = dao.get(id, sourceKey) ?: return@write false
             if (pending.rootFid != null) return@write false
+            if (expectedConfigVersion != null &&
+                !dao.canScan(id, sourceKey, expectedConfigVersion, null, rootFid, "")
+            ) return@write false
 
             val existing = dao.byRoot(id, rootFid)
             val target = existing?.sourceKey ?: "fid:$rootFid"
@@ -270,6 +280,95 @@ class AccountStore(private val db: MediaDatabase) {
 
     suspend fun listExcludedFolders(scope: SessionScope): List<ExcludedFolderEntity> =
         read(scope) { db.mediaSourceDao().listExcludedFolders(it) }.orEmpty()
+
+    suspend fun listExcludedFolderFids(scope: SessionScope): Set<String> =
+        read(scope) { db.mediaSourceDao().excludedFids(it).toSet() }.orEmpty()
+
+    suspend fun listPriorityFolderFids(scope: SessionScope, sourceKey: String): List<String> =
+        read(scope) { db.mediaSourceDao().priorityFolders(it, sourceKey) }.orEmpty()
+
+    suspend fun listScannedFoldersForSource(scope: SessionScope, sourceKey: String): List<ScannedFolderEntity> =
+        read(scope) { db.mediaSourceDao().foldersForSource(it, sourceKey) }.orEmpty()
+
+    suspend fun rotationCursor(scope: SessionScope, sourceKey: String): Long =
+        read(scope) { db.mediaSourceDao().scanMeta(it, sourceKey)?.rrCursor } ?: 0L
+
+    suspend fun canScan(
+        scope: SessionScope, sourceKey: String, expectedConfigVersion: Long, scanBatchId: Long?,
+        folderFid: String, parentFid: String
+    ): Boolean = read(scope) {
+        db.mediaSourceDao().canScan(it, sourceKey, expectedConfigVersion, scanBatchId, folderFid, parentFid)
+    } == true
+
+    suspend fun beginSourceScanBatch(
+        scope: SessionScope, sourceKey: String, expectedConfigVersion: Long, nowMs: Long
+    ): Long? = write(scope, null) { id ->
+        val dao = db.mediaSourceDao()
+        if (!dao.canScan(id, sourceKey, expectedConfigVersion, null, "", "")) return@write null
+        val meta = dao.scanMeta(id, sourceKey) ?: SourceSyncMetaEntity(id, sourceKey)
+        val batch = meta.latestScanBatchId + 1
+        dao.upsertScanMeta(meta.copy(latestScanBatchId = batch))
+        batch
+    }
+
+    suspend fun finishSourceScanBatch(
+        scope: SessionScope, sourceKey: String, expectedConfigVersion: Long, scanBatchId: Long,
+        mode: ScanMode, rrCursor: Long, nowMs: Long
+    ): Boolean = write(scope, false) { id ->
+        val dao = db.mediaSourceDao()
+        if (!dao.canScan(id, sourceKey, expectedConfigVersion, scanBatchId, "", "")) return@write false
+        val meta = dao.scanMeta(id, sourceKey) ?: return@write false
+        if (mode != ScanMode.QUICK) pruneMissing(id, sourceKey, null, scanBatchId)
+        dao.upsertScanMeta(meta.copy(
+            lastQuickAt = if (mode == ScanMode.DEEP) meta.lastQuickAt else nowMs,
+            lastFullAt = if (mode == ScanMode.DEEP) nowMs else meta.lastFullAt,
+            rrCursor = rrCursor
+        ))
+        true
+    }
+
+    suspend fun recordFolderScan(
+        scope: SessionScope, sourceKey: String, expectedConfigVersion: Long, scanBatchId: Long,
+        folder: ScannedFolderEntity, completeFiles: List<MediaFileEntity>?, allowMissingConfirm: Boolean,
+        deferPruneUntilFinish: Boolean = false
+    ): FolderWriteResult = write(scope, FolderWriteResult(true)) { id ->
+        val dao = db.mediaSourceDao()
+        val fid = folder.folderFid
+        val complete = folder.scanStatus == FolderScanStatus.COMPLETE
+        if (folder.accountId != id || folder.sourceKey != sourceKey || fid.isBlank() ||
+            complete != (completeFiles != null) ||
+            !dao.canScan(id, sourceKey, expectedConfigVersion, scanBatchId, fid, folder.parentFid)
+        ) return@write FolderWriteResult(true)
+
+        val files = completeFiles?.map { file ->
+            if (file.accountId != id || file.sourceKey != sourceKey || file.fileFid.isBlank() ||
+                file.parentFolderFid != fid
+            ) return@write FolderWriteResult(true)
+            file.copy(lastSeenBatchId = scanBatchId, missingCheckCount = 0, lastMissingBatchId = 0)
+        }
+        dao.upsertScannedFolder(folder.copy(
+            lastScanBatchId = scanBatchId,
+            lastCompleteCheckAt = if (complete) folder.lastCompleteCheckAt else dao.lastCompleteCheck(id, sourceKey, fid) ?: 0L
+        ))
+        if (files != null) {
+            val links = db.workFileDao()
+            links.upsertFiles(files)
+            if (allowMissingConfirm) {
+                links.markMissing(id, sourceKey, fid, scanBatchId)
+                // A later folder in a multi-folder scan can still claim this file and its work link.
+                if (!deferPruneUntilFinish) pruneMissing(id, sourceKey, fid, scanBatchId)
+            }
+        }
+        FolderWriteResult(false)
+    }
+
+    private suspend fun pruneMissing(id: String, key: String, parent: String?, batch: Long) {
+        val dao = db.workFileDao()
+        for (fids in dao.confirmedMissing(id, key, parent, batch).chunked(900)) {
+            dao.deleteFileLinks(id, fids)
+            dao.deleteMissingFiles(id, key, fids)
+        }
+    }
 
     private suspend fun <T> resolveProgress(
         scope: SessionScope, resolve: ProgressResolver.(List<WatchProgressEntity>) -> T?

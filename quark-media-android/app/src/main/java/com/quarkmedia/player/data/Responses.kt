@@ -12,7 +12,20 @@ internal object Responses {
         "union_id", "unionId", "user_uid", "account_uid", "id")
     private val schemaKey = Regex("^[A-Za-z0-9_-]{1,32}$")
 
-    fun checkStatus(httpCode: Int, json: JSONObject? = null, allowEmptyOnBadRequest: Boolean = false) {
+    private fun parseRetryAfterMs(header: String?): Long {
+        val seconds = header?.trim().orEmpty()
+        if (seconds.isEmpty() || seconds.any { it !in '0'..'9' }) return 2_000L
+        // Clamp before multiplying, including digit strings larger than Long.MAX_VALUE.
+        return (seconds.toLongOrNull() ?: 60L).coerceIn(1L, 60L) * 1_000L
+    }
+
+    fun checkStatus(
+        httpCode: Int, json: JSONObject? = null, allowEmptyOnBadRequest: Boolean = false,
+        retryAfterHeader: String? = null
+    ) {
+        if (httpCode == 429 || json?.optInt("status") == 429 || json?.optInt("code") == 429) {
+            throw CloudError(Issue.RATE_LIMITED, parseRetryAfterMs(retryAfterHeader))
+        }
         val status = when {
             httpCode !in 200..299 -> httpCode
             json?.optInt("status") in 400..599 -> json?.optInt("status")
@@ -28,7 +41,7 @@ internal object Responses {
                 403 -> Issue.FORBIDDEN
                 404 -> Issue.MISSING
                 408 -> Issue.TIMEOUT
-                429, in 500..599 -> Issue.BUSY
+                in 500..599 -> Issue.BUSY
                 else -> Issue.UNSUPPORTED
             })
         }

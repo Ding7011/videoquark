@@ -211,14 +211,15 @@ internal suspend fun OkHttpClient.fetch(
                     val media = extractMediaCookie(res, now())
                     val redirects = generateSequence(res.priorResponse) { it.priorResponse }.count()
                     onHeaders(res.code, redirects, media.isNotEmpty())
+                    val retryAfter = res.header("Retry-After")
                     if (res.code == 400) {
                         val body = try { JSONObject(res.body?.string().orEmpty()) } catch (_: Exception) { null }
-                        Responses.checkStatus(res.code, body, allowEmptyOnBadRequest)
+                        Responses.checkStatus(res.code, body, allowEmptyOnBadRequest, retryAfter)
                         throw CloudError(Issue.UNSUPPORTED)
                     }
-                    Responses.checkStatus(res.code)
+                    Responses.checkStatus(res.code, retryAfterHeader = retryAfter)
                     val body = JSONObject(res.body?.string().orEmpty())
-                    Responses.checkStatus(res.code, body, allowEmptyOnBadRequest)
+                    Responses.checkStatus(res.code, body, allowEmptyOnBadRequest, retryAfter)
                     Payload(body, media)
                 }
                 cont.resume(payload)

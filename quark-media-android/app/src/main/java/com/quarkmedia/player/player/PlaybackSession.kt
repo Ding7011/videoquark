@@ -103,7 +103,7 @@ class MediaRecoveryController {
             val kind = when (e.issue) {
                 Issue.SESSION -> PlaybackErrorKind.ACCOUNT_SESSION_EXPIRED
                 Issue.FORBIDDEN -> PlaybackErrorKind.MEDIA_FORBIDDEN
-                Issue.NETWORK, Issue.TIMEOUT, Issue.BUSY -> PlaybackErrorKind.NETWORK
+                Issue.NETWORK, Issue.TIMEOUT, Issue.BUSY, Issue.RATE_LIMITED -> PlaybackErrorKind.NETWORK
                 else -> return expired(snapshot)
             }
             return RecoveryOutcome.Failed(kind, kind != PlaybackErrorKind.NETWORK, snapshot.positionMs)
