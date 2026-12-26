@@ -495,8 +495,35 @@ interface MediaSourceDao {
     """)
     suspend fun setOnlineMetadataEnabled(accountId: String, sourceKey: String, enabled: Boolean): Int
 
+    @Query("""
+        UPDATE media_sources SET enabled = :enabled, configVersion = configVersion + 1
+        WHERE accountId = :accountId AND sourceKey = :sourceKey AND enabled != :enabled
+    """)
+    suspend fun setEnabled(accountId: String, sourceKey: String, enabled: Boolean): Int
+
+    @Query("""
+        UPDATE media_sources SET modeHint = :modeHint, configVersion = configVersion + 1
+        WHERE accountId = :accountId AND sourceKey = :sourceKey AND modeHint != :modeHint
+    """)
+    suspend fun setModeHint(accountId: String, sourceKey: String, modeHint: String): Int
+
+    @Query("""
+        UPDATE media_sources SET configVersion = configVersion + 1
+        WHERE accountId = :accountId AND sourceKey = :sourceKey
+    """)
+    suspend fun bumpConfigVersion(accountId: String, sourceKey: String): Int
+
+    @Query("UPDATE media_sources SET configVersion = configVersion + 1 WHERE accountId = :accountId")
+    suspend fun bumpAllConfigVersions(accountId: String): Int
+
     @Query("SELECT * FROM excluded_folders WHERE accountId = :accountId ORDER BY addedAt, folderFid")
     suspend fun listExcludedFolders(accountId: String): List<ExcludedFolderEntity>
+
+    @Query("SELECT * FROM excluded_folders WHERE accountId = :accountId ORDER BY addedAt, folderFid")
+    fun observeExcludedFolders(accountId: String): Flow<List<ExcludedFolderEntity>>
+
+    @Query("DELETE FROM excluded_folders WHERE accountId = :accountId AND folderFid = :folderFid")
+    suspend fun deleteExcludedFolder(accountId: String, folderFid: String): Int
 
     @Upsert
     suspend fun upsertExcludedFolder(folder: ExcludedFolderEntity)

@@ -686,4 +686,34 @@ class MediaDatabaseTest {
         assertEquals(TmdbMatchStatus.PENDING, reset.tmdbStatus)
         assertFalse(reset.tmdbMatched)
     }
+
+    @Test
+    fun mediaSourceOverlapExclusionsLocalOnlyAndSmallFileTogglePersistAcrossReopen() = scenario {
+        val scope = store.activate(accountA)
+        val added = store.addMediaSource(
+            scope, rootFid = "f_media", displayName = "影视", pathText = "/影视",
+            modeHint = SourceModeHint.AUTO, onlineMetadataEnabled = false, ancestorFids = listOf("0"), nowMs = 10L
+        )
+        assertTrue(added is com.quarkmedia.player.domain.AddSourceResult.Added)
+
+        // Child overlap is rejected inside Room transaction.
+        val childConflict = store.addMediaSource(
+            scope, rootFid = "f_sub", displayName = "科幻", pathText = "/影视/科幻",
+            modeHint = SourceModeHint.MOVIE, onlineMetadataEnabled = true, ancestorFids = listOf("0", "f_media")
+        )
+        assertTrue(childConflict is com.quarkmedia.player.domain.AddSourceResult.Conflict)
+
+        assertTrue(store.addExcludedFolder(scope, "f_album", "fid:f_media", "相册", "/影视/相册", 20L))
+        assertTrue(store.setFilterSmallFiles(scope, true))
+
+        val reopened = reopen()
+        val persisted = store.listMediaSources(reopened).single()
+        assertEquals("f_media", persisted.rootFid)
+        assertFalse(persisted.onlineMetadataEnabled)
+        assertEquals(listOf("f_album"), store.listExcludedFolders(reopened).map { it.folderFid })
+        assertTrue(store.loadPreferences(reopened).filterSmallFiles)
+
+        assertTrue(store.removeExcludedFolder(reopened, "f_album"))
+        assertTrue(store.listExcludedFolders(reopened).isEmpty())
+    }
 }

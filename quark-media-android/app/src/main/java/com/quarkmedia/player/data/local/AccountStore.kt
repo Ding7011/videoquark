@@ -6,6 +6,8 @@ import com.quarkmedia.player.data.ScanMode
 import com.quarkmedia.player.data.tmdb.TmdbCatalog
 import com.quarkmedia.player.data.tmdb.TmdbMatch
 import com.quarkmedia.player.domain.AccountKey
+import com.quarkmedia.player.domain.AddSourceResult
+import com.quarkmedia.player.domain.MediaSourceValidator
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -92,6 +94,14 @@ class AccountStore(private val db: MediaDatabase) {
 
     suspend fun loadPreferences(scope: SessionScope): AccountPrefEntity =
         read(scope) { db.accountPrefDao().get(it) ?: AccountPrefEntity(it) } ?: AccountPrefEntity("")
+
+    fun observePreferences(scope: SessionScope): Flow<AccountPrefEntity> =
+        observe(scope, AccountPrefEntity("")) { id ->
+            db.accountPrefDao().observe(id).map { it ?: AccountPrefEntity(id) }
+        }
+
+    suspend fun setFilterSmallFiles(scope: SessionScope, enabled: Boolean): Boolean =
+        updatePreferences(scope) { old -> old.copy(filterSmallFiles = enabled) }
 
     suspend fun saveDirectoryNames(scope: SessionScope, tvDir: String, movieDir: String): Boolean =
         updatePreferences(scope) { old ->
@@ -318,6 +328,100 @@ class AccountStore(private val db: MediaDatabase) {
 
     suspend fun setSourceOnlineMetadataEnabled(scope: SessionScope, sourceKey: String, enabled: Boolean): Boolean =
         write(scope, false) { db.mediaSourceDao().setOnlineMetadataEnabled(it, sourceKey, enabled) > 0 }
+
+    suspend fun setSourceEnabled(scope: SessionScope, sourceKey: String, enabled: Boolean): Boolean =
+        write(scope, false) { db.mediaSourceDao().setEnabled(it, sourceKey, enabled) > 0 }
+
+    suspend fun setSourceModeHint(scope: SessionScope, sourceKey: String, modeHint: String): Boolean =
+        write(scope, false) { id ->
+            if (modeHint != SourceModeHint.AUTO && !MediaType.isValid(modeHint)) return@write false
+            db.mediaSourceDao().setModeHint(id, sourceKey, modeHint) > 0
+        }
+
+    suspend fun addMediaSource(
+        scope: SessionScope,
+        rootFid: String,
+        displayName: String,
+        pathText: String,
+        modeHint: String,
+        onlineMetadataEnabled: Boolean,
+        ancestorFids: List<String>,
+        nowMs: Long = System.currentTimeMillis()
+    ): AddSourceResult = write(scope, AddSourceResult.Rejected) { id ->
+        val cleanFid = rootFid.trim()
+        val cleanName = displayName.trim()
+        if (cleanFid.isEmpty() || cleanName.isEmpty()) return@write AddSourceResult.Rejected
+        if (modeHint != SourceModeHint.AUTO && !MediaType.isValid(modeHint)) return@write AddSourceResult.Rejected
+        val dao = db.mediaSourceDao()
+        val existing = dao.list(id)
+        val scanned = dao.listScannedFolders(id)
+        val normalizedPath = MediaSourceValidator.normalizePath(pathText.ifBlank { cleanName })
+        val conflict = MediaSourceValidator.findConflict(
+            candidateFid = cleanFid,
+            candidatePath = normalizedPath,
+            candidateAncestorFids = ancestorFids,
+            existingSources = existing,
+            scannedFolders = scanned
+        )
+        if (conflict != null) return@write AddSourceResult.Conflict(conflict)
+
+        val entity = MediaSourceEntity(
+            accountId = id,
+            sourceKey = "fid:$cleanFid",
+            rootFid = cleanFid,
+            targetName = cleanName,
+            displayName = cleanName,
+            pathText = normalizedPath,
+            modeHint = modeHint,
+            enabled = true,
+            onlineMetadataEnabled = onlineMetadataEnabled,
+            configVersion = 1L,
+            addedAt = nowMs
+        )
+        dao.upsert(entity)
+        val prefs = db.accountPrefDao().get(id) ?: AccountPrefEntity(id)
+        if (!prefs.sourcesMigrated) db.accountPrefDao().upsert(prefs.copy(sourcesMigrated = true))
+        AddSourceResult.Added(entity)
+    }
+
+    fun observeExcludedFolders(scope: SessionScope): Flow<List<ExcludedFolderEntity>> =
+        observe(scope, emptyList()) { db.mediaSourceDao().observeExcludedFolders(it) }
+
+    suspend fun addExcludedFolder(
+        scope: SessionScope,
+        folderFid: String,
+        sourceKey: String,
+        displayName: String,
+        pathText: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean = write(scope, false) { id ->
+        val cleanFid = folderFid.trim()
+        if (cleanFid.isEmpty() || cleanFid == "0") return@write false
+        val dao = db.mediaSourceDao()
+        dao.upsertExcludedFolder(
+            ExcludedFolderEntity(
+                accountId = id,
+                folderFid = cleanFid,
+                sourceKey = sourceKey,
+                displayName = displayName.trim().ifEmpty { cleanFid },
+                pathText = MediaSourceValidator.normalizePath(pathText.ifBlank { displayName }),
+                addedAt = nowMs
+            )
+        )
+        if (sourceKey.isNotBlank()) dao.bumpConfigVersion(id, sourceKey) else dao.bumpAllConfigVersions(id)
+        true
+    }
+
+    suspend fun removeExcludedFolder(scope: SessionScope, folderFid: String): Boolean =
+        write(scope, false) { id ->
+            val dao = db.mediaSourceDao()
+            if (dao.deleteExcludedFolder(id, folderFid) == 0) return@write false
+            dao.bumpAllConfigVersions(id)
+            true
+        }
+
+    suspend fun listAllScannedFolders(scope: SessionScope): List<ScannedFolderEntity> =
+        read(scope) { db.mediaSourceDao().listScannedFolders(it) }.orEmpty()
 
     suspend fun resolvePendingSource(
         scope: SessionScope, sourceKey: String, rootFid: String, expectedConfigVersion: Long? = null

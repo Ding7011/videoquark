@@ -54,6 +54,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
+private const val SMALL_VIDEO_THRESHOLD_BYTES = 30L * 1024L * 1024L
+
 @UnstableApi
 class AppActivity : ComponentActivity() {
     private val model by viewModels<AppSessionViewModel>()
@@ -93,7 +95,13 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
         val folder = snapshot.folder
         val source = snapshot.source
         val history = accountStore.folderHistory(snapshot.scope, folder) ?: return@withContext
-        val result = WorkAggregator.aggregate(folder, history.ancestorNames, snapshot.files, source,
+        val filterSmall = accountStore.loadPreferences(snapshot.scope).filterSmallFiles
+        val files = if (filterSmall) {
+            snapshot.files.filter { it.sizeBytes <= 0L || it.sizeBytes >= SMALL_VIDEO_THRESHOLD_BYTES }
+        } else {
+            snapshot.files
+        }
+        val result = WorkAggregator.aggregate(folder, history.ancestorNames, files, source,
             history.works, history.links)
         accountStore.commitFolderAggregation(snapshot.scope, source.sourceKey, source.configVersion,
             folder.lastScanBatchId, folder.folderFid, result.works, result.workFiles)
