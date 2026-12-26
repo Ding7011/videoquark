@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -446,4 +448,174 @@ internal fun AccountSwitcherMenu(
         },
         anchor = anchor
     )
+}
+
+@UnstableApi
+@Composable
+internal fun RailAccountSwitcherButton(
+    model: AppSessionViewModel,
+    currentRoute: AppRoute,
+    settingsLeave: SettingsLeaveController,
+    onOpenSettings: () -> Unit
+) {
+    val accounts by model.savedAccounts.collectAsStateWithLifecycle()
+    val snapshot by model.activeSessionState.collectAsStateWithLifecycle()
+    if (snapshot.isGuest || accounts.isEmpty()) return
+    val currentAccount = accounts.firstOrNull { it.accountId == snapshot.accountId } ?: return
+    val expired = currentAccount.sessionStatus == AccountSessionStatus.EXPIRED ||
+        snapshot.authState == SessionAuthState.Expired ||
+        snapshot.authState == SessionAuthState.IdentityMismatch
+    var expanded by remember(snapshot.scope) { mutableStateOf(false) }
+    val palette = QuarkTheme.palette
+    val guard: (() -> Unit) -> Unit = { proceed ->
+        if (currentRoute == AppRoute.Settings) settingsLeave.requestLeave(proceed) else proceed()
+    }
+
+    AccountSwitcherMenu(
+        model = model,
+        expanded = expanded,
+        onDismiss = { expanded = false },
+        beforeAction = guard,
+        onOpenSettings = if (currentRoute != AppRoute.Settings) onOpenSettings else null
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 56.dp, max = 72.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .clickable { expanded = true }
+                .padding(horizontal = 4.dp, vertical = 6.dp)
+                .semantics { contentDescription = "切换夸克账号，当前 ${currentAccount.label}" },
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            AccountAvatar(currentAccount, size = 34.dp, showExpiredDot = expired)
+            Text(
+                text = currentAccount.label,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (expired) palette.alert else palette.sub,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@UnstableApi
+@Composable
+internal fun PhoneAccountSwitcherSheet(
+    model: AppSessionViewModel,
+    onDismiss: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val rows by model.savedAccounts.collectAsStateWithLifecycle()
+    val active by model.activeSessionState.collectAsStateWithLifecycle()
+    val palette = QuarkTheme.palette
+    val atLimit = rows.size >= MAX_SAVED_ACCOUNTS
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = palette.card,
+        shape = RoundedCornerShape(topStart = QuarkSpacing.SheetRadius, topEnd = QuarkSpacing.SheetRadius)
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            Text(
+                "切换夸克账号",
+                style = MaterialTheme.typography.titleLarge,
+                color = palette.ink,
+                modifier = Modifier.padding(bottom = 12.dp)
+            )
+            rows.forEachIndexed { index, row ->
+                if (index > 0) HorizontalDivider(color = palette.rule)
+                val isCurrent = row.accountId == active.accountId
+                val (statusLabel, isAlert) = accountStatusText(row, active)
+                val expired = row.sessionStatus == AccountSessionStatus.EXPIRED ||
+                    (isCurrent && (active.authState == SessionAuthState.Expired ||
+                        active.authState == SessionAuthState.IdentityMismatch))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            onDismiss()
+                            if (isCurrent) {
+                                if (expired) model.requestReauth()
+                            } else {
+                                model.switchAccount(row.accountId)
+                            }
+                        }
+                        .padding(vertical = 12.dp, horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    AccountAvatar(row, size = 40.dp, showExpiredDot = expired)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                row.label,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (isCurrent) palette.brand else palette.ink,
+                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            row.vipLabel?.let { AccountVipBadge(it) }
+                        }
+                        val sub = buildString {
+                            if (row.alias.isNotBlank() && row.alias != row.displayName) {
+                                append(row.displayName)
+                                append(" · ")
+                            }
+                            append(statusLabel)
+                        }
+                        Text(
+                            sub,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isAlert) palette.alert else palette.sub,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (isCurrent) {
+                        Icon(QuarkIcons.Check, contentDescription = "当前账号", tint = palette.brand)
+                    }
+                }
+            }
+            HorizontalDivider(Modifier.padding(vertical = 8.dp), color = palette.rule)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onOpenSettings()
+                    },
+                    modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) { Text("管理账号") }
+                Button(
+                    onClick = {
+                        onDismiss()
+                        model.addAccount()
+                    },
+                    enabled = !atLimit,
+                    modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text(if (atLimit) "已达上限 ($MAX_SAVED_ACCOUNTS)" else "+ 添加账号")
+                }
+            }
+        }
+    }
 }

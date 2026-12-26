@@ -449,4 +449,25 @@ class MultiAccountSessionTest {
         assertEquals(detail, restored.current)
         assertEquals(AppRoute.MovieLibrary, restored.forSession(SessionScope(AccountKey("B"), 11)).current)
     }
+
+    @Test fun accountUiHelpersFormatInitialsAndStatusAccurately() {
+        assertEquals("主", accountInitial("主力 4K 盘"))
+        assertEquals("A", accountInitial("  anime "))
+        assertEquals("夸", accountInitial("   "))
+
+        val accA = SavedAccountEntity("A", "夸克账号 1", alias = "主力盘", sessionStatus = AccountSessionStatus.ACTIVE)
+        val accB = SavedAccountEntity("B", "夸克账号 2", sessionStatus = AccountSessionStatus.EXPIRED)
+        val verifying = ActiveSessionState(SessionScope(AccountKey("A"), 1), authState = SessionAuthState.Verifying)
+        assertEquals("当前账号 · 校验中…" to false, accountStatusText(accA, verifying))
+        assertEquals("登录已失效" to true, accountStatusText(accB, verifying))
+
+        val verified = verifying.copy(authState = SessionAuthState.Verified)
+        assertEquals("当前使用" to false, accountStatusText(accA, verified))
+
+        val mismatch = verifying.copy(authState = SessionAuthState.IdentityMismatch)
+        assertEquals("身份不符，需重新验证" to true, accountStatusText(accA, mismatch))
+
+        val transient = verifying.copy(authState = SessionAuthState.TransientError(Issue.NETWORK))
+        assertEquals("当前账号 · 网络待重试" to true, accountStatusText(accA, transient))
+    }
 }

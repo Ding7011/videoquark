@@ -530,7 +530,9 @@ fun AppNavHost(
                         CompositionLocalProvider(LocalNavigationRailActive provides true) {
                             Row(Modifier.fillMaxSize().background(QuarkTheme.palette.paper)) {
                                 KinoNavigationRail(
+                                    model = model,
                                     currentRoute = route,
+                                    settingsLeave = settingsLeave,
                                     onSelectTab = openTab,
                                     onSelectSettings = openSettings
                                 )
@@ -616,9 +618,12 @@ internal fun SessionNotice(
     SessionNoticeBanner(model, session, reauth)
 }
 
+@UnstableApi
 @Composable
 private fun KinoNavigationRail(
+    model: AppSessionViewModel,
     currentRoute: AppRoute,
+    settingsLeave: SettingsLeaveController,
     onSelectTab: (String) -> Unit,
     onSelectSettings: () -> Unit
 ) {
@@ -670,6 +675,13 @@ private fun KinoNavigationRail(
             )
             Spacer(Modifier.height(8.dp))
             Spacer(Modifier.weight(1f))
+            RailAccountSwitcherButton(
+                model = model,
+                currentRoute = currentRoute,
+                settingsLeave = settingsLeave,
+                onOpenSettings = onSelectSettings
+            )
+            Spacer(Modifier.height(6.dp))
             val settingsSelected = currentRoute == AppRoute.Settings
             NavigationRailItem(
                 selected = settingsSelected,

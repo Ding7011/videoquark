@@ -85,6 +85,7 @@ fun LibraryScreen(
         }
     )
     val snapshot by sessionModel.activeSessionState.collectAsStateWithLifecycle()
+    val savedAccounts by sessionModel.savedAccounts.collectAsStateWithLifecycle()
     val session = snapshot.scope
     val state by key(model) { model.uiState.collectAsStateWithLifecycle() }
     val keyword by key(model) { model.keyword.collectAsStateWithLifecycle() }
@@ -115,6 +116,15 @@ fun LibraryScreen(
     var filterOpen by remember(mediaType, state.generation) { mutableStateOf(false) }
     var draftFilter by remember(mediaType, state.generation) { mutableStateOf(LibraryFilterState()) }
     var workActionTarget by remember(mediaType, state.generation) { mutableStateOf<LibraryItemEntity?>(null) }
+    var phoneAccountSheetOpen by remember(state.generation) { mutableStateOf(false) }
+    val quickSwitchAccount = if (!inRail && !state.guest && savedAccounts.size >= 2) {
+        savedAccounts.firstOrNull { it.accountId == snapshot.accountId }
+    } else null
+    val quickSwitchExpired = quickSwitchAccount != null && (
+        quickSwitchAccount.sessionStatus == com.quarkmedia.player.data.local.AccountSessionStatus.EXPIRED ||
+            snapshot.authState == SessionAuthState.Expired ||
+            snapshot.authState == SessionAuthState.IdentityMismatch
+        )
 
     fun openFilterPanel() {
         draftFilter = state.filter
@@ -157,7 +167,10 @@ fun LibraryScreen(
                         openSettings = openSettings,
                         openFilter = ::openFilterPanel,
                         inRail = inRail,
-                        contentWidth = effectiveGridWidth
+                        contentWidth = effectiveGridWidth,
+                        quickSwitchAccount = quickSwitchAccount,
+                        quickSwitchExpired = quickSwitchExpired,
+                        onOpenQuickAccountSheet = { phoneAccountSheetOpen = true }
                     )
                     if (!state.guest && state.facets.genres.isNotEmpty()) {
                         QuickGenreBar(
@@ -346,6 +359,14 @@ fun LibraryScreen(
         }
     }
 
+    if (phoneAccountSheetOpen && !inRail && !state.guest && savedAccounts.size >= 2) {
+        PhoneAccountSwitcherSheet(
+            model = sessionModel,
+            onDismiss = { phoneAccountSheetOpen = false },
+            onOpenSettings = openSettings
+        )
+    }
+
     workActionTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { workActionTarget = null },
@@ -436,7 +457,10 @@ private fun LibraryHeader(
     openSettings: () -> Unit,
     openFilter: () -> Unit,
     inRail: Boolean,
-    contentWidth: Dp
+    contentWidth: Dp,
+    quickSwitchAccount: com.quarkmedia.player.data.local.SavedAccountEntity? = null,
+    quickSwitchExpired: Boolean = false,
+    onOpenQuickAccountSheet: () -> Unit = {}
 ) {
     val palette = QuarkTheme.palette
     val touch = Modifier.size(QuarkSpacing.MinTouchTarget)
@@ -490,6 +514,16 @@ private fun LibraryHeader(
                 KinoBrandMark(Modifier.padding(start = 10.dp).size(22.dp, 20.dp))
             }
             LibraryRefreshButton(state, refresh)
+            if (quickSwitchAccount != null) {
+                IconButton(
+                    onClick = onOpenQuickAccountSheet,
+                    modifier = touch.semantics {
+                        contentDescription = "切换夸克账号，当前 ${quickSwitchAccount.label}"
+                    }
+                ) {
+                    AccountAvatar(quickSwitchAccount, size = 30.dp, showExpiredDot = quickSwitchExpired)
+                }
+            }
             if (!inRail) {
                 IconButton(onClick = openSettings, modifier = touch) {
                     Icon(QuarkIcons.Gear, "设置", tint = palette.ink)
