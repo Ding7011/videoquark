@@ -11,7 +11,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.quarkmedia.player.data.local.*
 import com.quarkmedia.player.data.local.MediaType.MOVIE
 import com.quarkmedia.player.data.local.MediaType.TV
-import com.quarkmedia.player.domain.AccountKey
+import com.quarkmedia.player.domain.*
+import com.quarkmedia.player.data.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.produceIn
@@ -673,11 +674,13 @@ class MediaDatabaseTest {
         assertEquals(45L, store.resolveHomeResume(scope, MOVIE)?.record?.positionMs)
         assertNull(store.resolveHomeResume(scope, TV))
 
-        // Late TMDB response attempting to flip back to TV is blocked by manual pin.
-        assertTrue(store.updateWorkTmdbResult(scope, work.workId, updatedSource.configVersion, pinned.sourceNameHash,
+        // Late TMDB response attempting to flip back to TV is rejected cleanly by manual pin (no cross-type TMDB leak).
+        assertFalse(store.updateWorkTmdbResult(scope, work.workId, updatedSource.configVersion, pinned.sourceNameHash,
             match, checkedAt = 40L, allowReclassify = true))
-        assertEquals(MOVIE, requireNotNull(store.getWork(scope, work.workId)).mediaType)
-        assertEquals(ClassificationSource.MANUAL, requireNotNull(store.getWork(scope, work.workId)).classificationSource)
+        val afterLate = requireNotNull(store.getWork(scope, work.workId))
+        assertEquals(MOVIE, afterLate.mediaType)
+        assertEquals(ClassificationSource.MANUAL, afterLate.classificationSource)
+        assertNull(afterLate.tmdbId)
 
         // Reset for re-identify clears TMDB fields while preserving manual pin.
         assertTrue(store.resetWorkForReidentify(scope, work.workId))
@@ -689,7 +692,7 @@ class MediaDatabaseTest {
 
     @Test
     fun mediaSourceOverlapExclusionsLocalOnlyAndSmallFileTogglePersistAcrossReopen() = scenario {
-        val scope = store.activate(accountA)
+        val scope = migrate { }
         val added = store.addMediaSource(
             scope, rootFid = "f_media", displayName = "影视", pathText = "/影视",
             modeHint = SourceModeHint.AUTO, onlineMetadataEnabled = false, ancestorFids = listOf("0"), nowMs = 10L
@@ -716,4 +719,188 @@ class MediaDatabaseTest {
         assertTrue(store.removeExcludedFolder(reopened, "f_album"))
         assertTrue(store.listExcludedFolders(reopened).isEmpty())
     }
+
+    @Test fun auditOldRootIsNotReactivated() = scenario {
+        val scope = migrate {
+            prefs("new", "movies")
+            execSQL("INSERT INTO sync_meta VALUES (?, 'tv', 'old', 8, 11, 0)", arrayOf(id))
+        }
+        assertEquals(setOf("new", "movies"), store.listMediaSources(scope).filter { it.enabled }.map { it.rootFid }.toSet())
+    }
+
+    @Test fun auditRenamedRootRemainsPending() = scenario {
+        val scope = migrate {
+            prefs(null, "movies")
+            execSQL("INSERT INTO sync_meta VALUES (?, 'tv', 'old', 8, 11, 0)", arrayOf(id))
+        }
+        assertEquals(1, store.listMediaSources(scope).count { it.rootFid == null && it.modeHint == TV })
+    }
+
+    private inner class AuditDrive : Drive {
+        var root = listOf(Entry("a", "AAA", true), Entry("b", "BBB", true))
+        var a = listOf(Entry("v", "Alpha.2021.mkv", false, 700000000L))
+        var b = emptyList<Entry>()
+        var bFails = false
+        var onA: suspend () -> Unit = {}
+        val visits = java.util.Collections.synchronizedList(mutableListOf<String>())
+        override suspend fun list(folder: String, page: Int): Page {
+            visits.add(folder)
+            return Page(when (folder) {
+                "src" -> root
+                "a" -> {onA(); a}
+                "b" -> if (bFails) throw CloudError(Issue.NETWORK) else b
+                else -> error("unexpected")
+            }, false)
+        }
+        override suspend fun begin(): LoginChallenge = error("unexpected")
+        override suspend fun poll(code: LoginChallenge): Scan = error("unexpected")
+        override suspend fun authorize(confirmed: Scan.Confirmed): AccountKey = error("unexpected")
+        override suspend fun streams(entry: Entry): List<Stream> = error("unexpected")
+        override fun close() = Unit
+    }
+    private suspend fun auditCommit(s: ScannedFolderSnapshot, beforeWrite: suspend () -> Unit = {}): Boolean {
+        val h = requireNotNull(store.folderHistory(s.scope, s.folder))
+        val files = if (store.loadPreferences(s.scope).filterSmallFiles) s.files.filter { it.sizeBytes <= 0L || it.sizeBytes >= 30L*1024L*1024L } else s.files
+        val r = WorkAggregator.aggregate(s.folder, h.ancestorNames, files, s.source, h.works, h.links)
+        beforeWrite()
+        return store.commitFolderAggregation(s.scope, s.source.sourceKey, s.source.configVersion,
+            s.folder.lastScanBatchId, s.folder.folderFid, r.works, r.workFiles)
+    }
+    private inner class AuditFixture(tasks: CoroutineScope) {
+        val scope = store.activate(accountA)
+        val drive = AuditDrive()
+        var preWrite: suspend () -> Unit = {}
+        val scanner = AccountScanCoordinator(AccountStoreScanStore(store), tasks, onFolderComplete = { s ->
+            check(auditCommit(s) { if (s.folder.folderFid == "a" && s.files.isNotEmpty()) preWrite() })
+        })
+        suspend fun setup() {
+            store.addMediaSource(scope, "src", "Films", "/Films", SourceModeHint.AUTO, false, listOf("0"))
+            scan()
+            assertEquals(1, store.listActiveWorks(scope, MOVIE).size)
+        }
+        suspend fun scan(mode: ScanMode = ScanMode.DEEP) {
+            scanner.requestScan(scope, drive, mode)
+            scanner.state.first { !it.running }
+            if (!drive.bFails) assertNull(scanner.state.value.lastIssue)
+        }
+    }
+    @Test fun auditMoveToFailedBranch() = scenario {
+        val f = AuditFixture(this)
+        f.setup()
+        f.drive.b = f.drive.a
+        f.drive.a = emptyList()
+        f.drive.bFails = true
+        repeat(2) { f.scan() }
+        assertEquals("1", scalar("SELECT COUNT(*) FROM work_files WHERE fileFid='v'"))
+    }
+    @Test fun auditRenamedTreeScope() = scenario {
+        val f = AuditFixture(this)
+        f.setup()
+        f.drive.root = listOf(Entry("b", "BBB", true))
+        repeat(2) { f.scan() }
+        f.drive.visits.clear()
+        f.scan(ScanMode.ROUTINE)
+        assertFalse("requested orphaned folder: " + f.drive.visits, f.drive.visits.contains("a"))
+    }
+    @Test fun auditLateAggregateAfterPin() = scenario {
+        val f = AuditFixture(this)
+        f.setup()
+        val w = store.listActiveWorks(f.scope, MOVIE).single()
+        f.preWrite = { assertTrue(store.pinWorkMediaType(f.scope, w.workId, TV)) }
+        f.scan()
+        assertEquals(TV, store.getWork(f.scope, w.workId)?.userPinnedMediaType)
+    }
+    @Test fun auditCacheAfterQuick() = scenario {
+        val f = AuditFixture(this)
+        f.setup()
+        f.scan(ScanMode.QUICK)
+        assertEquals(1, store.listCompleteFolderSnapshots(f.scope).count { it.folder.folderFid == "a" })
+    }
+    @Test fun auditReaggregateOlderCompleteFolder() = scenario {
+        val f = AuditFixture(this)
+        f.setup()
+        val src = store.listMediaSources(f.scope).single()
+        requireNotNull(store.beginSourceScanBatch(f.scope, src.sourceKey, src.configVersion, 12))
+        val snapshot = store.listCompleteFolderSnapshots(f.scope).single { it.folder.folderFid == "a" }
+        assertFalse("online commit must still reject stale batch", auditCommit(snapshot))
+        assertTrue(
+            "offline reaggregation succeeds for older complete snapshot",
+            store.reaggregateFolderOffline(f.scope, snapshot.source.sourceKey, snapshot.source.configVersion, snapshot.folder.folderFid)
+        )
+    }
+    @Test fun auditPendingDeepAfterModeChange() = scenario {
+        val f = AuditFixture(this)
+        f.setup()
+        var once = false
+        f.drive.onA = {
+            if(!once){
+                once = true
+                assertTrue(store.setSourceModeHint(f.scope, "fid:src", TV))
+                f.scanner.requestScan(f.scope, f.drive, ScanMode.DEEP, setOf("fid:src"))
+            }
+        }
+        f.scan()
+        assertEquals(1, store.listActiveWorks(f.scope, TV).size)
+    }
+
+    @Test fun auditVersionsSurviveRoundTrip() = scenario {
+        val f = AuditFixture(this)
+        f.drive.a = listOf("E01.1080P.mkv","E01.4K.mkv","E02.1080P.mkv").mapIndexed { i, name ->
+            Entry("video$i", name, false, 700000000L)
+        }
+        store.addMediaSource(f.scope, "src", "Films", "/Films", SourceModeHint.AUTO, false, listOf("0"))
+        f.scan()
+        val w = store.listActiveWorks(f.scope, TV).single()
+        assertEquals(2, w.actualEpisodeCount)
+        assertTrue(store.pinWorkMediaType(f.scope, w.workId, MOVIE))
+        assertTrue(store.pinWorkMediaType(f.scope, w.workId, TV))
+        assertEquals("episode count after round trip", 2, store.getWork(f.scope, w.workId)?.actualEpisodeCount)
+    }
+
+    private fun auditMovieMatch() = com.quarkmedia.player.data.tmdb.TmdbMatch(
+        tmdbId = "422", seasonNumber = 1, posterUrl = null,
+        year = "2021", rating = "8", overview = "movie-only", mediaType = MOVIE,
+        genreIds = listOf(28), regionCodes = listOf("US")
+    )
+
+    @Test fun auditLateMatchAfterPin() = scenario {
+        val f = AuditFixture(this)
+        f.setup()
+        assertTrue(store.setSourceOnlineMetadataEnabled(f.scope, "fid:src", true))
+        val src = store.listMediaSources(f.scope).single()
+        val w = store.listActiveWorks(f.scope, MOVIE).single()
+        assertTrue(store.pinWorkMediaType(f.scope, w.workId, TV))
+        store.updateWorkTmdbResult(f.scope, w.workId, src.configVersion, w.sourceNameHash, auditMovieMatch(), 123L, true)
+        val tv = store.listActiveWorks(f.scope, TV).single()
+        assertEquals(TV,tv.userPinnedMediaType)
+        assertNull("movie metadata on TV after pin", tv.tmdbId)
+    }
+
+    @Test fun auditMatchAfterModeSwitch() = scenario {
+        val f = AuditFixture(this)
+        f.setup()
+        assertTrue(store.setSourceOnlineMetadataEnabled(f.scope, "fid:src", true))
+        val src = store.listMediaSources(f.scope).single()
+        val w = store.listActiveWorks(f.scope, MOVIE).single()
+        assertTrue(store.updateWorkTmdbResult(f.scope, w.workId, src.configVersion, w.sourceNameHash, auditMovieMatch(), 123L, true))
+        assertTrue(store.setSourceModeHint(f.scope, "fid:src", TV))
+        f.scan()
+        val tv = store.listActiveWorks(f.scope, TV).single()
+        assertNull("old movie metadata on TV after changed source hint", tv.tmdbId)
+    }
+
+    @Test fun auditFilterSmallPreservesPin() = scenario {
+        val f = AuditFixture(this)
+        f.drive.a = listOf(Entry("v", "Alpha.2021.mkv", false, 20000000L))
+        f.setup()
+        val w = store.listActiveWorks(f.scope, MOVIE).single()
+        assertTrue(store.pinWorkMediaType(f.scope, w.workId, TV))
+        assertTrue(store.setFilterSmallFiles(f.scope, true))
+        f.scan()
+        assertTrue(store.listActiveWorks(f.scope, TV).isEmpty())
+        assertTrue(store.setFilterSmallFiles(f.scope, false))
+        f.scan()
+        assertEquals("manual lock after small file filter", TV, store.getWork(f.scope, w.workId)?.userPinnedMediaType)
+    }
+
 }
