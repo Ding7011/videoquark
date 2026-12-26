@@ -1,6 +1,7 @@
 package com.quarkmedia.player.data.local
 
 import android.content.Context
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -9,6 +10,8 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Upsert
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 object MediaType {
@@ -18,15 +21,137 @@ object MediaType {
     internal fun isValid(value: String) = value == TV || value == MOVIE
 }
 
+object SourceModeHint {
+    const val AUTO = "auto"
+    const val TV = MediaType.TV
+    const val MOVIE = MediaType.MOVIE
+}
+
+object FolderScanStatus {
+    const val PENDING = "PENDING"
+    const val COMPLETE = "COMPLETE"
+    const val SKIPPED = "SKIPPED"
+    const val FAILED = "FAILED"
+    const val TRUNCATED = "TRUNCATED"
+    const val CANCELLED = "CANCELLED"
+}
+
+object TmdbMatchStatus {
+    const val PENDING = "PENDING"
+    const val MATCHED = "MATCHED"
+    const val MATCHED_NO_POSTER = "MATCHED_NO_POSTER"
+    const val NO_MATCH = "NO_MATCH"
+    const val FAILED = "FAILED"
+}
+
+object MetaEnrichStatus {
+    const val PENDING = "PENDING"
+    const val COMPLETE = "COMPLETE"
+    const val MISSING = "MISSING"
+    const val FAILED = "FAILED"
+}
+
+object ClassificationSource {
+    const val SOURCE_HINT = "SOURCE_HINT"
+    const val AUTO_RULE = "AUTO_RULE"
+    const val TMDB = "TMDB"
+    const val MANUAL = "MANUAL"
+}
+
+object WorkFileRole {
+    const val FEATURE = "FEATURE"
+    const val EPISODE = "EPISODE"
+    const val VERSION = "VERSION"
+    const val EXTRA = "EXTRA"
+}
+
+fun defaultLegacyWorkId(mediaType: String, dirFid: String, fid: String) = "v1:$mediaType:$dirFid:$fid"
+
 @Entity(tableName = "account_prefs", primaryKeys = ["accountId"])
 data class AccountPrefEntity(
     val accountId: String,
     val tvDirName: String = "电视剧",
     val movieDirName: String = "电影",
     val tvDirFid: String? = null,
-    val movieDirFid: String? = null
+    val movieDirFid: String? = null,
+    @ColumnInfo(defaultValue = "0") val sourcesMigrated: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val filterSmallFiles: Boolean = false
 ) {
     override fun toString() = "AccountPrefEntity"
+}
+
+@Entity(
+    tableName = "media_sources",
+    primaryKeys = ["accountId", "sourceKey"],
+    indices = [Index(value = ["accountId", "rootFid"], unique = true)]
+)
+data class MediaSourceEntity(
+    val accountId: String,
+    val sourceKey: String,
+    val rootFid: String? = null,
+    val targetName: String,
+    val displayName: String,
+    val pathText: String = "",
+    val modeHint: String = SourceModeHint.AUTO,
+    val enabled: Boolean = true,
+    val onlineMetadataEnabled: Boolean = true,
+    val configVersion: Long = 1L,
+    val addedAt: Long = 0L
+) {
+    override fun toString() = "MediaSourceEntity"
+}
+
+@Entity(tableName = "excluded_folders", primaryKeys = ["accountId", "folderFid"])
+data class ExcludedFolderEntity(
+    val accountId: String,
+    val folderFid: String,
+    val sourceKey: String,
+    val displayName: String,
+    val pathText: String = "",
+    val addedAt: Long = 0L
+) {
+    override fun toString() = "ExcludedFolderEntity"
+}
+
+@Entity(
+    tableName = "scanned_folders",
+    primaryKeys = ["accountId", "sourceKey", "folderFid"],
+    indices = [Index(value = ["accountId", "sourceKey", "lastCompleteCheckAt"])]
+)
+data class ScannedFolderEntity(
+    val accountId: String,
+    val sourceKey: String,
+    val folderFid: String,
+    val parentFid: String,
+    val folderName: String,
+    val pathText: String = "",
+    val depth: Int = 0,
+    val remoteUpdatedAt: Long = 0L,
+    val lastCompleteCheckAt: Long = 0L,
+    val lastScanBatchId: Long = 0L,
+    val scanStatus: String = FolderScanStatus.PENDING
+) {
+    override fun toString() = "ScannedFolderEntity"
+}
+
+@Entity(
+    tableName = "media_files",
+    primaryKeys = ["accountId", "fileFid"],
+    indices = [Index(value = ["accountId", "sourceKey", "parentFolderFid"])]
+)
+data class MediaFileEntity(
+    val accountId: String,
+    val fileFid: String,
+    val sourceKey: String,
+    val parentFolderFid: String,
+    val rawName: String,
+    val sizeBytes: Long,
+    val updatedAt: Long,
+    val lastSeenBatchId: Long,
+    val missingCheckCount: Int = 0,
+    val lastMissingBatchId: Long = 0L
+) {
+    override fun toString() = "MediaFileEntity"
 }
 
 @Entity(tableName = "sync_meta", primaryKeys = ["accountId", "mediaType", "dirFid"])
@@ -42,12 +167,26 @@ data class SyncMetaEntity(
     override fun toString() = "SyncMetaEntity"
 }
 
+@Entity(tableName = "source_sync_meta", primaryKeys = ["accountId", "sourceKey"])
+data class SourceSyncMetaEntity(
+    val accountId: String,
+    val sourceKey: String,
+    val latestScanBatchId: Long = 0L,
+    val lastQuickAt: Long = 0L,
+    val lastFullAt: Long = 0L,
+    val rrCursor: Long = 0L
+) {
+    override fun toString() = "SourceSyncMetaEntity"
+}
+
 @Entity(
     tableName = "library_items",
-    primaryKeys = ["accountId", "mediaType", "dirFid", "fid"],
+    primaryKeys = ["accountId", "workId"],
     indices = [
         Index(value = ["accountId", "mediaType", "dirFid", "updatedAt", "fid"]),
-        Index(value = ["accountId", "mediaType", "title"])
+        Index(value = ["accountId", "mediaType", "updatedAt", "workId"]),
+        Index(value = ["accountId", "mediaType", "title"]),
+        Index(value = ["accountId", "sourceKey"])
     ]
 )
 data class LibraryItemEntity(
@@ -72,16 +211,49 @@ data class LibraryItemEntity(
     val overview: String? = null,
     val tmdbMatched: Boolean = false,
     val tmdbCheckedAt: Long = 0L,
-    val sourceNameHash: String = ""
+    val sourceNameHash: String = "",
+    val workId: String = defaultLegacyWorkId(mediaType, dirFid, fid),
+    val sourceKey: String = "",
+    val primaryFolderFid: String? = null,
+    val legacyFid: String? = null,
+    val parentPath: String = "",
+    val recognitionName: String = "",
+    val genreIds: String = "",
+    val regionCodes: String = "",
+    val tmdbStatus: String = TmdbMatchStatus.PENDING,
+    val metaEnrichStatus: String = MetaEnrichStatus.PENDING,
+    val metaCheckedAt: Long = 0L,
+    val classificationSource: String = ClassificationSource.SOURCE_HINT,
+    val userPinnedMediaType: String? = null,
+    val groupingLocked: Boolean = false
 ) {
     init { require(MediaType.isValid(mediaType)) }
     override fun toString() = "LibraryItemEntity"
 }
 
 @Entity(
+    tableName = "work_files",
+    primaryKeys = ["accountId", "workId", "fileFid"],
+    indices = [Index(value = ["accountId", "fileFid"], unique = true)]
+)
+data class WorkFileEntity(
+    val accountId: String,
+    val workId: String,
+    val fileFid: String,
+    val role: String,
+    val sortOrder: Int = 0,
+    val episodeGroupKey: String = ""
+) {
+    override fun toString() = "WorkFileEntity"
+}
+
+@Entity(
     tableName = "watch_progress",
     primaryKeys = ["accountId", "mediaType", "containerFid", "fileFid"],
-    indices = [Index(value = ["accountId", "mediaType", "lastWatchedAt"])]
+    indices = [
+        Index(value = ["accountId", "mediaType", "lastWatchedAt"]),
+        Index(value = ["accountId", "fileFid", "lastWatchedAt"])
+    ]
 )
 data class WatchProgressEntity(
     val accountId: String,
@@ -148,6 +320,9 @@ interface LibraryDao {
     @Upsert
     suspend fun upsertAll(items: List<LibraryItemEntity>)
 
+    @Query("SELECT * FROM library_items WHERE accountId = :id AND workId IN (:workIds)")
+    suspend fun byWorkIds(id: String, workIds: List<String>): List<LibraryItemEntity>
+
     @Query("""
         UPDATE library_items SET tmdbId = :tmdbId, seasonNumber = :seasonNumber,
             posterUrl = :posterUrl, year = :year, rating = :rating, overview = :overview,
@@ -185,6 +360,122 @@ interface LibraryDao {
     suspend fun deleteForDirectory(accountId: String, mediaType: String, dirFid: String): Int
 }
 
+private const val SOURCES = """
+    SELECT * FROM media_sources WHERE accountId = :accountId ORDER BY addedAt, sourceKey
+"""
+
+@Dao
+interface MediaSourceDao {
+    @Query(SOURCES)
+    suspend fun list(accountId: String): List<MediaSourceEntity>
+
+    @Query(SOURCES)
+    fun observe(accountId: String): Flow<List<MediaSourceEntity>>
+
+    @Query("SELECT * FROM media_sources WHERE accountId = :accountId AND sourceKey = :sourceKey")
+    suspend fun get(accountId: String, sourceKey: String): MediaSourceEntity?
+
+    @Query("SELECT * FROM media_sources WHERE accountId = :accountId AND rootFid = :rootFid")
+    suspend fun byRoot(accountId: String, rootFid: String): MediaSourceEntity?
+
+    @Upsert
+    suspend fun upsert(source: MediaSourceEntity)
+
+    @Query("DELETE FROM media_sources WHERE accountId = :accountId AND sourceKey = :sourceKey")
+    suspend fun delete(accountId: String, sourceKey: String): Int
+
+    @Query("""
+        UPDATE media_sources SET onlineMetadataEnabled = :enabled, configVersion = configVersion + 1
+        WHERE accountId = :accountId AND sourceKey = :sourceKey AND onlineMetadataEnabled != :enabled
+    """)
+    suspend fun setOnlineMetadataEnabled(accountId: String, sourceKey: String, enabled: Boolean): Int
+
+    @Query("SELECT * FROM excluded_folders WHERE accountId = :accountId ORDER BY addedAt, folderFid")
+    suspend fun listExcludedFolders(accountId: String): List<ExcludedFolderEntity>
+
+    @Upsert
+    suspend fun upsertExcludedFolder(folder: ExcludedFolderEntity)
+
+    @Upsert
+    suspend fun upsertScannedFolder(folder: ScannedFolderEntity)
+
+    @Query("SELECT * FROM scanned_folders WHERE accountId = :accountId")
+    suspend fun listScannedFolders(accountId: String): List<ScannedFolderEntity>
+
+    @Query("UPDATE library_items SET sourceKey = :target WHERE accountId = :id AND sourceKey = :old")
+    suspend fun moveWorks(id: String, old: String, target: String)
+
+    @Query("UPDATE media_files SET sourceKey = :target WHERE accountId = :id AND sourceKey = :old")
+    suspend fun moveFiles(id: String, old: String, target: String)
+
+    @Query("UPDATE excluded_folders SET sourceKey = :target WHERE accountId = :id AND sourceKey = :old")
+    suspend fun moveExclusions(id: String, old: String, target: String)
+
+    // Keep the resolved source's scan state for overlapping folders and batches.
+    @Query("UPDATE OR IGNORE scanned_folders SET sourceKey = :target WHERE accountId = :id AND sourceKey = :old")
+    suspend fun moveFolders(id: String, old: String, target: String)
+
+    @Query("UPDATE OR IGNORE source_sync_meta SET sourceKey = :target WHERE accountId = :id AND sourceKey = :old")
+    suspend fun moveScanState(id: String, old: String, target: String)
+
+    @Query("DELETE FROM scanned_folders WHERE accountId = :id AND sourceKey = :key")
+    suspend fun deleteFolders(id: String, key: String)
+
+    @Query("DELETE FROM source_sync_meta WHERE accountId = :id AND sourceKey = :key")
+    suspend fun deleteScanState(id: String, key: String)
+
+    @Query("DELETE FROM excluded_folders WHERE accountId = :id AND sourceKey = :key")
+    suspend fun deleteExclusions(id: String, key: String)
+
+    @Query("""
+        DELETE FROM work_files WHERE accountId = :id AND workId IN
+            (SELECT workId FROM library_items WHERE accountId = :id AND sourceKey = :key)
+    """)
+    suspend fun deleteLinks(id: String, key: String)
+
+    @Query("DELETE FROM media_files WHERE accountId = :id AND sourceKey = :key")
+    suspend fun deleteFiles(id: String, key: String)
+
+    @Query("DELETE FROM library_items WHERE accountId = :id AND sourceKey = :key")
+    suspend fun deleteWorks(id: String, key: String)
+}
+
+// Select only owners and fallback candidates for watched files. An unwatched link
+// still closes the fallback for its entire folder.
+private const val WATCHED_FILES = "SELECT fileFid FROM watch_progress WHERE accountId = :accountId"
+private const val WATCHED_LINKS = "FROM work_files WHERE accountId = :accountId AND fileFid IN ($WATCHED_FILES)"
+
+@Dao
+interface WorkFileDao {
+    @Upsert
+    suspend fun upsert(link: WorkFileEntity)
+
+    @Upsert
+    suspend fun upsertFile(file: MediaFileEntity)
+
+    @Query("""
+        SELECT i.* FROM work_files w JOIN library_items i
+            ON i.accountId = w.accountId AND i.workId = w.workId
+        WHERE w.accountId = :accountId AND w.fileFid = :fileFid
+    """)
+    suspend fun owner(accountId: String, fileFid: String): LibraryItemEntity?
+
+    @Query("SELECT * $WATCHED_LINKS")
+    suspend fun watchedLinks(accountId: String): List<WorkFileEntity>
+
+    @Query("SELECT * FROM media_files WHERE accountId = :accountId AND fileFid IN ($WATCHED_FILES)")
+    suspend fun watchedFiles(accountId: String): List<MediaFileEntity>
+
+    @Query("""
+        SELECT * FROM library_items AS i WHERE i.accountId = :accountId AND (
+            i.workId IN (SELECT workId $WATCHED_LINKS) OR
+            (i.folder = 1 AND i.legacyFid IN (SELECT containerFid FROM watch_progress WHERE accountId = :accountId)
+                AND NOT EXISTS (SELECT 1 FROM work_files w WHERE w.accountId = i.accountId AND w.workId = i.workId))
+        )
+    """)
+    suspend fun watchedWorks(accountId: String): List<LibraryItemEntity>
+}
+
 private const val LATEST_UNFINISHED = """
     SELECT * FROM watch_progress
     WHERE accountId = :accountId AND mediaType = :mediaType AND completed = 0 AND positionMs > 0
@@ -220,6 +511,12 @@ interface WatchProgressDao {
     @Query("SELECT * FROM watch_progress WHERE accountId = :accountId ORDER BY lastWatchedAt DESC")
     suspend fun listForAccount(accountId: String): List<WatchProgressEntity>
 
+    @Query("""
+        SELECT * FROM watch_progress WHERE accountId = :accountId AND fileFid = :fileFid
+        ORDER BY lastWatchedAt DESC LIMIT 1
+    """)
+    suspend fun latestForFile(accountId: String, fileFid: String): WatchProgressEntity?
+
     @Upsert
     suspend fun upsert(progress: WatchProgressEntity)
 
@@ -227,9 +524,249 @@ interface WatchProgressDao {
     suspend fun clearForAccount(accountId: String): Int
 }
 
+val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE account_prefs ADD COLUMN sourcesMigrated INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE account_prefs ADD COLUMN filterSmallFiles INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE library_items RENAME TO library_items_v1")
+        createTables(db)
+
+        // A first sync can commit pages or a batch before it saves preferences.
+        val accounts = mutableListOf<String>()
+        db.query("""
+            SELECT accountId FROM account_prefs
+            UNION SELECT accountId FROM library_items_v1
+            UNION SELECT accountId FROM sync_meta
+            UNION SELECT accountId FROM watch_progress
+        """).use { rows ->
+            while (rows.moveToNext()) {
+                val id = rows.getString(0)
+                if (id.isNotBlank()) accounts.add(id)
+            }
+        }
+        for (id in accounts) migrateSources(db, id)
+
+        db.execSQL("""
+            INSERT INTO library_items (
+                accountId, mediaType, dirFid, fid, title, rawName, folder, fileType, sizeBytes,
+                updatedAt, actualEpisodeCount, syncBatchId, tmdbId, seasonNumber, posterUrl,
+                year, rating, overview, tmdbMatched, tmdbCheckedAt, sourceNameHash,
+                workId, sourceKey, primaryFolderFid, legacyFid, parentPath, recognitionName,
+                genreIds, regionCodes, tmdbStatus, metaEnrichStatus, metaCheckedAt,
+                classificationSource, userPinnedMediaType, groupingLocked
+            )
+            SELECT accountId, mediaType, dirFid, fid, title, rawName, folder, fileType, sizeBytes,
+                updatedAt, actualEpisodeCount, syncBatchId, tmdbId, seasonNumber, posterUrl,
+                year, rating, overview, tmdbMatched, tmdbCheckedAt, sourceNameHash,
+                'v1:' || mediaType || ':' || dirFid || ':' || fid, 'fid:' || dirFid,
+                CASE WHEN folder = 1 THEN fid ELSE dirFid END, fid, '', '', '', '',
+                CASE
+                    WHEN tmdbMatched = 1 AND length(trim(posterUrl)) > 0 THEN 'MATCHED'
+                    WHEN tmdbMatched = 1 THEN 'MATCHED_NO_POSTER'
+                    WHEN tmdbCheckedAt > 0 THEN 'NO_MATCH'
+                    ELSE 'PENDING'
+                END, 'PENDING', 0, 'SOURCE_HINT', NULL, 0
+            FROM library_items_v1
+        """)
+        db.execSQL("DROP TABLE library_items_v1")
+        migrateSingleFiles(db)
+        createIndices(db)
+        for (id in accounts) {
+            db.execSQL("UPDATE account_prefs SET sourcesMigrated = 1 WHERE accountId = ?", arrayOf(id))
+        }
+    }
+
+    private fun migrateSources(db: SupportSQLiteDatabase, id: String) {
+        val prefs = db.query("SELECT tvDirName, movieDirName, tvDirFid, movieDirFid FROM account_prefs WHERE accountId = ?",
+            arrayOf(id)).use { row ->
+            if (row.moveToFirst()) AccountPrefEntity(
+                id, row.getString(0), row.getString(1), row.getString(2), row.getString(3)
+            ) else null
+        }
+        val names = prefs ?: AccountPrefEntity(id)
+        val tv = linkedSetOf<String>()
+        val movies = linkedSetOf<String>()
+        fun collect(type: String, fid: String?) {
+            if (fid.isNullOrBlank()) return
+            when (type) {
+                MediaType.TV -> tv.add(fid)
+                MediaType.MOVIE -> movies.add(fid)
+            }
+        }
+        collect(MediaType.TV, names.tvDirFid)
+        collect(MediaType.MOVIE, names.movieDirFid)
+        // Recover the most recent known root for v1 readers; retain every root as a source.
+        db.query("""
+            SELECT mediaType, dirFid FROM sync_meta WHERE accountId = ?
+            ORDER BY lastSyncedAt DESC, dirFid
+        """, arrayOf(id)).use { rows ->
+            while (rows.moveToNext()) collect(rows.getString(0), rows.getString(1))
+        }
+        db.query("""
+            SELECT mediaType, dirFid FROM library_items_v1 WHERE accountId = ?
+            GROUP BY mediaType, dirFid ORDER BY MAX(updatedAt) DESC, dirFid
+        """, arrayOf(id)).use { rows ->
+            while (rows.moveToNext()) collect(rows.getString(0), rows.getString(1))
+        }
+        if (prefs == null) {
+            db.execSQL("""
+                INSERT INTO account_prefs (accountId, tvDirName, movieDirName, tvDirFid, movieDirFid)
+                VALUES (?, ?, ?, ?, ?)
+            """, arrayOf(id, names.tvDirName, names.movieDirName, tv.firstOrNull(), movies.firstOrNull()))
+        }
+
+        fun insert(fid: String?, name: String, mode: String) {
+            val key = if (fid == null) "pending:$mode" else "fid:$fid"
+            db.execSQL("""
+                INSERT INTO media_sources (accountId, sourceKey, rootFid, targetName, displayName,
+                    pathText, modeHint, enabled, onlineMetadataEnabled, configVersion, addedAt)
+                VALUES (?, ?, ?, ?, ?, '', ?, 1, 1, 1, 0)
+            """, arrayOf(id, key, fid, name, name, mode))
+        }
+        for (fid in tv + movies) {
+            val mode = when {
+                fid in tv && fid in movies -> SourceModeHint.AUTO
+                fid in tv -> SourceModeHint.TV
+                else -> SourceModeHint.MOVIE
+            }
+            insert(fid, if (fid in tv) names.tvDirName else names.movieDirName, mode)
+        }
+        if (tv.isEmpty()) insert(null, names.tvDirName, SourceModeHint.TV)
+        if (movies.isEmpty()) insert(null, names.movieDirName, SourceModeHint.MOVIE)
+    }
+
+    private fun migrateSingleFiles(db: SupportSQLiteDatabase) {
+        // Older Android SQLite versions lack window functions. Stream one winner per file,
+        // retaining both works when a directory appeared on both v1 shelves.
+        db.query("""
+            SELECT accountId, fid, workId, mediaType FROM library_items WHERE folder = 0
+            ORDER BY accountId, fid, updatedAt DESC, workId ASC
+        """).use { rows ->
+            var lastAccount: String? = null
+            var lastFile: String? = null
+            while (rows.moveToNext()) {
+                val id = rows.getString(0)
+                val file = rows.getString(1)
+                if (id == lastAccount && file == lastFile) continue
+                val role = if (rows.getString(3) == MediaType.TV) WorkFileRole.EPISODE else WorkFileRole.FEATURE
+                db.execSQL("""
+                    INSERT INTO work_files (accountId, workId, fileFid, role, sortOrder, episodeGroupKey)
+                    VALUES (?, ?, ?, ?, 0, '')
+                """, arrayOf(id, rows.getString(2), file, role))
+                lastAccount = id
+                lastFile = file
+            }
+        }
+        db.execSQL("""
+            INSERT INTO media_files (accountId, fileFid, sourceKey, parentFolderFid, rawName,
+                sizeBytes, updatedAt, lastSeenBatchId, missingCheckCount, lastMissingBatchId)
+            SELECT w.accountId, w.fileFid, i.sourceKey, i.dirFid, i.rawName, i.sizeBytes,
+                i.updatedAt, i.syncBatchId, 0, 0
+            FROM work_files w JOIN library_items i ON i.accountId = w.accountId AND i.workId = w.workId
+        """)
+    }
+
+    private fun createTables(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `library_items` (`accountId` TEXT NOT NULL, `mediaType` TEXT NOT NULL, " +
+            "`dirFid` TEXT NOT NULL, `fid` TEXT NOT NULL, `title` TEXT NOT NULL, `rawName` TEXT NOT NULL, " +
+            "`folder` INTEGER NOT NULL, `fileType` INTEGER NOT NULL, `sizeBytes` INTEGER NOT NULL, " +
+            "`updatedAt` INTEGER NOT NULL, `actualEpisodeCount` INTEGER, `syncBatchId` INTEGER NOT NULL, " +
+            "`tmdbId` TEXT, `seasonNumber` INTEGER NOT NULL, `posterUrl` TEXT, `year` TEXT, `rating` TEXT, " +
+            "`overview` TEXT, `tmdbMatched` INTEGER NOT NULL, `tmdbCheckedAt` INTEGER NOT NULL, " +
+            "`sourceNameHash` TEXT NOT NULL, `workId` TEXT NOT NULL, `sourceKey` TEXT NOT NULL, " +
+            "`primaryFolderFid` TEXT, `legacyFid` TEXT, `parentPath` TEXT NOT NULL, " +
+            "`recognitionName` TEXT NOT NULL, `genreIds` TEXT NOT NULL, `regionCodes` TEXT NOT NULL, " +
+            "`tmdbStatus` TEXT NOT NULL, `metaEnrichStatus` TEXT NOT NULL, `metaCheckedAt` INTEGER NOT NULL, " +
+            "`classificationSource` TEXT NOT NULL, `userPinnedMediaType` TEXT, " +
+            "`groupingLocked` INTEGER NOT NULL, PRIMARY KEY(`accountId`, `workId`))"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `media_sources` (`accountId` TEXT NOT NULL, `sourceKey` TEXT NOT NULL, " +
+            "`rootFid` TEXT, `targetName` TEXT NOT NULL, `displayName` TEXT NOT NULL, `pathText` TEXT NOT NULL, " +
+            "`modeHint` TEXT NOT NULL, `enabled` INTEGER NOT NULL, `onlineMetadataEnabled` INTEGER NOT NULL, " +
+            "`configVersion` INTEGER NOT NULL, `addedAt` INTEGER NOT NULL, PRIMARY KEY(`accountId`, " +
+            "`sourceKey`))"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `excluded_folders` (`accountId` TEXT NOT NULL, " +
+            "`folderFid` TEXT NOT NULL, `sourceKey` TEXT NOT NULL, `displayName` TEXT NOT NULL, " +
+            "`pathText` TEXT NOT NULL, `addedAt` INTEGER NOT NULL, PRIMARY KEY(`accountId`, `folderFid`))"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `scanned_folders` (`accountId` TEXT NOT NULL, " +
+            "`sourceKey` TEXT NOT NULL, `folderFid` TEXT NOT NULL, `parentFid` TEXT NOT NULL, " +
+            "`folderName` TEXT NOT NULL, `pathText` TEXT NOT NULL, `depth` INTEGER NOT NULL, " +
+            "`remoteUpdatedAt` INTEGER NOT NULL, `lastCompleteCheckAt` INTEGER NOT NULL, " +
+            "`lastScanBatchId` INTEGER NOT NULL, `scanStatus` TEXT NOT NULL, PRIMARY KEY(`accountId`, " +
+            "`sourceKey`, `folderFid`))"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `media_files` (`accountId` TEXT NOT NULL, `fileFid` TEXT NOT NULL, " +
+            "`sourceKey` TEXT NOT NULL, `parentFolderFid` TEXT NOT NULL, `rawName` TEXT NOT NULL, " +
+            "`sizeBytes` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `lastSeenBatchId` INTEGER NOT NULL, " +
+            "`missingCheckCount` INTEGER NOT NULL, `lastMissingBatchId` INTEGER NOT NULL, " +
+            "PRIMARY KEY(`accountId`, `fileFid`))"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `work_files` (`accountId` TEXT NOT NULL, `workId` TEXT NOT NULL, " +
+            "`fileFid` TEXT NOT NULL, `role` TEXT NOT NULL, `sortOrder` INTEGER NOT NULL, " +
+            "`episodeGroupKey` TEXT NOT NULL, PRIMARY KEY(`accountId`, `workId`, `fileFid`))"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `source_sync_meta` (`accountId` TEXT NOT NULL, " +
+            "`sourceKey` TEXT NOT NULL, `latestScanBatchId` INTEGER NOT NULL, `lastQuickAt` INTEGER NOT NULL, " +
+            "`lastFullAt` INTEGER NOT NULL, `rrCursor` INTEGER NOT NULL, PRIMARY KEY(`accountId`, `sourceKey`))"
+        )
+    }
+
+    private fun createIndices(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_library_items_accountId_mediaType_dirFid_updatedAt_fid` " +
+            "ON `library_items` (`accountId`, `mediaType`, `dirFid`, `updatedAt`, `fid`)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_library_items_accountId_mediaType_updatedAt_workId` " +
+            "ON `library_items` (`accountId`, `mediaType`, `updatedAt`, `workId`)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_library_items_accountId_mediaType_title` " +
+            "ON `library_items` (`accountId`, `mediaType`, `title`)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_library_items_accountId_sourceKey` " +
+            "ON `library_items` (`accountId`, `sourceKey`)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_watch_progress_accountId_fileFid_lastWatchedAt` " +
+            "ON `watch_progress` (`accountId`, `fileFid`, `lastWatchedAt`)"
+        )
+        db.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS `index_media_sources_accountId_rootFid` " +
+            "ON `media_sources` (`accountId`, `rootFid`)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_scanned_folders_accountId_sourceKey_lastCompleteCheckAt` " +
+            "ON `scanned_folders` (`accountId`, `sourceKey`, `lastCompleteCheckAt`)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_media_files_accountId_sourceKey_parentFolderFid` " +
+            "ON `media_files` (`accountId`, `sourceKey`, `parentFolderFid`)"
+        )
+        db.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS `index_work_files_accountId_fileFid` " +
+            "ON `work_files` (`accountId`, `fileFid`)"
+        )
+    }
+}
+
 @Database(
-    entities = [AccountPrefEntity::class, SyncMetaEntity::class, LibraryItemEntity::class, WatchProgressEntity::class],
-    version = 1,
+    entities = [
+        AccountPrefEntity::class, SyncMetaEntity::class, LibraryItemEntity::class, WatchProgressEntity::class,
+        MediaSourceEntity::class, ExcludedFolderEntity::class, ScannedFolderEntity::class,
+        MediaFileEntity::class, WorkFileEntity::class, SourceSyncMetaEntity::class
+    ],
+    version = 2,
     exportSchema = true
 )
 abstract class MediaDatabase : RoomDatabase() {
@@ -237,10 +774,14 @@ abstract class MediaDatabase : RoomDatabase() {
     abstract fun syncMetaDao(): SyncMetaDao
     abstract fun libraryDao(): LibraryDao
     abstract fun watchProgressDao(): WatchProgressDao
+    abstract fun mediaSourceDao(): MediaSourceDao
+    abstract fun workFileDao(): WorkFileDao
 
     companion object {
         @JvmStatic
         fun create(context: Context): MediaDatabase =
-            Room.databaseBuilder(context.applicationContext, MediaDatabase::class.java, "quark_media.db").build()
+            Room.databaseBuilder(context.applicationContext, MediaDatabase::class.java, "quark_media.db")
+                .addMigrations(MIGRATION_1_2)
+                .build()
     }
 }

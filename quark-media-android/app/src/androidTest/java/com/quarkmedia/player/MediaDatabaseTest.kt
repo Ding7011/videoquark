@@ -2,9 +2,12 @@ package com.quarkmedia.player
 
 import android.database.sqlite.SQLiteException
 import androidx.room.Room
+import androidx.room.testing.MigrationTestHelper
 import androidx.room.withTransaction
+import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.quarkmedia.player.data.local.*
 import com.quarkmedia.player.data.local.MediaType.MOVIE
 import com.quarkmedia.player.data.local.MediaType.TV
@@ -15,6 +18,7 @@ import kotlinx.coroutines.flow.produceIn
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -332,5 +336,293 @@ class MediaDatabaseTest {
         assertFalse(store.upsertLibraryItems(a, TV, "dir", batch, listOf(item("late"))))
         assertTrue(store.searchLibrary(a, TV, "片名").isEmpty())
         assertNotNull(store.latestUnfinished(a, TV))
+    }
+
+    @get:Rule
+    val migration = MigrationTestHelper(InstrumentationRegistry.getInstrumentation(), MediaDatabase::class.java)
+
+    private val migrationName = "room-migration-test.db"
+    private val id = accountA.storageId()
+
+    private fun reopen(): SessionScope {
+        db.close()
+        db = Room.databaseBuilder(ApplicationProvider.getApplicationContext(), MediaDatabase::class.java, migrationName)
+            .addMigrations(MIGRATION_1_2)
+            .allowMainThreadQueries()
+            .build()
+        store = AccountStore(db)
+        return store.activate(accountA)
+    }
+
+    private fun migrate(seed: SupportSQLiteDatabase.() -> Unit): SessionScope {
+        migration.createDatabase(migrationName, 1).use { it.seed() }
+        migration.runMigrationsAndValidate(migrationName, 2, true, MIGRATION_1_2).close()
+        return reopen()
+    }
+
+    private fun SupportSQLiteDatabase.prefs(tv: String?, movie: String?) {
+        execSQL("INSERT INTO account_prefs VALUES (?, '剧集甲', '电影甲', ?, ?)", arrayOf(id, tv, movie))
+    }
+
+    private fun SupportSQLiteDatabase.legacyItem(
+        type: String, dir: String, fid: String, folder: Boolean = false, updated: Long = 1,
+        matched: Boolean = false, poster: String? = null, checked: Long = 0, account: String = id
+    ) {
+        execSQL("""
+            INSERT INTO library_items (
+                accountId, mediaType, dirFid, fid, title, rawName, folder, fileType, sizeBytes,
+                updatedAt, actualEpisodeCount, syncBatchId, tmdbId, seasonNumber, posterUrl, year,
+                rating, overview, tmdbMatched, tmdbCheckedAt, sourceNameHash
+            ) VALUES (?, ?, ?, ?, 'title', ?, ?, ?, 42, ?, 5, 7, '23', 2, ?, '2025', '8.5', 'summary', ?, ?, 'hash')
+        """, arrayOf<Any?>(account, type, dir, fid, "name-$type", if (folder) 1 else 0, if (folder) 0 else 1,
+            updated, poster, if (matched) 1 else 0, checked))
+    }
+
+    private fun SupportSQLiteDatabase.legacyProgress(account: String = id, file: String = "episode") {
+        execSQL("INSERT INTO watch_progress VALUES (?, 'tv', 'show', ?, 70, 100, 0, 'high', 20)",
+            arrayOf(account, file))
+    }
+
+    private fun scalar(sql: String): String = db.openHelper.readableDatabase.query(sql).use {
+        assertTrue(it.moveToFirst())
+        it.getString(0)
+    }
+
+    @Test
+    fun distinctRootsPreserveV1ColumnsAndMapAllMetadataStates() = scenario {
+        val scope = migrate {
+            prefs("series", "films")
+            legacyItem(TV, "series", "show", folder = true, matched = true, poster = "poster", checked = 11)
+            legacyItem(MOVIE, "films", "matched", matched = true, checked = 12)
+            legacyItem(MOVIE, "films", "checked", checked = 13)
+            legacyItem(MOVIE, "films", "pending")
+        }
+        assertEquals(AccountPrefEntity(id, "剧集甲", "电影甲", "series", "films", sourcesMigrated = true),
+            store.loadPreferences(scope))
+        val sources = store.listMediaSources(scope).associateBy { it.sourceKey }
+        assertEquals(setOf("fid:series", "fid:films"), sources.keys)
+        assertEquals(TV, sources.getValue("fid:series").modeHint)
+        assertEquals(MOVIE, sources.getValue("fid:films").modeHint)
+        assertTrue(sources.values.all { it.enabled && it.onlineMetadataEnabled && it.configVersion == 1L })
+        val show = store.listLibrary(scope, TV, "series").single()
+        assertEquals(LibraryItemEntity(
+            id, TV, "series", "show", "title", "name-tv", true, 0, 42, 1, 5, 7, "23", 2,
+            "poster", "2025", "8.5", "summary", true, 11, "hash", workId = "v1:tv:series:show",
+            sourceKey = "fid:series", primaryFolderFid = "show", legacyFid = "show", tmdbStatus = "MATCHED"
+        ), show)
+        val movies = store.listLibrary(scope, MOVIE, "films").associateBy { it.fid }
+        assertEquals("MATCHED_NO_POSTER", movies.getValue("matched").tmdbStatus)
+        assertEquals("NO_MATCH", movies.getValue("checked").tmdbStatus)
+        assertEquals("PENDING", movies.getValue("pending").tmdbStatus)
+        assertTrue(movies.values.all { it.primaryFolderFid == "films" && it.legacyFid == it.fid })
+        assertEquals("3", scalar("SELECT COUNT(*) FROM media_files"))
+        assertEquals("3", scalar("SELECT COUNT(*) FROM work_files WHERE role = 'FEATURE'"))
+    }
+
+    @Test
+    fun sameRootRetainsBothShelvesAndDeterministicallyLinksEachFileOnce() = scenario {
+        val scope = migrate {
+            prefs("both", "both")
+            for (type in listOf(TV, MOVIE)) {
+                legacyItem(type, "both", "newer", updated = if (type == TV) 5 else 2)
+                legacyItem(type, "both", "tie")
+                legacyItem(type, "both", "show", folder = true)
+            }
+            legacyProgress(file = "newer")
+        }
+        val source = store.listMediaSources(scope).single()
+        assertEquals("fid:both", source.sourceKey)
+        assertEquals(SourceModeHint.AUTO, source.modeHint)
+        val works = listOf(TV, MOVIE).flatMap { store.listLibrary(scope, it, "both") }
+        assertEquals(6, works.map { it.workId }.distinct().size)
+        assertTrue(works.all { it.sourceKey == source.sourceKey })
+        assertEquals("2", scalar("SELECT COUNT(*) FROM work_files"))
+        assertEquals("2", scalar("SELECT COUNT(*) FROM media_files"))
+        assertEquals("name-tv", scalar("SELECT rawName FROM media_files WHERE fileFid = 'newer'"))
+        assertEquals("v1:tv:both:newer", db.workFileDao().owner(id, "newer")?.workId)
+        assertEquals("v1:movie:both:tie", db.workFileDao().owner(id, "tie")?.workId)
+        assertEquals("v1:tv:both:newer", store.resolveHomeResume(scope, TV)?.work?.workId)
+        assertNull(store.resolveHomeResume(scope, MOVIE))
+    }
+
+    @Test
+    fun missingSideStaysPendingUntilARealFolderIsResolved() = scenario {
+        val scope = migrate { prefs("series", "") }
+        val sources = store.listMediaSources(scope)
+        val movie = sources.single { it.modeHint == MOVIE }
+        assertEquals(MediaSourceEntity(id, "pending:movie", null, "电影甲", "电影甲", modeHint = MOVIE), movie)
+        assertEquals("series", sources.single { it.modeHint == TV }.rootFid)
+        assertFalse(store.resolvePendingSource(scope, movie.sourceKey, "0"))
+        assertFalse(store.resolvePendingSource(scope, movie.sourceKey, " "))
+        assertTrue(store.resolvePendingSource(scope, movie.sourceKey, "films"))
+        assertEquals("fid:films", store.listMediaSources(scope).single { it.rootFid == "films" }.sourceKey)
+    }
+
+    @Test
+    fun doublePendingCollisionMovesReferencesAtomicallyAndKeepsManualSettings() = scenario {
+        val scope = migrate { prefs(null, null) }
+        assertEquals(2, store.listMediaSources(scope).count { it.rootFid == null })
+        assertTrue(store.resolvePendingSource(scope, "pending:tv", "root"))
+        val dao = db.mediaSourceDao()
+        val target = "fid:root"
+        val old = "pending:movie"
+        val resolved = requireNotNull(dao.get(id, target))
+        assertTrue(store.upsertMediaSource(scope, resolved.copy(displayName = "custom", modeHint = MOVIE, enabled = false)))
+        assertTrue(store.setSourceOnlineMetadataEnabled(scope, target, false))
+        val manual = requireNotNull(dao.get(id, target))
+        assertEquals(resolved.configVersion + 2, manual.configVersion)
+        assertFalse(manual.onlineMetadataEnabled)
+        assertFalse(store.upsertMediaSource(scope, manual.copy(sourceKey = "duplicate")))
+
+        val work = item("show").copy(accountId = id, sourceKey = old)
+        db.libraryDao().upsertAll(listOf(work))
+        db.workFileDao().upsertFile(MediaFileEntity(id, "file", old, "folder", "name", 1, 2, 3))
+        dao.upsertExcludedFolder(ExcludedFolderEntity(id, "hidden", old, "hidden"))
+        dao.upsertScannedFolder(ScannedFolderEntity(id, old, "folder", "root", "folder"))
+        dao.upsertScannedFolder(ScannedFolderEntity(id, old, "same", "root", "pending"))
+        dao.upsertScannedFolder(ScannedFolderEntity(id, target, "same", "root", "existing"))
+        val sqlite = db.openHelper.writableDatabase
+        sqlite.execSQL("""
+            CREATE TRIGGER reject_merge BEFORE DELETE ON media_sources
+            BEGIN SELECT RAISE(ABORT, 'merge failed'); END
+        """)
+        try {
+            store.resolvePendingSource(scope, old, "root")
+            fail("Expected merge to roll back")
+        } catch (_: SQLiteException) {
+            assertEquals(old, store.listLibrary(scope, TV, "dir").single().sourceKey)
+            assertEquals(old, store.listExcludedFolders(scope).single().sourceKey)
+            assertEquals(2, store.listMediaSources(scope).size)
+        } finally {
+            sqlite.execSQL("DROP TRIGGER reject_merge")
+        }
+        assertTrue(store.resolvePendingSource(scope, old, "root"))
+        assertEquals(manual, store.observeMediaSources(scope).first().single())
+        assertEquals(target, store.listLibrary(scope, TV, "dir").single().sourceKey)
+        assertEquals(target, scalar("SELECT sourceKey FROM media_files"))
+        assertEquals(target, store.listExcludedFolders(scope).single().sourceKey)
+        val folders = dao.listScannedFolders(id)
+        assertEquals(2, folders.size)
+        assertTrue(folders.all { it.sourceKey == target })
+        assertEquals("existing", folders.single { it.folderFid == "same" }.folderName)
+    }
+
+    @Test
+    fun interruptedFirstScanRecoversAccountsAndRootsFromEveryV1Table() = scenario {
+        val scope = migrate {
+            legacyItem(TV, "series", "show", folder = true)
+            execSQL("INSERT INTO sync_meta VALUES (?, 'movie', 'films', 7, 11, 0)", arrayOf(id))
+            legacyProgress()
+            legacyProgress(accountB.storageId())
+            legacyItem(MOVIE, "other", "single", account = "only-library")
+            execSQL("INSERT INTO sync_meta VALUES ('only-sync', 'tv', 'root', 1, 2, 0)")
+            execSQL("INSERT INTO sync_meta VALUES ('', 'tv', 'root', 1, 2, 0)")
+        }
+        assertEquals(AccountPrefEntity(id, tvDirFid = "series", movieDirFid = "films", sourcesMigrated = true),
+            store.loadPreferences(scope))
+        assertEquals(setOf("series", "films"), store.listMediaSources(scope).map { it.rootFid }.toSet())
+        assertEquals("fid:series", store.listLibrary(scope, TV, "series").single().sourceKey)
+        assertEquals(SyncMetaEntity(id, MOVIE, "films", 7, 11, false), db.syncMetaDao().get(id, MOVIE, "films"))
+        assertEquals("high", store.resolveHomeResume(scope, TV)?.record?.preferredQuality)
+        assertEquals("other", db.accountPrefDao().get("only-library")?.movieDirFid)
+        assertEquals("root", db.accountPrefDao().get("only-sync")?.tvDirFid)
+        assertNull(db.accountPrefDao().get(""))
+        assertEquals("4", scalar("SELECT COUNT(*) FROM account_prefs WHERE sourcesMigrated = 1"))
+        val b = store.activate(accountB)
+        assertEquals(2, store.listMediaSources(b).count { it.rootFid == null })
+        assertEquals(70L, store.getProgress(b, TV, "show", "episode")?.positionMs)
+        assertNull(store.resolveHomeResume(b, TV))
+    }
+
+    @Test
+    fun deletingAllSourcesAndReopeningNeverReimportsOrErasesHistory() = scenario {
+        val scope = migrate {
+            prefs("series", null)
+            legacyItem(TV, "series", "episode")
+            legacyProgress()
+        }
+        for (source in store.listMediaSources(scope)) assertTrue(store.deleteMediaSource(scope, source.sourceKey))
+        val again = reopen()
+        assertTrue(store.loadPreferences(again).sourcesMigrated)
+        assertTrue(store.listMediaSources(again).isEmpty())
+        assertTrue(store.observeMediaSources(again).first().isEmpty())
+        assertNull(store.resolveHomeResume(again, TV))
+        assertEquals(70L, store.getProgress(again, TV, "show", "episode")?.positionMs)
+        assertEquals("0", scalar("SELECT COUNT(*) FROM work_files"))
+        assertEquals("0", scalar("SELECT COUNT(*) FROM media_files"))
+    }
+
+    @Test
+    fun offlineLegacyFolderSurvivesV1RefreshAndStopsFallbackAtFirstLink() = scenario {
+        val scope = migrate {
+            prefs("series", null)
+            legacyItem(TV, "series", "show", folder = true)
+            legacyProgress()
+        }
+        val workId = "v1:tv:series:show"
+        val original = requireNotNull(store.resolveHomeResume(scope, TV))
+        assertEquals(workId, original.work.workId)
+        assertEquals("episode", original.record.fileFid)
+        assertEquals(original.record, store.resolveWorkResume(scope, workId))
+        index(scope, item("show").copy(workId = ""), dir = "series")
+        assertEquals(workId, store.listLibrary(scope, TV, "series").single().workId)
+        assertEquals(original.record, store.resolveWorkResume(scope, workId))
+
+        db.workFileDao().upsert(WorkFileEntity(id, workId, "different", WorkFileRole.EPISODE))
+        assertNull(store.resolveHomeResume(scope, TV))
+        assertNull(store.resolveWorkResume(scope, workId))
+        db.workFileDao().upsert(WorkFileEntity(id, workId, "episode", WorkFileRole.EPISODE))
+        assertEquals(original.record, store.resolveWorkResume(scope, workId))
+    }
+
+    @Test
+    fun progressWritesUseLatestOwnershipAndRejectLateSavesAcrossClassifications() = scenario {
+        val scope = migrate {
+            prefs(null, "films")
+            legacyItem(MOVIE, "films", "file")
+        }
+        val original = store.listLibrary(scope, MOVIE, "films").single()
+        assertTrue(store.saveProgressForFile(scope, MOVIE, "file", "file", 70, 100, false, "high", 10))
+        val season = original.copy(mediaType = TV, folder = true, fid = "season", primaryFolderFid = "season")
+        db.libraryDao().upsertAll(listOf(season))
+        assertEquals(original.workId, store.resolveHomeResume(scope, TV)?.work?.workId)
+        assertTrue(store.saveProgressForFile(scope, MOVIE, "file", "file", 100, 100, true, "4k", 20))
+        assertFalse(store.saveProgressForFile(scope, MOVIE, "file", "file", 80, 100, false, "low", 15))
+        assertNull(store.resolveHomeResume(scope, MOVIE))
+        assertNull(store.resolveHomeResume(scope, TV))
+        val latest = requireNotNull(store.resolveWorkResume(scope, season.workId))
+        assertEquals(WatchProgressEntity(id, TV, "season", "file", 100, 100, true, "4k", 20), latest)
+        assertTrue(store.saveProgressForFile(scope, TV, "season", "file", 5, 100, false, "4k", 30))
+        assertEquals(5L, store.resolveHomeResume(scope, TV)?.record?.positionMs)
+        val source = store.listMediaSources(scope).single { it.rootFid == "films" }
+        assertTrue(store.upsertMediaSource(scope, source.copy(enabled = false)))
+        assertNull(store.resolveHomeResume(scope, TV))
+        assertTrue(store.upsertMediaSource(scope, source))
+        db.mediaSourceDao().upsertExcludedFolder(ExcludedFolderEntity(id, "season", source.sourceKey, "excluded"))
+        assertNull(store.resolveWorkResume(scope, season.workId))
+        assertNull(store.resolveHomeResume(scope, TV))
+        assertEquals(2, db.watchProgressDao().listForAccount(id).size)
+    }
+
+    @Test
+    fun sourceAndProgressOperationsRejectForeignAccountsAndExpiredGenerations() = scenario {
+        val old = store.activate(accountA)
+        val source = MediaSourceEntity(id, "pending:tv", targetName = "source", displayName = "source")
+        assertTrue(store.upsertMediaSource(old, source))
+        assertFalse(store.upsertMediaSource(old, source.copy(accountId = accountB.storageId())))
+        val changes = store.observeMediaSources(old).produceIn(this)
+        assertEquals(source, changes.receive().single())
+        val fresh = store.activate(accountA)
+        assertTrue(changes.receive().isEmpty())
+        changes.cancel()
+        assertTrue(store.listMediaSources(old).isEmpty())
+        assertFalse(store.upsertMediaSource(old, source.copy(enabled = false)))
+        assertFalse(store.resolvePendingSource(old, source.sourceKey, "root"))
+        assertFalse(store.deleteMediaSource(old, source.sourceKey))
+        assertFalse(store.setSourceOnlineMetadataEnabled(old, source.sourceKey, false))
+        assertFalse(store.saveProgressForFile(old, TV, "show", "file", 1, 10, false, null, 2))
+        assertEquals(source, store.listMediaSources(fresh).single())
+        assertTrue(db.watchProgressDao().listForAccount(id).isEmpty())
+        assertTrue(store.listMediaSources(store.activate(accountB)).isEmpty())
     }
 }

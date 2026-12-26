@@ -146,9 +146,25 @@ class AccountStore(private val db: MediaDatabase) {
     ): Boolean = write(scope, false) { id ->
         val meta = db.syncMetaDao().get(id, mediaType, dirFid) ?: return@write false
         if (meta.latestSyncBatchId != syncBatchId || meta.lastReachEnd) return@write false
-        val page = items.map { item ->
+        val normalized = items.map { item ->
             if (item.accountId.isNotEmpty() && item.accountId != id) return@write false
-            item.copy(accountId = id, mediaType = mediaType, dirFid = dirFid, syncBatchId = syncBatchId)
+            val workId = if (item.workId.isBlank() ||
+                item.workId == defaultLegacyWorkId(item.mediaType, item.dirFid, item.fid)
+            ) defaultLegacyWorkId(mediaType, dirFid, item.fid) else item.workId
+            item.copy(accountId = id, mediaType = mediaType, dirFid = dirFid, syncBatchId = syncBatchId, workId = workId)
+        }
+        // The v1 scanner reconstructs each row with only the old columns on every refresh.
+        val previous = normalized.filter { it.sourceKey.isEmpty() }.map { it.workId }.chunked(900)
+            .flatMap { db.libraryDao().byWorkIds(id, it) }.associateBy { it.workId }
+        val page = normalized.map { item ->
+            val old = previous[item.workId] ?: return@map item
+            item.copy(
+                sourceKey = old.sourceKey, primaryFolderFid = old.primaryFolderFid, legacyFid = old.legacyFid,
+                parentPath = old.parentPath, recognitionName = old.recognitionName, genreIds = old.genreIds,
+                regionCodes = old.regionCodes, tmdbStatus = old.tmdbStatus, metaEnrichStatus = old.metaEnrichStatus,
+                metaCheckedAt = old.metaCheckedAt, classificationSource = old.classificationSource,
+                userPinnedMediaType = old.userPinnedMediaType, groupingLocked = old.groupingLocked
+            )
         }
         db.libraryDao().upsertAll(page)
         true
@@ -186,16 +202,129 @@ class AccountStore(private val db: MediaDatabase) {
         ) > 0
     }
 
+    suspend fun listMediaSources(scope: SessionScope): List<MediaSourceEntity> =
+        read(scope) { db.mediaSourceDao().list(it) }.orEmpty()
+
+    fun observeMediaSources(scope: SessionScope): Flow<List<MediaSourceEntity>> =
+        observe(scope, emptyList()) { db.mediaSourceDao().observe(it) }
+
+    suspend fun upsertMediaSource(scope: SessionScope, source: MediaSourceEntity): Boolean = write(scope, false) { id ->
+        if (source.accountId.isNotEmpty() && source.accountId != id) return@write false
+        if (source.sourceKey.isBlank() || source.rootFid?.isBlank() == true) return@write false
+        if (source.modeHint != SourceModeHint.AUTO && !MediaType.isValid(source.modeHint)) return@write false
+        val dao = db.mediaSourceDao()
+        val other = source.rootFid?.let { dao.byRoot(id, it) }
+        if (other != null && other.sourceKey != source.sourceKey) return@write false
+        val old = dao.get(id, source.sourceKey)
+        val next = source.copy(accountId = id)
+        if (old != next) {
+            val version = if (old == null) next.configVersion else maxOf(old.configVersion + 1, next.configVersion)
+            dao.upsert(next.copy(configVersion = version))
+        }
+        true
+    }
+
+    suspend fun deleteMediaSource(scope: SessionScope, sourceKey: String): Boolean = write(scope, false) { id ->
+        val dao = db.mediaSourceDao()
+        if (dao.delete(id, sourceKey) == 0) return@write false
+        dao.deleteLinks(id, sourceKey)
+        dao.deleteWorks(id, sourceKey)
+        dao.deleteFiles(id, sourceKey)
+        dao.deleteFolders(id, sourceKey)
+        dao.deleteExclusions(id, sourceKey)
+        dao.deleteScanState(id, sourceKey)
+        // An empty list after explicit removal is a user choice. Keep all watch history.
+        val prefs = db.accountPrefDao().get(id) ?: AccountPrefEntity(id)
+        if (!prefs.sourcesMigrated) db.accountPrefDao().upsert(prefs.copy(sourcesMigrated = true))
+        true
+    }
+
+    suspend fun setSourceOnlineMetadataEnabled(scope: SessionScope, sourceKey: String, enabled: Boolean): Boolean =
+        write(scope, false) { db.mediaSourceDao().setOnlineMetadataEnabled(it, sourceKey, enabled) > 0 }
+
+    suspend fun resolvePendingSource(scope: SessionScope, sourceKey: String, rootFid: String): Boolean =
+        write(scope, false) { id ->
+            if (rootFid.isBlank() || rootFid == "0") return@write false
+            val dao = db.mediaSourceDao()
+            val pending = dao.get(id, sourceKey) ?: return@write false
+            if (pending.rootFid != null) return@write false
+
+            val existing = dao.byRoot(id, rootFid)
+            val target = existing?.sourceKey ?: "fid:$rootFid"
+            if (existing == null) {
+                if (target != sourceKey && dao.get(id, target) != null) return@write false
+                dao.upsert(pending.copy(sourceKey = target, rootFid = rootFid, configVersion = pending.configVersion + 1))
+            }
+            if (sourceKey != target) {
+                dao.moveWorks(id, sourceKey, target)
+                dao.moveFiles(id, sourceKey, target)
+                dao.moveExclusions(id, sourceKey, target)
+                dao.moveFolders(id, sourceKey, target)
+                dao.moveScanState(id, sourceKey, target)
+                dao.deleteFolders(id, sourceKey)
+                dao.deleteScanState(id, sourceKey)
+                dao.delete(id, sourceKey)
+            }
+            true
+        }
+
+    suspend fun listExcludedFolders(scope: SessionScope): List<ExcludedFolderEntity> =
+        read(scope) { db.mediaSourceDao().listExcludedFolders(it) }.orEmpty()
+
+    private suspend fun <T> resolveProgress(
+        scope: SessionScope, resolve: ProgressResolver.(List<WatchProgressEntity>) -> T?
+    ): T? = read(scope) { id ->
+        db.withTransaction {
+            val records = db.watchProgressDao().listForAccount(id)
+            if (records.isEmpty()) return@withTransaction null
+            val sources = db.mediaSourceDao()
+            val links = db.workFileDao()
+            val excluded = sources.listExcludedFolders(id)
+            ProgressResolver(
+                id, links.watchedWorks(id), links.watchedLinks(id), sources.list(id), excluded,
+                scannedFolders = if (excluded.isEmpty()) emptyList() else sources.listScannedFolders(id),
+                mediaFiles = if (excluded.isEmpty()) emptyList() else links.watchedFiles(id)
+            ).resolve(records)
+        }
+    }
+
+    suspend fun resolveHomeResume(scope: SessionScope, targetMediaType: String): ResolvedResume? =
+        resolveProgress(scope) { records -> resolveHomeResume(records, targetMediaType) }
+
+    suspend fun resolveWorkResume(scope: SessionScope, workId: String): WatchProgressEntity? =
+        resolveProgress(scope) { records -> resolveWorkResume(records, workId) }
+
+    suspend fun saveProgressForFile(
+        scope: SessionScope, mediaType: String, containerFid: String, fileFid: String,
+        positionMs: Long, durationMs: Long, completed: Boolean, preferredQuality: String?, nowMs: Long
+    ): Boolean = write(scope, false) { id ->
+        // Playback may have started before reclassification or regrouping.
+        val owner = db.workFileDao().owner(id, fileFid)
+        val currentType = owner?.mediaType ?: mediaType
+        if (!MediaType.isValid(currentType)) return@write false
+        persistProgress(WatchProgressEntity(
+            id, currentType, owner?.fid ?: containerFid, fileFid, positionMs, durationMs,
+            completed, preferredQuality, nowMs
+        ))
+    }
+
+    private suspend fun persistProgress(record: WatchProgressEntity): Boolean {
+        val dao = db.watchProgressDao()
+        val latest = dao.latestForFile(record.accountId, record.fileFid)
+        if (!ProgressResolver.shouldAcceptProgressWrite(latest, record.lastWatchedAt)) return false
+        dao.upsert(record)
+        return true
+    }
+
     suspend fun saveProgress(
         scope: SessionScope, mediaType: String, containerFid: String, fileFid: String,
         positionMs: Long, durationMs: Long, completed: Boolean, preferredQuality: String?, nowMs: Long
     ): Boolean = write(scope, false) { id ->
         if (!MediaType.isValid(mediaType)) return@write false
-        db.watchProgressDao().upsert(
+        persistProgress(
             WatchProgressEntity(id, mediaType, containerFid, fileFid, positionMs, durationMs,
                 completed, preferredQuality, nowMs)
         )
-        true
     }
 
     suspend fun getProgress(
