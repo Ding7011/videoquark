@@ -10,6 +10,15 @@ class AccountKey(private val value: String) {
     internal fun storageId(): String = value
 }
 
+data class AccountProfile(
+    val account: AccountKey,
+    val displayName: String? = null,
+    val avatarUrl: String? = null,
+    val vipLabel: String? = null
+) {
+    override fun toString() = "AccountProfile"
+}
+
 class LoginChallenge(val link: String, internal val token: String)
 class Entry(
     val fid: String,

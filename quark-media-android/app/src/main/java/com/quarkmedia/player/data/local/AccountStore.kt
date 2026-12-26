@@ -7,6 +7,7 @@ import com.quarkmedia.player.data.ScannedFolderSnapshot
 import com.quarkmedia.player.data.tmdb.TmdbCatalog
 import com.quarkmedia.player.data.tmdb.TmdbMatch
 import com.quarkmedia.player.domain.AccountKey
+import com.quarkmedia.player.domain.AccountProfile
 import com.quarkmedia.player.domain.AddSourceResult
 import com.quarkmedia.player.domain.MediaSourceValidator
 import com.quarkmedia.player.domain.WorkAggregator
@@ -42,6 +43,69 @@ class FolderHistory(
 )
 
 class AccountStore(private val db: MediaDatabase) {
+    private val saved = db.savedAccountDao()
+
+    fun observeSavedAccounts() = saved.observe()
+    suspend fun listSavedAccounts() = saved.list()
+    suspend fun getSavedAccount(accountId: String) = saved.get(accountId)
+
+    suspend fun commitAccountSession(
+        profile: AccountProfile, credentialVersion: Long, setActive: Boolean, nowMs: Long
+    ) = db.withTransaction {
+        require(credentialVersion > 0)
+        val id = profile.account.storageId()
+        val old = saved.get(id)
+        val name = profile.displayName?.trim()?.takeIf { it.isNotEmpty() } ?: old?.displayName ?: run {
+            val names = saved.list().map { it.displayName }.toSet()
+            generateSequence(1) { it + 1 }.map { "夸克账号 $it" }.first { it !in names }
+        }
+        if (setActive) saved.deactivateOthers(id)
+        saved.upsert(SavedAccountEntity(
+            accountId = id, displayName = name, alias = old?.alias.orEmpty(),
+            avatarUrl = profile.avatarUrl ?: old?.avatarUrl, vipLabel = profile.vipLabel ?: old?.vipLabel,
+            credentialVersion = credentialVersion,
+            isActive = setActive || old?.isActive == true, addedAt = old?.addedAt ?: nowMs,
+            lastActiveAt = if (setActive) nowMs else old?.lastActiveAt ?: 0L
+        ))
+    }
+
+    suspend fun refreshExistingAccountProfile(
+        accountId: String, displayName: String?, avatarUrl: String?, vipLabel: String?, nowMs: Long
+    ) = saved.refresh(accountId, displayName?.trim()?.takeIf { it.isNotEmpty() }, avatarUrl, vipLabel, nowMs) > 0
+
+    suspend fun markAccountStatusIfPresent(accountId: String, status: String): Boolean {
+        require(status == AccountSessionStatus.ACTIVE || status == AccountSessionStatus.EXPIRED)
+        return saved.status(accountId, status) > 0
+    }
+
+    suspend fun updateAccountAlias(accountId: String, alias: String): Boolean {
+        val text = alias.trim()
+        val end = text.offsetByCodePoints(0, minOf(24, text.codePointCount(0, text.length)))
+        return saved.alias(accountId, text.substring(0, end)) > 0
+    }
+
+    suspend fun setActiveAccount(accountId: String, nowMs: Long) = db.withTransaction {
+        if (saved.get(accountId) == null) return@withTransaction false
+        saved.deactivateOthers(accountId)
+        saved.activate(accountId, nowMs) > 0
+    }
+
+    suspend fun removeSavedAccount(accountId: String, clearLocalData: Boolean) = db.withTransaction {
+        saved.remove(accountId)
+        if (clearLocalData) {
+            saved.clearAccountPrefs(accountId)
+            saved.clearMediaSources(accountId)
+            saved.clearExcludedFolders(accountId)
+            saved.clearScannedFolders(accountId)
+            saved.clearMediaFiles(accountId)
+            saved.clearLibraryItems(accountId)
+            saved.clearWorkFiles(accountId)
+            saved.clearWatchProgress(accountId)
+            saved.clearSyncMeta(accountId)
+            saved.clearSourceSyncMeta(accountId)
+        }
+    }
+
     private val generation = AtomicLong()
     private val active = MutableStateFlow<SessionScope?>(null)
     val activeScope: StateFlow<SessionScope?> = active.asStateFlow()

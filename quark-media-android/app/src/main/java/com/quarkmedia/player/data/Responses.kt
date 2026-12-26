@@ -80,6 +80,39 @@ internal object Responses {
         throw CloudError(Issue.IDENTITY)
     }
 
+    private val avatarHosts = setOf("quark.cn", "alicdn.com", "alibaba.com", "uc.cn", "tbcdn.cn")
+    private val phone = Regex("""(?:[+]?86[- ]?)?1[3-9](?:[- ]?\d){9}""")
+
+    fun profile(json: JSONObject): AccountProfile {
+        val account = identity(json)
+        val data = json.getJSONObject("data")
+        val sections = listOf(data) + listOf("identity", "config", "user", "user_info", "userInfo", "account",
+            "members", "member_info", "memberInfo").mapNotNull { data.optJSONObject(it) }
+        fun strings(vararg keys: String) = keys.asSequence().flatMap { key ->
+            sections.asSequence().mapNotNull { (it.opt(key) as? String)?.trim() }
+        }.filter { it.isNotEmpty() && it.none(Char::isISOControl) }
+
+        val name = strings("nickname", "uname", "nick_name").firstOrNull {
+            it.length <= 128 && !phone.containsMatchIn(it) && it != account.storageId().substringAfter(':')
+        }
+        val avatar = strings("avatar_url", "avatarUrl", "avatar", "head_url").firstNotNullOfOrNull { raw ->
+            if (raw.length > 2048 || !raw.startsWith("https://", true) || '\\' in raw) return@firstNotNullOfOrNull null
+            val url = raw.toHttpUrlOrNull() ?: return@firstNotNullOfOrNull null
+            url.toString().takeIf {
+                url.isHttps && url.port == 443 && url.username.isEmpty() && url.password.isEmpty() &&
+                    avatarHosts.any { url.host == it || url.host.endsWith(".$it") }
+            }
+        }
+        fun flag(key: String) = sections.any { it.optBoolean(key) || it.optInt(key) == 1 }
+        val labels = strings("vip_label", "vipLabel", "vip_type", "member_type").map { it.uppercase() }.toSet()
+        val vip = when {
+            "SVIP" in labels || flag("is_svip") -> "SVIP"
+            "VIP" in labels || flag("is_vip") -> "VIP"
+            else -> null
+        }
+        return AccountProfile(account, name, avatar, vip)
+    }
+
     internal fun keySummary(json: JSONObject): String {
         fun keys(obj: JSONObject) = obj.keys().asSequence().filter(schemaKey::matches)
             .sorted().take(12).joinToString(",", "[", "]")

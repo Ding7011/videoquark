@@ -32,6 +32,20 @@ interface SessionCookieStore {
     fun clear()
 }
 
+interface RevocableCookieStore : SessionCookieStore {
+    fun revoke()
+}
+
+class InMemoryCookieStore : SessionCookieStore {
+    private var records = emptyList<StoredCookie>()
+
+    @Synchronized fun snapshot() = records.toList()
+    @Synchronized fun seed(cookies: List<StoredCookie>) { records = cookies.toList() }
+    override fun load() = snapshot()
+    override fun save(cookies: List<StoredCookie>) = seed(cookies)
+    override fun clear() = seed(emptyList())
+}
+
 private fun StoredCookie.toAccountCookie(now: Long): Cookie? {
     val host = domain.removePrefix(".").lowercase()
     if (expiresAt <= now || name in playbackNames || (host !in driveHosts && host != "quark.cn")) return null
@@ -85,9 +99,14 @@ internal class SessionCookies(
             if (cookie.name in playbackNames) continue
             if (this.cookies.mergeCookie(cookie, time)) changed = true
         }
-        if (changed) store?.save(this.cookies.values.map {
+        if (changed) store?.save(snapshot())
+    }
+
+    @Synchronized fun snapshot(): List<StoredCookie> {
+        val time = now()
+        return cookies.values.filter { it.expiresAt > time }.map {
             StoredCookie(it.name, it.value, it.domain, it.path, it.expiresAt, it.hostOnly, it.secure, it.httpOnly)
-        })
+        }
     }
 
     @Synchronized
@@ -104,12 +123,16 @@ internal class SessionCookies(
 
     @Synchronized fun close() {
         closed = true
+        (store as? RevocableCookieStore)?.revoke()
         cookies.clear()
     }
 
     @Synchronized fun clear() {
-        close()
-        store?.clear()
+        try {
+            if (!closed) store?.clear()
+        } finally {
+            close()
+        }
     }
 }
 

@@ -1107,16 +1107,123 @@ val MIGRATION_1_2: Migration = object : Migration(1, 2) {
     }
 }
 
+object AccountSessionStatus {
+    const val ACTIVE = "ACTIVE"
+    const val EXPIRED = "EXPIRED"
+}
+
+@Entity(tableName = "saved_accounts", primaryKeys = ["accountId"], indices = [Index(value = ["lastActiveAt"])])
+data class SavedAccountEntity(
+    val accountId: String,
+    val displayName: String,
+    val alias: String = "",
+    val avatarUrl: String? = null,
+    val vipLabel: String? = null,
+    val sessionStatus: String = AccountSessionStatus.ACTIVE,
+    val credentialVersion: Long = 1L,
+    val isActive: Boolean = false,
+    val addedAt: Long = 0L,
+    val lastActiveAt: Long = 0L
+) {
+    val label: String get() = alias.ifBlank { displayName.ifBlank { "夸克账号" } }
+    override fun toString() = "SavedAccountEntity(status=$sessionStatus, active=$isActive)"
+}
+
+val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS saved_accounts (
+                accountId TEXT NOT NULL PRIMARY KEY, displayName TEXT NOT NULL, alias TEXT NOT NULL,
+                avatarUrl TEXT, vipLabel TEXT, sessionStatus TEXT NOT NULL, credentialVersion INTEGER NOT NULL,
+                isActive INTEGER NOT NULL, addedAt INTEGER NOT NULL, lastActiveAt INTEGER NOT NULL
+            )
+        """.trimIndent())
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_saved_accounts_lastActiveAt ON saved_accounts (lastActiveAt)")
+    }
+}
+
+private const val SAVED_ACCOUNTS = "SELECT * FROM saved_accounts ORDER BY isActive DESC, lastActiveAt DESC, addedAt"
+
+@Dao
+interface SavedAccountDao {
+    @Query(SAVED_ACCOUNTS)
+    fun observe(): Flow<List<SavedAccountEntity>>
+
+    @Query(SAVED_ACCOUNTS)
+    suspend fun list(): List<SavedAccountEntity>
+
+    @Query("SELECT * FROM saved_accounts WHERE accountId = :id")
+    suspend fun get(id: String): SavedAccountEntity?
+
+    @Upsert
+    suspend fun upsert(account: SavedAccountEntity)
+
+    @Query("UPDATE saved_accounts SET isActive = 0 WHERE isActive = 1 AND accountId != :id")
+    suspend fun deactivateOthers(id: String)
+
+    @Query("UPDATE saved_accounts SET isActive = 1, lastActiveAt = :now WHERE accountId = :id")
+    suspend fun activate(id: String, now: Long): Int
+
+    @Query("""
+        UPDATE saved_accounts SET displayName = COALESCE(:name, displayName),
+            avatarUrl = COALESCE(:avatar, avatarUrl),
+            vipLabel = COALESCE(:vip, vipLabel),
+            lastActiveAt = CASE WHEN isActive THEN MAX(lastActiveAt, :now) ELSE lastActiveAt END
+        WHERE accountId = :id
+    """)
+    suspend fun refresh(id: String, name: String?, avatar: String?, vip: String?, now: Long): Int
+
+    @Query("UPDATE saved_accounts SET sessionStatus = :status WHERE accountId = :id")
+    suspend fun status(id: String, status: String): Int
+
+    @Query("UPDATE saved_accounts SET alias = :alias WHERE accountId = :id")
+    suspend fun alias(id: String, alias: String): Int
+
+    @Query("DELETE FROM saved_accounts WHERE accountId = :id")
+    suspend fun remove(id: String)
+
+    @Query("DELETE FROM account_prefs WHERE accountId = :id")
+    suspend fun clearAccountPrefs(id: String)
+
+    @Query("DELETE FROM media_sources WHERE accountId = :id")
+    suspend fun clearMediaSources(id: String)
+
+    @Query("DELETE FROM excluded_folders WHERE accountId = :id")
+    suspend fun clearExcludedFolders(id: String)
+
+    @Query("DELETE FROM scanned_folders WHERE accountId = :id")
+    suspend fun clearScannedFolders(id: String)
+
+    @Query("DELETE FROM media_files WHERE accountId = :id")
+    suspend fun clearMediaFiles(id: String)
+
+    @Query("DELETE FROM library_items WHERE accountId = :id")
+    suspend fun clearLibraryItems(id: String)
+
+    @Query("DELETE FROM work_files WHERE accountId = :id")
+    suspend fun clearWorkFiles(id: String)
+
+    @Query("DELETE FROM watch_progress WHERE accountId = :id")
+    suspend fun clearWatchProgress(id: String)
+
+    @Query("DELETE FROM sync_meta WHERE accountId = :id")
+    suspend fun clearSyncMeta(id: String)
+
+    @Query("DELETE FROM source_sync_meta WHERE accountId = :id")
+    suspend fun clearSourceSyncMeta(id: String)
+}
+
 @Database(
     entities = [
         AccountPrefEntity::class, SyncMetaEntity::class, LibraryItemEntity::class, WatchProgressEntity::class,
         MediaSourceEntity::class, ExcludedFolderEntity::class, ScannedFolderEntity::class,
-        MediaFileEntity::class, WorkFileEntity::class, SourceSyncMetaEntity::class
+        MediaFileEntity::class, WorkFileEntity::class, SourceSyncMetaEntity::class, SavedAccountEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = true
 )
 abstract class MediaDatabase : RoomDatabase() {
+    abstract fun savedAccountDao(): SavedAccountDao
     abstract fun accountPrefDao(): AccountPrefDao
     abstract fun syncMetaDao(): SyncMetaDao
     abstract fun libraryDao(): LibraryDao
@@ -1128,7 +1235,7 @@ abstract class MediaDatabase : RoomDatabase() {
         @JvmStatic
         fun create(context: Context): MediaDatabase =
             Room.databaseBuilder(context.applicationContext, MediaDatabase::class.java, "quark_media.db")
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build()
     }
 }

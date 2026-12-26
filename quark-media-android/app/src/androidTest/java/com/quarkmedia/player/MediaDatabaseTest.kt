@@ -22,6 +22,8 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.junit.rules.TemporaryFolder
+import java.io.File
 
 @RunWith(AndroidJUnit4::class)
 class MediaDatabaseTest {
@@ -33,6 +35,7 @@ class MediaDatabaseTest {
     @Before
     fun open() {
         db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), MediaDatabase::class.java)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
         store = AccountStore(db)
@@ -348,7 +351,7 @@ class MediaDatabaseTest {
     private fun reopen(): SessionScope {
         db.close()
         db = Room.databaseBuilder(ApplicationProvider.getApplicationContext(), MediaDatabase::class.java, migrationName)
-            .addMigrations(MIGRATION_1_2)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
         store = AccountStore(db)
@@ -358,7 +361,108 @@ class MediaDatabaseTest {
     private fun migrate(seed: SupportSQLiteDatabase.() -> Unit): SessionScope {
         migration.createDatabase(migrationName, 1).use { it.seed() }
         migration.runMigrationsAndValidate(migrationName, 2, true, MIGRATION_1_2).close()
+        migration.runMigrationsAndValidate(migrationName, 3, true, MIGRATION_1_2, MIGRATION_2_3).close()
         return reopen()
+    }
+
+    @Test fun migrateFromV2PreservesProgressWithoutGuessingAnAccount() = scenario {
+        migration.createDatabase(migrationName, 2).use { it.legacyProgress() }
+        migration.runMigrationsAndValidate(migrationName, 3, true, MIGRATION_2_3).close()
+        val scope = reopen()
+        assertTrue(store.listSavedAccounts().isEmpty())
+        assertNotNull(store.getProgress(scope, TV, "show", "episode"))
+    }
+
+    private val businessTables = listOf(
+        "account_prefs", "media_sources", "excluded_folders", "scanned_folders", "media_files",
+        "library_items", "work_files", "watch_progress", "sync_meta", "source_sync_meta"
+    )
+
+    private fun rows(table: String, account: AccountKey) = db.openHelper.readableDatabase.query(
+        "SELECT * FROM $table WHERE accountId = ? ORDER BY rowid", arrayOf(account.storageId())
+    ).use { cursor ->
+        buildList {
+            while (cursor.moveToNext()) add(List(cursor.columnCount) { cursor.getString(it) })
+        }
+    }
+
+    private suspend fun seedAll(account: AccountKey) {
+        val key = account.storageId()
+        seed(store.activate(account))
+        db.mediaSourceDao().apply {
+            upsert(MediaSourceEntity(key, "source", "root", "root", "root"))
+            upsertExcludedFolder(ExcludedFolderEntity(key, "hidden", "source", "hidden"))
+            upsertScannedFolder(ScannedFolderEntity(key, "source", "folder", "root", "folder"))
+            upsertScanMeta(SourceSyncMetaEntity(key, "source", 2))
+        }
+        db.workFileDao().upsertFile(MediaFileEntity(key, "file", "source", "folder", "name", 1, 2, 3))
+        db.workFileDao().upsert(WorkFileEntity(key, "show", "file", WorkFileRole.EPISODE))
+        store.commitAccountSession(AccountProfile(account), 1, true, 10)
+        for (table in businessTables) assertTrue(table, rows(table, account).isNotEmpty())
+    }
+
+    @Test fun purgeOnlyRequestedAccountAcrossAllElevenTables() = scenario {
+        seedAll(accountA)
+        seedAll(accountB)
+        val tables = businessTables + "saved_accounts"
+        val before = tables.associateWith { rows(it, accountB) }
+        store.removeSavedAccount(id, clearLocalData = true)
+        for (table in tables) {
+            assertEquals(table, 0, rows(table, accountA).size)
+            assertEquals(table, before[table], rows(table, accountB))
+        }
+    }
+
+    @Test fun defaultRemovalKeepsDataAndLateUpdatesCannotResurrectAccount() = scenario {
+        seedAll(accountA)
+        val before = businessTables.associateWith { rows(it, accountA) }
+        store.removeSavedAccount(id, clearLocalData = false)
+        assertFalse(store.refreshExistingAccountProfile(id, "late", null, null, 30))
+        assertFalse(store.markAccountStatusIfPresent(id, AccountSessionStatus.EXPIRED))
+        assertNull(store.getSavedAccount(id))
+        for (table in businessTables) assertEquals(table, before[table], rows(table, accountA))
+        store.commitAccountSession(AccountProfile(accountA), 1, true, 40)
+        assertNotNull(store.getProgress(store.activate(accountA), TV, "show", "file"))
+    }
+
+    @Test fun accountSelectionAndRenewalPreserveAliasAndStableNames() = scenario {
+        store.commitAccountSession(AccountProfile(accountA), 1, true, 10)
+        store.updateAccountAlias(id, "  " + "a".repeat(25))
+        store.commitAccountSession(AccountProfile(accountB), 1, true, 20)
+        store.commitAccountSession(AccountProfile(accountA), 2, false, 30)
+        val accounts = store.observeSavedAccounts().first()
+        assertEquals(listOf(true, false), accounts.map { it.isActive })
+        assertEquals(listOf("夸克账号 2", "夸克账号 1"), accounts.map { it.displayName })
+        assertEquals("a".repeat(24), accounts.last().alias)
+        assertEquals(10L, accounts.last().addedAt)
+        assertEquals(2L, accounts.last().credentialVersion)
+        assertTrue(store.setActiveAccount(id, 40))
+        assertFalse(store.setActiveAccount("absent", 50))
+        assertEquals(id, store.listSavedAccounts().single { it.isActive }.accountId)
+        assertNull(store.activeScope.value)
+    }
+
+    @get:Rule val vaultFolder = TemporaryFolder()
+
+    @Test fun keystoreMigrationRejectsSwappedSlotsAndDoesNotReimportAfterRemoval() = scenario {
+        val vault = SecretVault(vaultFolder.root)
+        vault.save(listOf(StoredCookie("fixture", "old", "pan.quark.cn", "/", Long.MAX_VALUE, true, true, true)))
+        val legacy = File(vaultFolder.root, "session_cookies.bin").readBytes()
+        assertTrue(vault.migrateLegacySingleSlot(store, 10) { sandbox ->
+            assertEquals("old", sandbox.snapshot().single().value)
+            AccountProfile(accountA)
+        })
+        assertEquals(1L, store.getSavedAccount(id)?.credentialVersion)
+        val first = File(vaultFolder.root, "sessions").listFiles()!!.single()
+        val second = File(first.parentFile, first.name.replace("_v1.bin", "_v2.bin"))
+        first.copyTo(second)
+        assertSame(CookieLoadResult.CorruptedSlot, vault.loadAccountCookies(id, 2))
+        assertTrue(vault.loadAccountCookies(id, 1) is CookieLoadResult.Loaded)
+        File(vaultFolder.root, "session_cookies.bin").writeBytes(legacy)
+        store.removeSavedAccount(id, true)
+        vault.cleanupAccountSlots(id)
+        assertFalse(SecretVault(vaultFolder.root).migrateLegacySingleSlot(store, 20) { error("reimport") })
+        assertTrue(store.listSavedAccounts().isEmpty())
     }
 
     private fun SupportSQLiteDatabase.prefs(tv: String?, movie: String?) {

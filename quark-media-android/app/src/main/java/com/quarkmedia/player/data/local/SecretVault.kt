@@ -8,9 +8,16 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import com.quarkmedia.player.BuildConfig
+import com.quarkmedia.player.data.InMemoryCookieStore
+import com.quarkmedia.player.data.RevocableCookieStore
 import com.quarkmedia.player.data.SessionCookieStore
+import com.quarkmedia.player.domain.AccountProfile
 import com.quarkmedia.player.data.StoredCookie
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.security.MessageDigest
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.UnrecoverableKeyException
@@ -24,8 +31,21 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
-class SecretVault(context: Context) : SessionCookieStore {
-    private val directory = File(context.applicationContext.noBackupFilesDir, "quark_vault")
+sealed interface CookieLoadResult {
+    class Loaded(val cookies: List<StoredCookie>) : CookieLoadResult
+    data object Missing : CookieLoadResult
+    data object CorruptedSlot : CookieLoadResult
+    data object KeystoreInvalidated : CookieLoadResult
+}
+
+class SecretVault internal constructor(
+    private val directory: File,
+    private val cipherFactory: ((ByteArray?) -> Cipher)? = null
+) : SessionCookieStore {
+    constructor(context: Context) : this(File(context.applicationContext.noBackupFilesDir, "quark_vault"))
+
+    private val sessions = File(directory, "sessions")
+    private val migrated = File(directory, "legacy_single_slot_migrated")
     private val sessionFile = File(directory, "session_cookies.bin")
     private val tokenFile = File(directory, "tmdb_token.bin")
     val hasDefaultTmdbToken: Boolean = defaultTmdbToken.isNotEmpty()
@@ -37,19 +57,110 @@ class SecretVault(context: Context) : SessionCookieStore {
         synchronized(lock) { updateTokenState(readToken() != null) }
     }
 
-    override fun load(): List<StoredCookie> = synchronized(lock) {
-        read(sessionFile) { json ->
-            val array = JSONArray(json)
-            buildList {
-                for (index in 0 until array.length()) {
-                    array.optJSONObject(index)?.toStoredCookie()?.let { add(it) }
-                }
-            }
-        }.orEmpty()
+    private fun prefix(accountId: String): String {
+        require(accountId.isNotBlank())
+        val hash = MessageDigest.getInstance("SHA-256").digest(accountId.encodeToByteArray())
+        return hash.joinToString("") { "%02x".format(it) } + "_v"
     }
 
-    override fun save(cookies: List<StoredCookie>) = synchronized(lock) {
-        if (cookies.isEmpty()) return@synchronized remove(sessionFile)
+    private fun slot(accountId: String, version: Long): File {
+        require(version > 0)
+        return File(sessions, "${prefix(accountId)}$version.bin")
+    }
+
+    fun writeAccountCookies(accountId: String, version: Long, cookies: List<StoredCookie>): Boolean =
+        synchronized(lock) { saveCookies(slot(accountId, version), cookies) }
+
+    fun loadAccountCookies(accountId: String, version: Long): CookieLoadResult =
+        synchronized(lock) { loadCookies(slot(accountId, version)) }
+
+    fun cookieStoreFor(accountId: String, version: Long): RevocableCookieStore =
+        VersionedSlotCookieStore(slot(accountId, version))
+
+    private inner class VersionedSlotCookieStore(private val file: File) : RevocableCookieStore {
+        private var revoked = false
+
+        override fun revoke() = synchronized(lock) { revoked = true }
+
+        override fun load(): List<StoredCookie> = synchronized(lock) {
+            if (revoked) emptyList() else (loadCookies(file) as? CookieLoadResult.Loaded)?.cookies.orEmpty()
+        }
+
+        override fun save(cookies: List<StoredCookie>) {
+            synchronized(lock) { if (!revoked) saveCookies(file, cookies) }
+        }
+
+        override fun clear() = synchronized(lock) { if (!revoked) remove(file) }
+    }
+
+    fun cleanupAccountSlots(accountId: String, keepVersion: Long? = null) = synchronized(lock) {
+        val start = prefix(accountId)
+        val keep = keepVersion?.let { slot(accountId, it).name }
+        for (file in sessions.listFiles().orEmpty()) {
+            if (file.name.startsWith(start) && file.name != keep &&
+                (file.name.endsWith(".bin") || file.name.endsWith(".bin.tmp"))) deleteQuietly(file)
+        }
+    }
+
+    fun isLegacySingleSlotMigrated() = synchronized(lock) { migrated.isFile }
+    fun hasLegacySingleSlot() = synchronized(lock) { !migrated.exists() && sessionFile.isFile }
+    fun loadLegacySingleSlot(): CookieLoadResult = synchronized(lock) {
+        if (migrated.exists()) CookieLoadResult.Missing else loadCookies(sessionFile)
+    }
+
+    fun markLegacySingleSlotMigrated(): Boolean = synchronized(lock) {
+        migrated.isFile || publish(migrated, byteArrayOf(1)) { it.readBytes().contentEquals(byteArrayOf(1)) }
+    }
+
+    fun clearLegacySingleSlot() = synchronized(lock) { remove(sessionFile) }
+
+    // The caller serializes session changes and verifies root access and identity in the sandbox.
+    // A retry after a Room commit must never overwrite credentials already referenced by Room.
+    suspend fun migrateLegacySingleSlot(
+        accounts: AccountStore, nowMs: Long, verify: suspend (InMemoryCookieStore) -> AccountProfile
+    ): Boolean {
+        val legacy = loadLegacySingleSlot() as? CookieLoadResult.Loaded ?: return false
+        val sandbox = InMemoryCookieStore().apply { seed(legacy.cookies) }
+        val profile = verify(sandbox)
+        val id = profile.account.storageId()
+        if (accounts.getSavedAccount(id) == null) {
+            if (!writeAccountCookies(id, 1, sandbox.snapshot())) return false
+            accounts.commitAccountSession(profile, 1, setActive = true, nowMs = nowMs)
+        }
+        if (!markLegacySingleSlotMigrated()) return false
+        clearLegacySingleSlot()
+        return true
+    }
+
+    // Compatibility for the original single-account client until startup switches to versioned stores.
+    override fun load() = (loadLegacySingleSlot() as? CookieLoadResult.Loaded)?.cookies.orEmpty()
+
+    override fun save(cookies: List<StoredCookie>) {
+        synchronized(lock) {
+            if (!migrated.exists()) {
+                if (cookies.isEmpty()) remove(sessionFile) else saveCookies(sessionFile, cookies)
+            }
+        }
+    }
+
+    private fun loadCookies(file: File): CookieLoadResult = try {
+        if (!file.exists()) CookieLoadResult.Missing
+        else CookieLoadResult.Loaded(decodeCookies(decrypt(file)))
+    } catch (_: UnrecoverableKeyException) {
+        CookieLoadResult.KeystoreInvalidated
+    } catch (_: KeyPermanentlyInvalidatedException) {
+        CookieLoadResult.KeystoreInvalidated
+    } catch (_: Exception) {
+        CookieLoadResult.CorruptedSlot
+    }
+
+    private fun decodeCookies(json: String): List<StoredCookie> {
+        val array = JSONArray(json)
+        return List(array.length()) { checkNotNull(array.getJSONObject(it).toStoredCookie()) }
+    }
+
+    private fun saveCookies(file: File, cookies: List<StoredCookie>): Boolean {
+        if (cookies.isEmpty()) return false
         val array = JSONArray()
         for (cookie in cookies) {
             array.put(JSONObject()
@@ -62,7 +173,7 @@ class SecretVault(context: Context) : SessionCookieStore {
                 .put("secure", cookie.secure)
                 .put("httpOnly", cookie.httpOnly))
         }
-        if (!write(sessionFile, array.toString())) clear()
+        return write(file, array.toString()) { decodeCookies(it) }
     }
 
     private fun JSONObject.toStoredCookie(): StoredCookie? {
@@ -83,7 +194,7 @@ class SecretVault(context: Context) : SessionCookieStore {
         )
     }
 
-    override fun clear() = synchronized(lock) { remove(sessionFile) }
+    override fun clear() = clearLegacySingleSlot()
 
     fun saveTmdbToken(raw: String) = synchronized(lock) {
         val token = raw.trim()
@@ -112,51 +223,56 @@ class SecretVault(context: Context) : SessionCookieStore {
         configured.value = hasCustom || hasDefaultTmdbToken
     }
 
-    private fun readToken(): String? = read(tokenFile) { value ->
-        value.trim().also { check(it.isNotEmpty()) }
+    private fun readToken(): String? = try {
+        if (tokenFile.exists()) decrypt(tokenFile).trim().ifEmpty { null } else null
+    } catch (_: Exception) {
+        null
     }
 
-    private fun <T> read(file: File, decode: (String) -> T): T? {
+    private fun decrypt(file: File, purpose: File = file): String {
+        check(file.length() in (HEADER_SIZE + TAG_BITS / 8).toLong()..MAX_FILE_SIZE)
+        val bytes = file.readBytes()
+        check(bytes[0] == VERSION)
+        val iv = bytes.copyOfRange(1, HEADER_SIZE)
+        val plain = cipher(purpose, iv).doFinal(bytes, HEADER_SIZE, bytes.size - HEADER_SIZE)
         return try {
-            if (!file.exists()) return null
-            // Reject oversized corrupt files before allocating a buffer for the ciphertext.
-            check(file.length() in (HEADER_SIZE + TAG_BITS / 8).toLong()..MAX_FILE_SIZE)
-            val bytes = file.readBytes()
-            check(bytes[0] == VERSION)
-            val iv = bytes.copyOfRange(1, HEADER_SIZE)
-            val plain = cipher(file, iv).doFinal(bytes, HEADER_SIZE, bytes.size - HEADER_SIZE)
-            try {
-                decode(plain.decodeToString(throwOnInvalidSequence = true))
-            } finally {
-                plain.fill(0)
-            }
-        } catch (_: Exception) {
-            remove(file)
-            null
+            plain.decodeToString(throwOnInvalidSequence = true)
+        } finally {
+            plain.fill(0)
         }
     }
 
-    private fun write(file: File, value: String): Boolean {
+    private fun write(file: File, value: String, validate: (String) -> Unit = {}): Boolean = try {
+        val cipher = cipher(file)
+        val iv = cipher.iv
+        check(iv.size == IV_SIZE)
+        val plain = value.encodeToByteArray()
+        val encrypted = try {
+            check(plain.size + HEADER_SIZE.toLong() + TAG_BITS / 8 <= MAX_FILE_SIZE)
+            cipher.doFinal(plain)
+        } finally {
+            plain.fill(0)
+        }
+        publish(file, byteArrayOf(VERSION) + iv + encrypted) { staged ->
+            val restored = decrypt(staged, file)
+            validate(restored)
+            restored == value
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    // Verify the synced bytes under the final name's AAD before atomically replacing a live slot.
+    private fun publish(file: File, bytes: ByteArray, verify: (File) -> Boolean): Boolean {
         val temp = tempFile(file)
         return try {
-            val cipher = cipher(file)
-            val iv = cipher.iv
-            check(iv.size == IV_SIZE)
-            val plain = value.encodeToByteArray()
-            val encrypted = try {
-                check(plain.size + HEADER_SIZE.toLong() + TAG_BITS / 8 <= MAX_FILE_SIZE)
-                cipher.doFinal(plain)
-            } finally {
-                plain.fill(0)
-            }
-            directory.mkdirs()
+            file.parentFile?.mkdirs()
             temp.outputStream().use {
-                it.write(VERSION.toInt())
-                it.write(iv)
-                it.write(encrypted)
+                it.write(bytes)
                 it.fd.sync()
             }
-            if (!temp.renameTo(file)) temp.copyTo(file, overwrite = true)
+            if (!verify(temp)) return false
+            Files.move(temp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
             true
         } catch (_: Exception) {
             false
@@ -165,7 +281,7 @@ class SecretVault(context: Context) : SessionCookieStore {
         }
     }
 
-    private fun tempFile(file: File) = File(directory, file.name + ".tmp")
+    private fun tempFile(file: File) = File(file.parentFile, file.name + ".tmp")
 
     private fun remove(file: File) {
         deleteQuietly(file)
@@ -182,6 +298,12 @@ class SecretVault(context: Context) : SessionCookieStore {
 
     // Encryption uses the Keystore-generated IV. Authenticate the file's purpose as well as its version.
     private fun cipher(file: File, iv: ByteArray? = null): Cipher {
+        val cipher = cipherFactory?.invoke(iv) ?: androidCipher(iv)
+        cipher.updateAAD(byteArrayOf(VERSION) + file.name.encodeToByteArray())
+        return cipher
+    }
+
+    private fun androidCipher(iv: ByteArray?): Cipher {
         val store = KeyStore.getInstance(PROVIDER).apply { load(null) }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         try {
@@ -189,7 +311,7 @@ class SecretVault(context: Context) : SessionCookieStore {
             if (iv == null) {
                 cipher.init(Cipher.ENCRYPT_MODE, key ?: generateKey())
             } else {
-                cipher.init(Cipher.DECRYPT_MODE, checkNotNull(key), GCMParameterSpec(TAG_BITS, iv))
+                cipher.init(Cipher.DECRYPT_MODE, key ?: throw UnrecoverableKeyException(), GCMParameterSpec(TAG_BITS, iv))
             }
         } catch (e: GeneralSecurityException) {
             if (e !is KeyPermanentlyInvalidatedException && e !is UnrecoverableKeyException) throw e
@@ -198,7 +320,6 @@ class SecretVault(context: Context) : SessionCookieStore {
             if (iv != null) throw e
             cipher.init(Cipher.ENCRYPT_MODE, generateKey())
         }
-        cipher.updateAAD(byteArrayOf(VERSION) + file.name.encodeToByteArray())
         return cipher
     }
 

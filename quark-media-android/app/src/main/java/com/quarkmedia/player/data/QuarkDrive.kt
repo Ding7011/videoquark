@@ -92,7 +92,9 @@ class QuarkDrive internal constructor(
         get("$LOGIN/getServiceTicketByQrcodeToken", "token" to code.token)
     ) { Responses.scan(it.json) }
 
-    override suspend fun authorize(confirmed: Scan.Confirmed): AccountKey {
+    override suspend fun authorize(confirmed: Scan.Confirmed): AccountKey = authorizeProfile(confirmed).account
+
+    suspend fun authorizeProfile(confirmed: Scan.Confirmed): AccountProfile {
         val attempt = Authorization()
         lastAuthorization = attempt
         val account = execute("authorize",
@@ -100,7 +102,7 @@ class QuarkDrive internal constructor(
         ) { payload ->
             attempt.schema = "info: " + Responses.keySummary(payload.json)
             try {
-                Responses.identity(payload.json)
+                Responses.profile(payload.json)
             } catch (e: CloudError) {
                 if (e.issue != Issue.IDENTITY) throw e
                 if (!cookies.hasValidSession()) throw CloudError(Issue.UNCONFIRMED)
@@ -110,17 +112,30 @@ class QuarkDrive internal constructor(
         if (account != null) return account
 
         return try {
-            execute("authorize", get("$DRIVE/member", "pr" to "ucpro", "fr" to "pc",
-                "fetch_subscribe" to "true", "fetch_identity" to "true")
-            ) { payload ->
-                attempt.schema += "; member: " + Responses.keySummary(payload.json)
-                Responses.identity(payload.json)
-            }
+            memberProfile { attempt.schema += "; member: $it" }
         } catch (e: CloudError) {
             if (e.issue == Issue.SESSION || e.issue == Issue.IDENTITY) throw e
             throw CloudError(Issue.IDENTITY)
         }
     }
+
+    suspend fun fetchProfile(): AccountProfile {
+        val primary = try {
+            execute("authorize", get("https://pan.quark.cn/account/info")) { Responses.profile(it.json) }
+        } catch (e: CloudError) {
+            if (e.issue !in setOf(Issue.IDENTITY, Issue.UNSUPPORTED, Issue.MISSING)) throw e
+            null
+        }
+        return primary ?: memberProfile {}
+    }
+
+    private suspend fun memberProfile(onSchema: (String) -> Unit): AccountProfile =
+        execute("authorize", get("$DRIVE/member", "pr" to "ucpro", "fr" to "pc",
+            "fetch_subscribe" to "true", "fetch_identity" to "true")
+        ) { payload ->
+            onSchema(Responses.keySummary(payload.json))
+            Responses.profile(payload.json)
+        }
 
     override suspend fun list(folder: String, page: Int): Page = withContext(Dispatchers.IO) {
         require(folder.isNotBlank() && page > 0)
