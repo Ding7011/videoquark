@@ -58,8 +58,9 @@ fun DetailScreen(
     goBack: () -> Unit
 ) {
     val session by sessionModel.sessionScope.collectAsStateWithLifecycle()
+    val drive by sessionModel.drive.collectAsStateWithLifecycle()
     val sessionGen = session?.generation ?: return
-    if (sessionGen != sessionModel.sessionScope.value?.generation || sessionModel.drive.value == null) return
+    if (drive == null) return
     val mediaType = route.mediaType
     val model = viewModel<DetailViewModel>(
         viewModelStoreOwner = sessionModel.detailOwner,

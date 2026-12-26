@@ -196,11 +196,11 @@ fun SettingsScreen(
                 else Modifier.imePadding().windowInsetsPadding(QuarkInsets.BottomBar)
             )
         }
-    ) { _ ->
+    ) { innerPadding ->
         val containerInsets = if (embeddedInRail) Modifier.imePadding()
         else Modifier.imePadding().windowInsetsPadding(QuarkInsets.SafeDrawing)
         BoxWithConstraints(
-            Modifier.fillMaxSize().background(palette.paper).then(containerInsets),
+            Modifier.fillMaxSize().background(palette.paper).padding(innerPadding).then(containerInsets),
             contentAlignment = Alignment.TopCenter
         ) {
             val padding = QuarkSpacing.horizontalPadding(maxWidth)

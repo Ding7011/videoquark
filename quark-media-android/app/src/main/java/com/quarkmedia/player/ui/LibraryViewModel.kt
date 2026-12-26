@@ -39,7 +39,7 @@ internal data class LibraryUiState(
     val pendingNewCount: Int = 0,
     val recent: LibraryItemEntity? = null,
     val progress: WatchProgressEntity? = null,
-    val localOnlySourceKeys: Set<String> = emptySet(),
+    val onlineAllowedSourceKeys: Set<String> = emptySet(),
     val filter: LibraryFilterState = LibraryFilterState(),
     val facets: LibraryFacets = LibraryFacets(),
     val scanState: AccountScanState = AccountScanState(),
@@ -96,6 +96,7 @@ class LibraryViewModel(
     private var rawLibrary: List<LibraryItemEntity> = emptyList()
     private var rawLoaded: Boolean = false
     private var activeSources: List<MediaSourceEntity> = emptyList()
+    private var cachedFacets: LibraryFacets = LibraryFacets()
     private var library = Shelf()
     private var results: Shelf? = null
     private val current get() = results ?: library
@@ -110,6 +111,7 @@ class LibraryViewModel(
                 rawLibrary = emptyList()
                 rawLoaded = false
                 activeSources = emptyList()
+                cachedFacets = LibraryFacets()
                 retryNoMatch = false
                 visibleWorkIds.value = emptyList()
                 library = Shelf()
@@ -233,6 +235,8 @@ class LibraryViewModel(
     }
 
     fun updateVisibleWorkIds(ids: List<String>) {
+        // Keep filtering/sorting strictly local without waking background TMDB enrichment.
+        if (input.value.isNotBlank() || filterFlow.value.hasFilters) return
         visibleWorkIds.value = ids.distinct()
     }
 
@@ -283,14 +287,19 @@ class LibraryViewModel(
                 rawLibrary.firstOrNull { it.workId == resolved.work.workId }
             } else null,
             filter = activeFilter,
-            facets = LibraryFilterEngine.extractFacets(rawLibrary, mediaType, activeSources),
+            facets = cachedFacets,
             position = shelf.position
         )
+    }
+
+    private fun refreshFacets() {
+        cachedFacets = LibraryFilterEngine.extractFacets(rawLibrary, mediaType, activeSources)
     }
 
     private fun receiveLibrary(rows: List<LibraryItemEntity>) {
         rawLibrary = rows
         rawLoaded = true
+        refreshFacets()
         val sorted = LibraryFilterEngine.apply(rows, "", LibraryFilterState(sortBy = filterFlow.value.sortBy))
         library.receive(sorted)
         publish()
@@ -419,14 +428,17 @@ class LibraryViewModel(
                 scan.truncatedFolders > 0 && scan.lastIssue == null -> Issue.REPEAT
                 else -> scan.lastIssue
             }
-            val localOnly = sources.filter { !it.onlineMetadataEnabled }.mapTo(hashSetOf()) { it.sourceKey }
+            val onlineAllowed = sources
+                .filter { it.enabled && it.onlineMetadataEnabled }
+                .mapTo(hashSetOf()) { it.sourceKey }
+            refreshFacets()
             state.value = state.value.copy(
                 syncing = scan.running,
                 issue = issue,
                 folderName = (missing ?: relevant.firstOrNull())?.displayName.orEmpty(),
-                localOnlySourceKeys = localOnly,
+                onlineAllowedSourceKeys = onlineAllowed,
                 scanState = scan,
-                facets = LibraryFilterEngine.extractFacets(rawLibrary, mediaType, sources)
+                facets = cachedFacets
             )
         }
     }

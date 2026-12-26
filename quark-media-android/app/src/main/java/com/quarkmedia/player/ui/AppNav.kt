@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.core.content.edit
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -217,7 +218,7 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
                 if (prefs.getInt(sourceKey, 0) < SOURCE_RECONCILE_REVISION) {
                     accountStore.reconcileMigratedSources(scope)
                     if (accountStore.isCurrent(scope)) {
-                        prefs.edit().putInt(sourceKey, SOURCE_RECONCILE_REVISION).apply()
+                        prefs.edit { putInt(sourceKey, SOURCE_RECONCILE_REVISION) }
                     }
                 }
                 if (prefs.getInt(key, 1) >= AGGREGATOR_REVISION) return@launch
@@ -237,7 +238,7 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
                     if (!ok) allApplied = false
                 }
                 if (allApplied && accountStore.isCurrent(scope)) {
-                    prefs.edit().putInt(key, AGGREGATOR_REVISION).apply()
+                    prefs.edit { putInt(key, AGGREGATOR_REVISION) }
                     requestMetadataEnrich()
                 }
             } catch (e: CancellationException) {
@@ -474,6 +475,7 @@ fun AppNavHost(
         { session, route, back -> DetailScreen(session, route, back) }
 ) {
     val startup by model.startupState.collectAsStateWithLifecycle()
+    val currentSession by model.sessionScope.collectAsStateWithLifecycle()
     val reducedMotion = rememberReducedMotion()
     // Keep the pending route through restoration and retries, but never across a new login.
     var nav by rememberSaveable(stateSaver = navigationSaver) { mutableStateOf(Navigation()) }
@@ -504,7 +506,7 @@ fun AppNavHost(
                 LoginScreen(model)
             }
             is AppRoute.Detail -> {
-                val scope = model.sessionScope.value
+                val scope = currentSession
                 if (nav.restored && scope?.persistent == true && !model.hasOpenDetail) {
                     LaunchedEffect(route, scope) {
                         val store = model.accountStore

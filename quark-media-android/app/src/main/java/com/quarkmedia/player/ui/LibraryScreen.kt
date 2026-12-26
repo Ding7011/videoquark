@@ -222,7 +222,7 @@ fun LibraryScreen(
                         val recent = state.recent
                         val progress = state.progress
                         if (!filtering && recent != null && progress != null) {
-                            val allowRemote = recent.sourceKey !in state.localOnlySourceKeys
+                            val allowRemote = !state.guest && recent.sourceKey in state.onlineAllowedSourceKeys
                             item(key = RESUME_KEY, span = { GridItemSpan(maxLineSpan) }) {
                                 ContinueWatching(recent, progress, wide = wideContent, allowRemotePoster = allowRemote) {
                                     openDetail(recent.detail(progress.fileFid))
@@ -247,7 +247,7 @@ fun LibraryScreen(
                                 items(state.items, key = { it.workId }) { item ->
                                     LibraryCard(
                                         item = item,
-                                        allowRemotePoster = item.sourceKey !in state.localOnlySourceKeys,
+                                        allowRemotePoster = !state.guest && item.sourceKey in state.onlineAllowedSourceKeys,
                                         onOpen = { openDetail(item.detail()) },
                                         onLongPress = if (!state.guest && item.workId.isNotBlank()) {
                                             { workActionTarget = item }
