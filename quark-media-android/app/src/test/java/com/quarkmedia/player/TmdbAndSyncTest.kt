@@ -885,6 +885,22 @@ class TmdbAndSyncTest {
         assertEquals("2026", matched.match.year)
     }
 
+    @Test fun mixedLatinHanziTitleAndSlashTitleGenerateCleanTmdbCandidates() = runTest {
+        // "FX战士久留美" contains both Latin ("FX") and Hanzi in one token; must still be extracted cleanly.
+        val fx = TmdbNameParser.searchCandidates("FX战士久留美 FX Senshi Kurumi chan")
+        assertTrue(TmdbQuery("FX战士久留美") in fx)
+        assertTrue(TmdbQuery("FX Senshi Kurumi chan") in fx)
+
+        // "异国日记" must not lose "国日".
+        val diary = TmdbNameParser.searchCandidates("异国日记 (2026)")
+        assertTrue(TmdbQuery("异国日记", "2026") in diary)
+
+        // Slash-separated dual Chinese titles split into both candidates.
+        val slash = TmdbNameParser.searchCandidates("午夜的倾心旋律/午夜心旋律")
+        assertTrue(TmdbQuery("午夜的倾心旋律") in slash)
+        assertTrue(TmdbQuery("午夜心旋律") in slash)
+    }
+
     private fun workRow(
         workId: String,
         sourceKey: String,

@@ -74,15 +74,16 @@ object TmdbNameParser {
     private val tech = Regex(
         """(?<![a-z0-9_])(?:4k|8k|2k|2160p|1440p|1080p|720p|480p|uhd|fhd|bluray|blu-ray|bdremux|bdrip|webrip|web-dl|webdl|""" +
             """hdrip|dvdrip|remux|hdr(?:10\+?)?|dolby(?:\s*vision)?|dovi|dv|imax|x264|x265|h\.?264|h\.?265|hevc|av1|""" +
-            """flac(?:x\d)?|aac\d?|ac3|eac3|ddp?(?:\d\.\d)?|dts-hd|dts|truehd|atmos|10bit|8bit|60fps|120fps|hq|hd)(?![a-z0-9_])""",
+            """ma10p?|hi10p?|flac(?:x\d)?|aac\d?|ac3|eac3|ddp?(?:\d\.\d)?|dts-hd|dts|truehd|atmos|10bit|8bit|60fps|120fps|hq|hd)(?![a-z0-9_])""",
         RegexOption.IGNORE_CASE
     )
     private val edition = Regex(
-        """官方(?:中字|简中|繁中|简繁|双语|双字|字幕|正片|压制|译制|国配|原版|版)|(?<![一-龥])官方(?![一-龥])|""" +
-            """高码率?|原盘|原画|杜比视界|杜比全景声|(?<![一-龥])杜比(?![一-龥])|臻彩|帧享|高帧率|\d{2,3}帧|""" +
+        """(?<![一-龥])(?:官方(?:中字|简中|繁中|简繁|双语|双字|字幕|正片|压制|译制|国配|原版|版)?|""" +
+            """高码率?|原盘|原画|杜比视界|杜比全景声|杜比|臻彩|帧享|高帧率|\d{2,3}帧|""" +
             """无损|满血|特效字幕|硬字幕|软字幕|内封字幕|中文字幕|英文字幕|双音轨|多音轨|次世代|精校|""" +
-            """国英双语|国粤双语|国粤英|国语|粤语|国配|日配|台配|中字|中英字幕|中英双字|双语字幕|双字|""" +
-            """简繁英|简英|繁英|简中|繁中|简日|繁日|简繁|官中|高清|超清|蓝光|未删减版?|导演剪辑版?|导剪版|加长版|重制版?|修复版?|完整版?|纯享版|典藏版|收藏版"""
+            """国英双语|国粤双语|国粤英|国语|粤语|国配|日配|台配|国日|中字|中英字幕|中英双字|双语字幕|双字|""" +
+            """简繁英|简英|繁英|简中|繁中|简日|繁日|简繁|官中|双语|高清|超清|蓝光|""" +
+            """未删减版?|导演剪辑版?|导剪版|加长版|重制版?|修复版?|完整版?|纯享版|典藏版|收藏版)+(?![一-龥])"""
     )
     private val separators = Regex("""[._\s\p{Zs}—–《》-]+""")
     private val yearToken = Regex("""(?:^|[\s._\-()\[\]【】（）])((?:19|20)\d{2})(?=$|[\s._\-()\[\]【】（）])""")
@@ -137,24 +138,30 @@ object TmdbNameParser {
     private fun cleanTags(text: String) = text.replace(tech, " ").replace(edition, " ").trim()
 
     private fun splitBilingualParts(text: String): List<String> {
-        val tokens = text.split(' ').filter { it.isNotEmpty() }
-        if (tokens.size < 2) return emptyList()
         val parts = linkedSetOf<String>()
-        val hasKanaToken = tokens.any { kana.containsMatchIn(it) }
-        val hasNonKanaToken = tokens.any { !kana.containsMatchIn(it) }
-        if (hasKanaToken && hasNonKanaToken) {
-            val kanaPart = tokens.filter { kana.containsMatchIn(it) }.joinToString(" ").trim()
-            val nonKanaPart = tokens.filterNot { kana.containsMatchIn(it) }.joinToString(" ").trim()
-            if (kanaPart.isNotEmpty()) parts.add(kanaPart)
-            if (nonKanaPart.isNotEmpty() && titleText.containsMatchIn(nonKanaPart)) parts.add(nonKanaPart)
+        if ('/' in text) {
+            text.split('/').map { it.trim() }.filter { it.length >= 2 && !bracketNoise.matches(it) }
+                .forEach { parts.add(it) }
         }
-        val cjkTokens = tokens.filter { hanzi.containsMatchIn(it) && !latin.containsMatchIn(it) && !kana.containsMatchIn(it) }
-        val latinTokens = tokens.filter { latin.containsMatchIn(it) && !hanzi.containsMatchIn(it) && !kana.containsMatchIn(it) }
-        if (cjkTokens.isNotEmpty() && latinTokens.isNotEmpty()) {
-            val cjkPart = cjkTokens.joinToString(" ").trim()
-            val latinPart = latinTokens.joinToString(" ").trim()
-            if (cjkPart.length >= 2 && !bracketNoise.matches(cjkPart)) parts.add(cjkPart)
-            if (latinPart.length >= 3 && !bracketNoise.matches(latinPart)) parts.add(latinPart)
+        val tokens = text.split(' ').filter { it.isNotEmpty() }
+        if (tokens.size >= 2) {
+            val hasKanaToken = tokens.any { kana.containsMatchIn(it) }
+            val hasNonKanaToken = tokens.any { !kana.containsMatchIn(it) }
+            if (hasKanaToken && hasNonKanaToken) {
+                val kanaPart = tokens.filter { kana.containsMatchIn(it) }.joinToString(" ").trim()
+                val nonKanaPart = tokens.filterNot { kana.containsMatchIn(it) }.joinToString(" ").trim()
+                if (kanaPart.isNotEmpty()) parts.add(kanaPart)
+                if (nonKanaPart.isNotEmpty() && titleText.containsMatchIn(nonKanaPart)) parts.add(nonKanaPart)
+            }
+            // Include mixed Latin+Hanzi tokens (e.g. "FX战士久留美", "JOJO的奇妙冒险") in cjkTokens.
+            val cjkTokens = tokens.filter { hanzi.containsMatchIn(it) && !kana.containsMatchIn(it) }
+            val latinTokens = tokens.filter { latin.containsMatchIn(it) && !hanzi.containsMatchIn(it) && !kana.containsMatchIn(it) }
+            if (cjkTokens.isNotEmpty() && latinTokens.isNotEmpty()) {
+                val cjkPart = cjkTokens.joinToString(" ").trim()
+                val latinPart = latinTokens.joinToString(" ").trim()
+                if (cjkPart.length >= 2 && !bracketNoise.matches(cjkPart)) parts.add(cjkPart)
+                if (latinPart.length >= 3 && !bracketNoise.matches(latinPart)) parts.add(latinPart)
+            }
         }
         return parts.filter { it != text }
     }

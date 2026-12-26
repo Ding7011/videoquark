@@ -438,4 +438,34 @@ class WorkAggregatorTest {
         val secrets = aggregate("电影", files("官方机密.2019.mkv"), mode = MediaType.MOVIE)
         assertEquals("官方机密 (2019)", secrets.works.single().title)
     }
+
+    @Test fun chineseTitleContainingGuoriStaysIntactAndDedicatedShowAbsorbsRomanizedNcopNcedExtras() {
+        // "异国日记" contains substring "国日" which must NOT be stripped from inside a Chinese title!
+        val diary = aggregate("异国日记", files("异国日记 S01E01.mkv", "异国日记 S01E02.mkv"), mode = MediaType.TV)
+        assertEquals("异国日记 第1季", diary.works.single().title)
+        assertEquals(2, diary.works.single().actualEpisodeCount)
+
+        // Standalone language tag chain "国日双语内封" IS still stripped cleanly.
+        val tagged = aggregate("收藏", files("某片 国日双语内封 1080P.mkv"), mode = MediaType.MOVIE)
+        assertEquals("某片", tagged.works.single().title)
+
+        // Dedicated show folder "魔女之旅" absorbs romanized BDRip NCOP/NCED/NCEP as EXTRA without stray cards.
+        val elaina = aggregate(
+            "魔女之旅",
+            files(
+                "[Ygm] Majo No Tabitabi[01][Ma10 2160P][X265 Flac].mkv",
+                "[Ygm] Majo No Tabitabi[02][Ma10 2160P][X265 Flac].mkv",
+                "[Ygm] Majo No Tabitabi[NCED][Ma10 2160P][X265 Flac].mkv",
+                "[Ygm] Majo No Tabitabi[NCOP][Ma10 2160P][X265 Flac].mkv",
+                "[Ygm] Majo No Tabitabi[NCEP][Ma10 2160P][X265 Flac].mkv"
+            ),
+            mode = MediaType.TV
+        )
+        assertEquals(1, elaina.works.size)
+        val show = elaina.works.single()
+        assertEquals("魔女之旅", show.title)
+        assertEquals(2, show.actualEpisodeCount)
+        assertEquals(3, elaina.workFiles.count { it.role == WorkFileRole.EXTRA })
+        assertEquals(2, elaina.workFiles.count { it.role == WorkFileRole.EPISODE })
+    }
 }

@@ -38,16 +38,16 @@ object WorkAggregator {
     private val technical = Regex(
         """(?i)(?<![a-z0-9])(?:2k|1440p|uhd|fhd|remux|bdremux|bdrip|bdmv|dvdrip|tvrip|hdtv|hdrip|""" +
             """flac(?:x\d)?|dts(?:-?hd)?(?:\s*ma)?|e-?ac-?3|ddp?(?:\d\.\d)?|dd\+|aac(?:\d(?:\.\d)?)?|""" +
-            """mp3|opus|alac|l?pcm|atmos|truehd|ma10p|hi10p|hi444pp|dovi|dv|hdr10\+?|dolby(?:\s*vision)?|imax|""" +
+            """mp3|opus|alac|l?pcm|atmos|truehd|ma10p?|hi10p?|hi444pp|dovi|dv|hdr10\+?|dolby(?:\s*vision)?|imax|""" +
             """60fps|120fps|24fps|2\.0|5\.1|7\.1|chs|cht|jpn|jap|eng|kor|sub|gb|big5|ass|srt|""" +
             """baha|amzn|netflix|nf|dsnp|hmax|atvp|hulu|cr|b-?global|""" +
             """v[2-9]|fin|end|[a-f0-9]{8})(?![a-z0-9])|""" +
-            """官方(?:中字|简中|繁中|简繁|双语|双字|字幕|正片|压制|译制|国配|原版|版)|(?<![一-龥])官方(?![一-龥])|""" +
-            """高码率?|原盘|原画|杜比视界|杜比全景声|(?<![一-龥])杜比(?![一-龥])|臻彩|帧享|高帧率|\d{2,3}帧|""" +
+            """(?<![一-龥])(?:官方(?:中字|简中|繁中|简繁|双语|双字|字幕|正片|压制|译制|国配|原版|版)?|""" +
+            """高码率?|原盘|原画|杜比视界|杜比全景声|杜比|臻彩|帧享|高帧率|\d{2,3}帧|""" +
             """无损|满血|特效字幕|硬字幕|软字幕|内封字幕|中文字幕|英文字幕|双音轨|多音轨|次世代|精校|""" +
             """国英双语|国粤双语|国粤英|国语|粤语|国配|日配|台配|国日|中字|中英字幕|中英双字|双语字幕|双字|""" +
-            """简繁英|简英|繁英|简中|繁中|简日|繁日|简繁|简体|繁体|内封|内嵌|外挂|官中|无水印|""" +
-            """高清|超清|蓝光|未删减版?|导演剪辑版?|导剪版|加长版|重制版?|修复版?|完整版?|纯享版|典藏版|收藏版"""
+            """简繁英|简英|繁英|简中|繁中|简日|繁日|简繁|简体|繁体|内封|内嵌|外挂|官中|双语|无水印|""" +
+            """高清|超清|蓝光|未删减版?|导演剪辑版?|导剪版|加长版|重制版?|修复版?|完整版?|纯享版|典藏版|收藏版)+(?![一-龥])"""
     )
     private val hanzi = Regex("""[一-龥]""")
     private val kana = Regex("""[\u3040-\u30ff]""")
@@ -309,11 +309,21 @@ object WorkAggregator {
             val clue = video.clues
             val owner = groups.singleOrNull { group ->
                 val key = group.key
-                val identified = clue.title.isNotEmpty() || clue.year != null ||
-                    (groups.size == 1 && directory.title.isNotEmpty() && directory.title.equals(group.title, true))
-                identified && (clue.title.isEmpty() || key.title == clue.title.lowercase()) &&
-                    (clue.year == null || group.consensusYear == clue.year) &&
-                    (clue.season == null || key.season == clue.season)
+                val dedicatedFolder = groups.size == 1 && directory.title.isNotEmpty() &&
+                    (directory.title.equals(group.title, true) || directory.title.equals(group.displayTitle, true))
+                val yearMatches = clue.year == null || group.consensusYear == clue.year
+                val seasonMatches = clue.season == null || key.season == clue.season
+                if (dedicatedFolder) {
+                    // Inside a dedicated single-work folder (e.g. "魔女之旅/"), extras like NCOP/NCED/PV
+                    // uniquely belong to that work even if the BDRip bonus uses a romanized filename.
+                    yearMatches && seasonMatches
+                } else {
+                    val identified = clue.title.isNotEmpty() || clue.year != null
+                    val titleMatches = clue.title.isEmpty() ||
+                        key.title == clue.title.lowercase() ||
+                        group.displayTitle.equals(clue.title, true)
+                    identified && titleMatches && yearMatches && seasonMatches
+                }
             }
             if (owner != null) owner.extras.add(video)
             else unassigned.add(Group(Key("", null, null, false, video.fid), "", emptyList()).apply {
