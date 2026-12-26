@@ -115,6 +115,7 @@ fun LibraryScreen(
 
     var filterOpen by remember(mediaType, state.generation) { mutableStateOf(false) }
     var draftFilter by remember(mediaType, state.generation) { mutableStateOf(LibraryFilterState()) }
+    var seriesKey by remember(mediaType, state.generation) { mutableStateOf<String?>(null) }
     var workActionTarget by remember(mediaType, state.generation) { mutableStateOf<LibraryItemEntity?>(null) }
     var phoneAccountSheetOpen by remember(state.generation) { mutableStateOf(false) }
     val quickSwitchAccount = if (!inRail && !state.guest && savedAccounts.size >= 2) {
@@ -246,12 +247,12 @@ fun LibraryScreen(
                             }
                         }
                         when {
-                            state.items.isNotEmpty() -> {
+                            state.cards.isNotEmpty() -> {
                                 item(span = { GridItemSpan(maxLineSpan) }) {
                                     ResultsHeaderRow(
                                         mediaType = mediaType,
                                         label = label,
-                                        count = state.items.size,
+                                        count = state.cards.size,
                                         hasFilters = state.filter.hasFilters,
                                         hasKeyword = keyword.isNotBlank(),
                                         guest = state.guest,
@@ -260,15 +261,31 @@ fun LibraryScreen(
                                         onChangeSort = model::changeSort
                                     )
                                 }
-                                items(state.items, key = { it.workId }) { item ->
-                                    LibraryCard(
-                                        item = item,
-                                        allowRemotePoster = !state.guest && item.sourceKey in state.onlineAllowedSourceKeys,
-                                        onOpen = { openDetail(item.detail()) },
-                                        onLongPress = if (!state.guest && item.workId.isNotBlank()) {
-                                            { workActionTarget = item }
-                                        } else null
-                                    )
+                                items(state.cards, key = { it.cardKey }) { card ->
+                                    when (card) {
+                                        is LibraryDisplayCard.SingleWork -> {
+                                            val item = card.work
+                                            LibraryCard(
+                                                item = item,
+                                                allowRemotePoster = !state.guest && item.sourceKey in state.onlineAllowedSourceKeys,
+                                                onOpen = { openDetail(item.detail()) },
+                                                onLongPress = if (!state.guest && item.workId.isNotBlank()) {
+                                                    { workActionTarget = item }
+                                                } else null
+                                            )
+                                        }
+                                        is LibraryDisplayCard.TvSeriesGroup -> {
+                                            val first = card.seasons.first().work
+                                            LibraryCard(
+                                                item = first.copy(title = card.title, posterUrl = card.posterUrl),
+                                                series = card,
+                                                allowRemotePoster = card.allowRemotePoster && !state.guest,
+                                                onOpen = { openDetail((first.detail() as AppRoute.TvDetail).copy(fromSeriesGroup = true)) },
+                                                onLongPress = { seriesKey = card.cardKey }
+                                            )
+                                        }
+                                        is LibraryDisplayCard.MovieCollectionGroup -> Unit
+                                    }
                                 }
                             }
                             state.searching || (state.loading && !state.hasCache) ->
@@ -367,6 +384,30 @@ fun LibraryScreen(
         )
     }
 
+    val group = seriesKey?.let { key -> state.cards.find { it.cardKey == key } as? LibraryDisplayCard.TvSeriesGroup }
+    if (group != null) {
+        AlertDialog(
+            onDismissRequest = { seriesKey = null },
+            title = { Text(group.title) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    group.seasons.forEach { slot ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                modifier = Modifier.weight(1f),
+                                onClick = { seriesKey = null; openDetail(slot.work.detail()) }
+                            ) { Text(listOfNotNull(slot.label, slot.subLabel).joinToString(" · ")) }
+                            TextButton(onClick = {
+                                seriesKey = null
+                                model.setWorkGroupHidden(slot.work.workId, true)
+                            }) { Text("单独展示") }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { seriesKey = null }) { Text("关闭") } }
+        )
+    }
     workActionTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { workActionTarget = null },
@@ -384,6 +425,12 @@ fun LibraryScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.sub
                     )
+                    if (target.mediaType == MediaType.TV && target.groupHidden) {
+                        OutlinedButton(onClick = {
+                            workActionTarget = null
+                            model.setWorkGroupHidden(target.workId, false)
+                        }, modifier = Modifier.fillMaxWidth()) { Text("恢复多季合并") }
+                    }
                     FilledTonalButton(
                         onClick = {
                             workActionTarget = null
@@ -418,7 +465,7 @@ private fun rememberLibraryGrid(model: LibraryViewModel, state: LibraryUiState):
     val position = state.position
     // Detail and tab navigation remove this composition. A new resume card may shift indices.
     val initialIndex = remember(position) {
-        val card = position.firstWorkId?.let { id -> state.items.indexOfFirst { it.workId == id } } ?: -1
+        val card = position.firstCardKey?.let { id -> state.cards.indexOfFirst { it.cardKey == id } } ?: -1
         if (card < 0) position.index else card + if (state.recent == null) 1 else 2
     }
     val grid = rememberLazyGridState(initialIndex, position.offset)
@@ -427,20 +474,20 @@ private fun rememberLibraryGrid(model: LibraryViewModel, state: LibraryUiState):
         onDispose {
             position.index = grid.firstVisibleItemIndex
             position.offset = grid.firstVisibleItemScrollOffset
-            position.firstWorkId = grid.layoutInfo.visibleItemsInfo.firstOrNull { it.index == position.index }?.key as? String
+            position.firstCardKey = grid.layoutInfo.visibleItemsInfo.firstOrNull { it.index == position.index }?.key as? String
         }
     }
-    LaunchedEffect(grid) {
+    LaunchedEffect(grid, state.cards) {
         snapshotFlow {
             val away = grid.firstVisibleItemIndex > 0 || grid.firstVisibleItemScrollOffset > 0
             val visible = grid.layoutInfo.visibleItemsInfo.mapNotNull {
-                if (it.key == RESUME_KEY) resumeWorkId else it.key as? String
+                if (it.key == RESUME_KEY) resumeWorkId?.let { id -> "work:$id" } else it.key as? String
             }
             away to visible
         }.collect { (away, ids) ->
             if (model.uiState.value.position === position) {
                 model.onScrollChanged(away)
-                model.updateVisibleWorkIds(ids)
+                model.updateVisibleCardKeys(ids)
             }
         }
     }
@@ -1017,6 +1064,7 @@ private fun LibraryItemEntity.subtitle(): String {
 @Composable
 private fun LibraryCard(
     item: LibraryItemEntity,
+    series: LibraryDisplayCard.TvSeriesGroup? = null,
     allowRemotePoster: Boolean = true,
     onOpen: () -> Unit,
     onLongPress: (() -> Unit)? = null
@@ -1033,7 +1081,7 @@ private fun LibraryCard(
         Box {
             Poster(item, Modifier.fillMaxWidth(), allowRemotePoster = allowRemotePoster)
             val tv = item.mediaType == MediaType.TV
-            val badge = if (tv) item.actualEpisodeCount?.takeIf { it > 0 }?.let { "$it 集" }
+            val badge = if (series != null) "共 ${series.distinctSeasonCount} 季" else if (tv) item.actualEpisodeCount?.takeIf { it > 0 }?.let { "$it 集" }
             else item.rating?.takeIf { it.isNotBlank() }
             if (badge != null) {
                 Row(
@@ -1050,7 +1098,9 @@ private fun LibraryCard(
         }
         Spacer(Modifier.height(9.dp))
         LibraryTitle(item)
-        val subtitle = remember(item.rawName, item.seasonNumber, item.year, item.mediaType) { item.subtitle() }
+        val subtitle = if (series != null) {
+            listOfNotNull(series.year, series.displayEpisodeCount?.let { "共 $it 集" }).joinToString(" · ")
+        } else remember(item.rawName, item.seasonNumber, item.year, item.mediaType) { item.subtitle() }
         if (subtitle.isNotEmpty()) {
             Text(
                 subtitle,

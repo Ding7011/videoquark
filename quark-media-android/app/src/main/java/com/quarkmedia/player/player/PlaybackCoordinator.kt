@@ -307,6 +307,9 @@ class PlaybackCoordinator(
 
     suspend fun onPaused() = commands.withLock { saveProgress() }
 
+    // The caller has already attempted onPaused(). Drop even a failed selection before loading another season.
+    internal suspend fun resetSelection() = commands.withLock { clear() }
+
     suspend fun onEnded() = commands.withLock {
         val item = current() ?: return@withLock
         val page = state.value

@@ -1167,7 +1167,9 @@ class AccountStore(private val db: MediaDatabase) {
         rating: String?,
         overview: String?,
         status: String,
-        checkedAt: Long
+        checkedAt: Long,
+        seriesTitle: String? = null,
+        seriesPosterUrl: String? = null
     ): Boolean = write(scope, false) { id ->
         val dao = db.libraryDao()
         val row = dao.getWork(id, workId) ?: return@write false
@@ -1186,6 +1188,10 @@ class AccountStore(private val db: MediaDatabase) {
         }
         dao.upsertAll(listOf(row.copy(
             posterUrl = nextPoster,
+            seriesTitle = if (row.mediaType == MediaType.TV && row.seriesTitle.isNullOrBlank())
+                seriesTitle else row.seriesTitle,
+            seriesPosterUrl = if (row.mediaType == MediaType.TV && row.seriesPosterUrl.isNullOrBlank())
+                seriesPosterUrl else row.seriesPosterUrl,
             year = row.year?.takeIf { it.isNotBlank() } ?: year,
             rating = row.rating?.takeIf { it.isNotBlank() } ?: rating,
             overview = row.overview?.takeIf { it.isNotBlank() } ?: overview,

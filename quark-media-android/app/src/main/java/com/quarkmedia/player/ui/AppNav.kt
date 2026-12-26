@@ -117,6 +117,7 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
 
     private val tasks = viewModelScope
     private var coordinator: PlaybackCoordinator? = null
+    internal var openEntry: AppRoute.Detail? = null
     internal val hasOpenDetail get() = coordinator != null
     private var foreground = false
     private var leaving = false
@@ -274,6 +275,7 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
     fun attachPlaybackCoordinator(coordinator: PlaybackCoordinator?) {
         if (leaving) return
         this.coordinator = coordinator
+        if (coordinator == null) openEntry = null
         if (coordinator != null) {
             if (foreground) coordinator.onForeground() else onBackground()
         }
@@ -311,6 +313,7 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
             // A failed progress write must not leave the player or account active.
         } finally {
             coordinator = null
+            openEntry = null
             detailOwner.viewModelStore.clear()
             playbackSession.stop()
         }
@@ -366,7 +369,8 @@ sealed interface AppRoute {
         val seasonNumber: Int = 1,
         override val posterUrl: String? = null,
         override val workId: String = "",
-        override val resumeFid: String? = null
+        override val resumeFid: String? = null,
+        val fromSeriesGroup: Boolean = false
     ) : Detail {
         override fun toString() = "TvDetail"
     }
@@ -388,8 +392,10 @@ sealed interface AppRoute {
 
 internal data class Navigation(
     val tab: String = MediaType.TV, val secondary: AppRoute? = null, val restored: Boolean = false,
-    val owner: String? = null, val generation: Long? = null
+    val owner: String? = null, val generation: Long? = null,
+    val restoreAnchor: AppRoute.TvDetail? = null
 ) {
+    val pageToSave get() = restoreAnchor ?: secondary
     fun forSession(scope: SessionScope): Navigation {
         if (secondary == null) return this
         if (generation != null && generation != scope.generation) return Navigation(tab)
@@ -432,12 +438,14 @@ internal suspend fun AppRoute.Detail.resolveRoute(
     return matches.distinctBy { it.workId }.singleOrNull()?.detail(resumeFid)
 }
 
+internal val LocalDetailAnchor = androidx.compose.runtime.compositionLocalOf<(AppRoute.TvDetail) -> Unit> { {} }
+
 private val navigationSaver = Saver<Navigation, Bundle>(
     save = { nav ->
         Bundle().apply {
             putString("tab", nav.tab)
             putString("accountId", nav.owner)
-            when (val page = nav.secondary) {
+            when (val page = nav.pageToSave) {
                 AppRoute.Settings -> putString("page", "settings")
                 is AppRoute.Detail -> {
                     putString("page", "detail")
@@ -539,9 +547,20 @@ fun AppNavHost(
                         }
                         if (store.isCurrent(scope)) navigate(Navigation(page?.mediaType ?: nav.tab, page))
                     }
-                } else detail(model, route) {
-                    model.detailOwner.viewModelStore.clear()
-                    back()
+                } else {
+                    val saveAnchor: (AppRoute.TvDetail) -> Unit = { anchor ->
+                        if (scope?.persistent == true && model.accountStore.isCurrent(scope) && savedNav.secondary == route) {
+                            savedNav = savedNav.copy(restoreAnchor = anchor)
+                        }
+                    }
+                    androidx.compose.runtime.CompositionLocalProvider(LocalDetailAnchor provides saveAnchor) {
+                        // A configuration change may restore the saved season while retaining the entry VM.
+                        val entry = if (nav.restored && model.hasOpenDetail) model.openEntry ?: route else route
+                        detail(model, entry) {
+                            model.detailOwner.viewModelStore.clear()
+                            back()
+                        }
+                    }
                 }
             }
             AppRoute.Settings, AppRoute.TvLibrary, AppRoute.MovieLibrary -> {

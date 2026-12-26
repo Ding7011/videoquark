@@ -108,7 +108,10 @@ internal fun PlayerGestureOverlay(
     pickerItems: List<PlayerPickerItem> = emptyList(),
     pickerCurrentIndex: Int = -1,
     pickerCompactGrid: Boolean = true,
-    onSelectPickerItem: ((Int) -> Unit)? = null
+    onSelectPickerItem: ((Int) -> Unit)? = null,
+    seasonLabels: List<String> = emptyList(),
+    activeSeasonIndex: Int = -1,
+    onSelectSeason: ((Int) -> Unit)? = null
 ) {
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val foreground = lifecycle.isAtLeast(Lifecycle.State.STARTED)
@@ -119,7 +122,8 @@ internal fun PlayerGestureOverlay(
     val screenWidth = LocalConfiguration.current.screenWidthDp.dp
     val edgeGuardDp = AdaptiveLayout.playerEdgeGuard(screenWidth)
     val drawerWidth = minOf(320.dp, screenWidth * 0.85f)
-    val canOpenPicker = fullscreen && pickerItems.size > 1 && onSelectPickerItem != null
+    val canOpenPicker = fullscreen && (pickerItems.size > 1 && onSelectPickerItem != null ||
+        seasonLabels.size > 1 && onSelectSeason != null)
     var visible by remember(fullscreen, enabled, foreground) { mutableStateOf(true) }
     var pressed by remember { mutableStateOf(false) }
     var qualityOpen by remember(fullscreen) { mutableStateOf(false) }
@@ -288,6 +292,9 @@ internal fun PlayerGestureOverlay(
                 items = pickerItems,
                 currentIndex = pickerCurrentIndex,
                 compactGrid = pickerCompactGrid,
+                seasonLabels = seasonLabels,
+                activeSeasonIndex = activeSeasonIndex,
+                onSelectSeason = onSelectSeason,
                 drawerWidth = drawerWidth,
                 onSelect = { index ->
                     drawerOpen = false
@@ -578,6 +585,9 @@ private fun FullscreenPickerDrawer(
     items: List<PlayerPickerItem>,
     currentIndex: Int,
     compactGrid: Boolean,
+    seasonLabels: List<String> = emptyList(),
+    activeSeasonIndex: Int = -1,
+    onSelectSeason: ((Int) -> Unit)? = null,
     drawerWidth: Dp,
     onSelect: (Int) -> Unit,
     onClose: () -> Unit
@@ -623,6 +633,7 @@ private fun FullscreenPickerDrawer(
                 Icon(QuarkIcons.Clear, "关闭${title}", Modifier.size(20.dp), tint = Color.White.copy(alpha = 0.85f))
             }
         }
+        SeasonChoices(seasonLabels, activeSeasonIndex, onSelectSeason, dark = true)
         HorizontalDivider(thickness = 0.5.dp, color = tileBorder)
         if (compactGrid) {
             val gridState = rememberLazyGridState(
@@ -861,4 +872,36 @@ private fun time(ms: Long): String {
     return if (seconds >= 3_600) {
         String.format(Locale.ROOT, "%d:%02d:%02d", seconds / 3_600, seconds / 60 % 60, seconds % 60)
     } else String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60)
+}
+
+@Composable
+internal fun SeasonChoices(
+    labels: List<String>, selected: Int, select: ((Int) -> Unit)?, dark: Boolean = false
+) {
+    if (labels.size < 2 || select == null) return
+    val scroll = rememberLazyListState()
+    LaunchedEffect(selected, labels.size) {
+        if (selected in labels.indices && scroll.layoutInfo.visibleItemsInfo.none { it.index == selected }) {
+            scroll.scrollToItem(selected)
+        }
+    }
+    androidx.compose.foundation.lazy.LazyRow(
+        state = scroll, horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+    ) {
+        itemsIndexed(labels) { index, label ->
+            FilterChip(
+                selected = selected == index,
+                onClick = { select(index) },
+                label = {
+                    Text(label, maxLines = 1, modifier = Modifier.widthIn(max = 210.dp),
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                },
+                colors = if (dark) FilterChipDefaults.filterChipColors(
+                    labelColor = Color.White, selectedContainerColor = Color(0xFFABC3FF),
+                    selectedLabelColor = Color(0xFF101525)
+                ) else FilterChipDefaults.filterChipColors()
+            )
+        }
+    }
 }

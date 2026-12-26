@@ -670,6 +670,36 @@ class TmdbAndSyncTest {
         assertSame(TmdbLookupResult.NoMatch, multiClient.matchMulti("模糊影片", MOVIE, allowReclassify = true))
     }
 
+    @Test fun tvSeriesMetadataReusesSearchAndBasicResponsesIncludingSeasonZero() = runTest {
+        val paths = mutableListOf<String>()
+        val api = client { request ->
+            val path = request.url.encodedPath
+            paths += path
+            when (path) {
+                "/3/search/tv", "/3/search/multi" -> TmdbResponse(200,
+                    """{"results":[{"id":88,"media_type":"tv","name":"狂飙","poster_path":"/all.jpg","vote_count":100}]}""")
+                "/3/tv/88/season/0" -> TmdbResponse(200, """{"poster_path":"/special.jpg"}""")
+                "/3/tv/88" -> TmdbResponse(200, """{"original_name":"狂飙","poster_path":"/all.jpg"}""")
+                else -> error(path)
+            }
+        }
+        for (type in listOf("tv", "multi")) {
+            val result = if (type == "tv") api.matchMedia(TV, "狂飙 S00")
+                else api.matchMulti("狂飙 S00", TV, allowReclassify = true)
+            val match = (result as TmdbLookupResult.Matched).match
+            assertEquals(0, match.seasonNumber)
+            assertEquals("狂飙", match.seriesTitle)
+            assertEquals(TmdbNameParser.imageUrl("/all.jpg"), match.seriesPosterUrl)
+            assertEquals(TmdbNameParser.imageUrl("/special.jpg"), match.posterUrl)
+            assertEquals(listOf("/3/search/$type", "/3/tv/88/season/0"), paths)
+            paths.clear()
+        }
+        val basic = (api.fetchBasicMetadata(TV, "88") as TmdbBackfillResult.Loaded).metadata
+        assertEquals("狂飙", basic.seriesTitle)
+        assertEquals(TmdbNameParser.imageUrl("/all.jpg"), basic.seriesPosterUrl)
+        assertEquals(listOf("/3/tv/88"), paths)
+    }
+
     @Test fun fetchBasicMetadataExtractsGenresRegionsAndDistinguishesNotFound() = runTest {
         val paths = mutableListOf<String>()
         val metaClient = client { req ->
@@ -1027,7 +1057,8 @@ class TmdbAndSyncTest {
         override suspend fun updateWorkMetaBackfill(
             scope: SessionScope, workId: String, expectedConfigVersion: Long, expectedTmdbId: String,
             genreIds: List<Int>, regionCodes: List<String>, posterUrl: String?, year: String?, rating: String?,
-            overview: String?, status: String, checkedAt: Long
+            overview: String?, status: String, checkedAt: Long,
+            seriesTitle: String?, seriesPosterUrl: String?
         ): Boolean {
             val row = workMap[workId] ?: return false
             val source = sourceMap[row.sourceKey] ?: return false

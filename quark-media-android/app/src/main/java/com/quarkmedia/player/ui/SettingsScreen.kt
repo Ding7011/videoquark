@@ -355,6 +355,38 @@ fun SettingsScreen(
                                 }
                             }
                         )
+                        SettingsGroup("显示与聚合") {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("多季剧集合并展示", style = MaterialTheme.typography.bodyLarge, color = palette.ink)
+                                    Text(
+                                        "同剧多季在片库合并为一张卡片，详情页与全屏内可直接切季",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.sub
+                                    )
+                                }
+                                Switch(
+                                    checked = prefs.groupMultiSeasonTv,
+                                    enabled = !form.busy,
+                                    modifier = Modifier.semantics { contentDescription = "多季剧集合并展示" },
+                                    onCheckedChange = { enabled ->
+                                        tasks.launch {
+                                            val ok = withContext(Dispatchers.IO) {
+                                                model.accountStore.setGroupMultiSeasonTv(session, enabled)
+                                            }
+                                            form.feedback = when {
+                                                !ok -> "未能保存显示设置"
+                                                enabled -> "已合并展示多季剧集"
+                                                else -> "已按单季展示剧集"
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                        }
                         ScanOptionsSection(
                             busy = form.busy,
                             filterSmallFiles = prefs.filterSmallFiles,

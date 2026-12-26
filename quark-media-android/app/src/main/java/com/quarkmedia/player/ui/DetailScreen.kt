@@ -48,6 +48,7 @@ import com.quarkmedia.player.domain.ResolvedSource
 import com.quarkmedia.player.player.CoordinatorState
 import com.quarkmedia.player.ui.player.PlayerPickerItem
 import com.quarkmedia.player.ui.player.VideoPlayerPanel
+import com.quarkmedia.player.ui.player.SeasonChoices
 import com.quarkmedia.player.ui.theme.*
 
 @UnstableApi
@@ -80,6 +81,18 @@ fun DetailScreen(
     val fullscreen by model.fullscreen.collectAsStateWithLifecycle()
     val current by model.playback.collectAsStateWithLifecycle()
     val page by model.source.collectAsStateWithLifecycle()
+    val seasons by model.seasons.collectAsStateWithLifecycle()
+    val seasonIndex by model.activeSeasonIndex.collectAsStateWithLifecycle()
+    val activeWork by model.activeWorkState.collectAsStateWithLifecycle()
+    val nextSeason by model.nextSeasonPrompt.collectAsStateWithLifecycle()
+    val labels = remember(seasons) { seasons.map { listOfNotNull(it.label, it.subLabel).joinToString(" · ") } }
+    val selectSeason: (Int) -> Unit = { index ->
+        seasons.getOrNull(index)?.let { model.selectSeason(it.work.workId) }
+    }
+    val saveAnchor = LocalDetailAnchor.current
+    val anchor by model.restoreAnchor.collectAsStateWithLifecycle()
+    LaunchedEffect(anchor) { anchor?.let(saveAnchor) }
+    val headerFid = activeWork?.fid ?: route.fid
     val playingExtra = page.source is ResolvedSource.Series && !current.allowAutoNext && current.items.isNotEmpty()
     val playback = if (playingExtra) current.copy(currentIndex = -1) else current
     val info by model.metadata.collectAsStateWithLifecycle()
@@ -94,7 +107,7 @@ fun DetailScreen(
         episode.episode != null && episode.displayLabel == "第${episode.episode}集" -> "第 ${episode.episode} 集"
         else -> episode.displayLabel
     }
-    val title = info.title.orEmpty()
+    val title = activeWork?.title?.takeIf { it.isNotBlank() } ?: info.title.orEmpty()
     // Give the panel a selection prompt while a movie awaits its first explicit choice.
     val panelState = if (page.source is ResolvedSource.MovieFolder && playback.items.isEmpty()) {
         playback.copy(items = page.items)
@@ -141,7 +154,7 @@ fun DetailScreen(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val mode = AdaptiveLayout.detailLayoutMode(maxWidth, maxHeight, hasMultipleItems)
+            val mode = AdaptiveLayout.detailLayoutMode(maxWidth, maxHeight, hasMultipleItems || seasons.size > 1)
             val topBarMaxWidth = when (mode) {
                 DetailLayoutMode.TabletCenteredSingle -> AdaptiveLayout.DetailCenteredMaxWidth
                 DetailLayoutMode.TabletSplitSidebar -> AdaptiveLayout.LibraryMaxContentWidth
@@ -192,6 +205,12 @@ fun DetailScreen(
                                 onMoveToOpposite = { targetType ->
                                     model.pinWorkMediaType(targetType) { ok -> if (ok) back() }
                                 },
+                                onGroupChange = when {
+                                    activeWork?.groupHidden == true && mediaType == MediaType.TV ->
+                                        "恢复多季合并" to { model.setWorkGroupHidden(false) }
+                                    seasons.size > 1 -> "移出此系列（单独展示）" to { model.setWorkGroupHidden(true) }
+                                    else -> null
+                                },
                                 onReidentify = { model.reidentifyWork() }
                             )
                         }
@@ -229,18 +248,55 @@ fun DetailScreen(
                             onNextEpisode = model::selectNextEpisode,
                             maxPlayerHeight = maxPlayerHeight,
                             playerCornerRadius = playerCornerRadius,
+                            seasonLabels = labels,
+                            activeSeasonIndex = seasonIndex,
+                            onSelectSeason = selectSeason,
                             pickerTitle = pickerTitle,
                             pickerItems = pickerItems,
                             pickerCurrentIndex = playback.currentIndex,
                             pickerCompactGrid = pickerCompactGrid,
-                            onSelectPickerItem = if (pickerItems.size > 1 || playingExtra) model::selectItem else null
+                            onSelectPickerItem = if (pickerItems.size > 1 || playingExtra || seasons.size > 1) model::selectItem else null
                         )
                         if (!fullscreen) {
+                            nextSeason?.let { next ->
+                                val palette = QuarkTheme.palette
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(
+                                            horizontal = if (splitSidebar || centeredSingle) 0.dp else padding,
+                                            vertical = 10.dp
+                                        ),
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = palette.tint,
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, palette.brand.copy(alpha = 0.22f))
+                                ) {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "本季已播完 · 继续看 ${next.label}",
+                                            Modifier.weight(1f),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = palette.ink,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        TextButton(onClick = { model.selectSeason(next.work.workId) }) {
+                                            Text("切换", color = palette.brand)
+                                        }
+                                        TextButton(onClick = model::dismissNextSeason) {
+                                            Text("关闭", color = palette.sub)
+                                        }
+                                    }
+                                }
+                            }
                             when {
                                 splitSidebar -> {
                                     saved.SaveableStateProvider("details") {
                                         Column(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
-                                            MediaHeader(route.fid, info, topPadding = 16.dp)
+                                            MediaHeader(headerFid, info, topPadding = 16.dp)
                                             if (warning) DetailNotice("观看进度未能保存")
                                             info.overview?.takeIf { it.isNotBlank() }?.let { Overview(it) }
                                             if (info.cast.isNotEmpty()) CastRow(info.cast)
@@ -249,7 +305,7 @@ fun DetailScreen(
                                 }
                                 centeredSingle -> {
                                     saved.SaveableStateProvider("details") {
-                                        CenteredSingleDetails(route.fid, info, warning)
+                                        CenteredSingleDetails(headerFid, info, warning)
                                     }
                                 }
                                 else -> {
@@ -261,8 +317,9 @@ fun DetailScreen(
                                                 .padding(horizontal = padding)
                                                 .padding(bottom = 24.dp)
                                         ) {
-                                            MediaHeader(route.fid, info, topPadding = 20.dp)
+                                            MediaHeader(headerFid, info, topPadding = 20.dp)
                                             if (warning) DetailNotice("观看进度未能保存")
+                                            SeasonChoices(labels, seasonIndex, selectSeason)
                                             when (val source = page.source) {
                                                 is ResolvedSource.Series -> {
                                                     if (portraitTablet) {
@@ -290,7 +347,12 @@ fun DetailScreen(
                     }
                     if (splitSidebar) {
                         VerticalDivider(thickness = 0.5.dp, color = QuarkTheme.palette.rule)
-                        Box(Modifier.width(sidebarWidth).fillMaxHeight()) {
+                        Column(Modifier.width(sidebarWidth).fillMaxHeight()) {
+                            if (labels.size > 1) {
+                                Box(Modifier.padding(start = 18.dp, end = 18.dp, top = 8.dp)) {
+                                    SeasonChoices(labels, seasonIndex, selectSeason)
+                                }
+                            }
                             SidebarChoicesPanel(
                                 source = page.source,
                                 playback = playback,
@@ -307,12 +369,13 @@ fun DetailScreen(
 @Composable
 private fun WorkCorrectionMenu(
     mediaType: String,
+    onGroupChange: Pair<String, () -> Unit>?,
     onMoveToOpposite: (String) -> Unit,
     onReidentify: () -> Unit
 ) {
     var expanded by remember { mutableStateOf(false) }
     val oppositeType = if (mediaType == MediaType.TV) MediaType.MOVIE else MediaType.TV
-    val oppositeLabel = if (mediaType == MediaType.TV) "移至电影" else "移至剧集"
+    val oppositeLabel = if (mediaType == MediaType.TV) "将本季移至电影" else "移至剧集"
     KinoMenuBox(
         expanded = expanded,
         onDismissRequest = { expanded = false },
@@ -324,8 +387,14 @@ private fun WorkCorrectionMenu(
                     onMoveToOpposite(oppositeType)
                 }
             )
+            onGroupChange?.let { (label, action) ->
+                DropdownMenuItem(text = { Text(label) }, onClick = {
+                    expanded = false
+                    action()
+                })
+            }
             DropdownMenuItem(
-                text = { Text("重新识别海报") },
+                text = { Text(if (mediaType == MediaType.TV) "重新识别本季海报" else "重新识别海报") },
                 onClick = {
                     expanded = false
                     onReidentify()

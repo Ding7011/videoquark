@@ -1,5 +1,6 @@
 package com.quarkmedia.player.ui
 
+import com.quarkmedia.player.data.local.toGroupingHints
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.util.UnstableApi
@@ -23,7 +24,7 @@ import kotlinx.coroutines.flow.*
 internal class LibraryPosition {
     var index = 0
     var offset = 0
-    var firstWorkId: String? = null
+    var firstCardKey: String? = null
 }
 
 internal data class LibraryUiState(
@@ -33,6 +34,7 @@ internal data class LibraryUiState(
     val syncing: Boolean = true,
     val readingCache: Boolean = false,
     val issue: Issue? = null,
+    val cards: List<LibraryDisplayCard> = emptyList(),
     val items: List<LibraryItemEntity> = emptyList(),
     val hasCache: Boolean = false,
     val searching: Boolean = false,
@@ -51,7 +53,29 @@ internal data class LibraryUiState(
 private const val INLINE_FILTER_LIMIT = 2000
 
 // Each search/filter session has its own viewport. Clearing it restores the original shelf.
+internal fun expandVisibleCards(cards: List<LibraryDisplayCard>, keys: List<String>): List<String> {
+    val byKey = cards.associateBy { it.cardKey }
+    return keys.flatMap { byKey[it]?.memberWorkIds.orEmpty() }.distinct()
+}
+
 internal class Shelf {
+    var cards = emptyList<LibraryDisplayCard>()
+        private set
+
+    fun project(type: String, filter: LibraryFilterState, expanded: Boolean, online: Set<String>, group: Boolean) {
+        val rows = displayed
+        // The result shelf already applied the debounced query and all filters to individual works.
+        val next = if (expanded || type != MediaType.TV || !group) rows.map { LibraryDisplayCard.SingleWork(it) }
+        else LibraryGroupingEngine.buildDisplayShelf(
+            rows, type, "", filter, onlineAllowedSourceKeys = online, groupMultiSeasonTv = group,
+            groupMovieCollections = false, hintsByWorkId = rows.associate { it.workId to it.toGroupingHints() }
+        ).cards
+        cards = if (!away || pending == 0 && displayed === latest) next else {
+            val order = cards.mapIndexed { i, card -> card.cardKey to i }.toMap()
+            next.sortedBy { order[it.cardKey] ?: Int.MAX_VALUE }
+        }
+    }
+
     val position = LibraryPosition()
     var away = false
     var latest: List<LibraryItemEntity>? = null
@@ -233,6 +257,7 @@ class LibraryViewModel(
     val keyword: StateFlow<String> = shelf.input.asStateFlow()
     private val refreshRequests = MutableSharedFlow<Boolean>(extraBufferCapacity = 1)
     private val visibleWorkIds = MutableStateFlow(emptyList<String>())
+    private var groupTv = false
     private var retryNoMatch = false
     private var resume: ResolvedResume? = null
     private var activeSources: List<MediaSourceEntity> = emptyList()
@@ -244,6 +269,7 @@ class LibraryViewModel(
             sessionModel.activeSessionState.distinctUntilChangedBy { it.scope }.collectLatest { snapshot ->
                 val scope = snapshot.scope
                 shelf.reset()
+                groupTv = false
                 resume = null
                 activeSources = emptyList()
                 cachedFacets = LibraryFacets()
@@ -251,6 +277,7 @@ class LibraryViewModel(
                 visibleWorkIds.value = emptyList()
                 state.value = LibraryUiState(position = shelf.library.position)
                 if (scope != null && store.isCurrent(scope)) {
+                    groupTv = scope.persistent
                     state.value = state.value.copy(generation = scope.generation, guest = !scope.persistent)
                     watchSession(scope, snapshot.verifiedDrive)
                 }
@@ -332,10 +359,19 @@ class LibraryViewModel(
         }
     }
 
-    fun updateVisibleWorkIds(ids: List<String>) {
+    fun setWorkGroupHidden(workId: String, hidden: Boolean) {
+        val scope = sessionModel.sessionScope.value ?: return
+        if (scope.persistent) viewModelScope.launch(Dispatchers.IO) {
+            store.setWorkGroupHidden(scope, workId, hidden)
+        }
+    }
+
+    fun updateVisibleCardKeys(keys: List<String>) {
         // Keep filtering/sorting strictly local without waking background TMDB enrichment.
         if (shelf.input.value.isNotBlank() || shelf.filterFlow.value.hasFilters) return
-        visibleWorkIds.value = ids.distinct()
+        val ids = expandVisibleCards(state.value.cards, keys)
+        val recent = state.value.recent?.workId?.takeIf { "work:$it" in keys }
+        visibleWorkIds.value = (ids + listOfNotNull(recent)).distinct()
     }
 
     fun onScrollChanged(isScrolledAwayFromTop: Boolean) {
@@ -374,7 +410,9 @@ class LibraryViewModel(
         val activeShelf = shelf.current
         val activeFilter = shelf.filterFlow.value
         val showResume = shelf.input.value.isBlank() && !activeFilter.hasFilters
+        activeShelf.project(mediaType, activeFilter, !showResume, state.value.onlineAllowedSourceKeys, groupTv)
         state.value = state.value.copy(
+            cards = activeShelf.cards,
             items = activeShelf.displayed,
             readingCache = state.value.readingCache && !shelf.rawLoaded,
             hasCache = shelf.rawLibrary.isNotEmpty() || shelf.library.displayed.isNotEmpty() || activeShelf.displayed.isNotEmpty(),
@@ -473,6 +511,14 @@ class LibraryViewModel(
         state.value = state.value.copy(readingCache = true)
         launch { watchEnrichment(scope) }
         launch {
+            store.observePreferences(scope).collect { prefs ->
+                if (store.isCurrent(scope) && groupTv != prefs.groupMultiSeasonTv) {
+                    groupTv = prefs.groupMultiSeasonTv
+                    publish()
+                }
+            }
+        }
+        launch {
             store.observeHomeResume(scope, mediaType).catch { emit(null) }.collect {
                 if (store.isCurrent(scope)) {
                     resume = it
@@ -516,6 +562,7 @@ class LibraryViewModel(
                 scanState = scan,
                 facets = cachedFacets
             )
+            publish()
         }
     }
 

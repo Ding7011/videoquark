@@ -23,6 +23,12 @@ import com.quarkmedia.player.player.PlaybackCoordinator
 import com.quarkmedia.player.player.PlaybackSessionEngine
 import com.quarkmedia.player.player.ProgressStorage
 import kotlinx.coroutines.*
+import com.quarkmedia.player.data.local.LibraryItemEntity
+import com.quarkmedia.player.domain.LibraryGroupingEngine
+import com.quarkmedia.player.domain.TvSeasonSlot
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -61,6 +67,43 @@ internal fun linkedSource(
     return DetailSource(SourceResolver.movieFolder(features, extras, lastFileFid))
 }
 
+internal class SeasonSwitch(private val scope: SessionScope, entryId: String) {
+    data class Token(val scope: SessionScope, val workId: String, val fileAnchor: String?, val seq: Long)
+    private val selected = MutableStateFlow(entryId)
+    val activeWorkId = selected.asStateFlow()
+    val resolved = MutableStateFlow(DetailSource())
+    val slots = MutableStateFlow<List<TvSeasonSlot>>(emptyList())
+    private var seq = 0L
+    var token = Token(scope, entryId, null, seq)
+        private set
+
+    fun begin(id: String, fileAnchor: String?): Token {
+        token = Token(scope, id, fileAnchor, ++seq)
+        resolved.value = DetailSource()
+        selected.value = id
+        return token
+    }
+
+    fun publish(request: Token, active: Boolean, page: DetailSource): Boolean {
+        if (!accepts(request, active)) return false
+        resolved.value = page
+        return true
+    }
+
+    fun accepts(request: Token, active: Boolean) =
+        active && request == token && selected.value == request.workId
+}
+
+internal fun seasonSlots(rows: List<LibraryItemEntity>, current: LibraryItemEntity, enabled: Boolean): List<TvSeasonSlot> {
+    val members = if (enabled && !current.groupHidden && !current.tmdbId.isNullOrBlank()) {
+        rows.filter { it.mediaType == MediaType.TV && it.accountId == current.accountId &&
+            !it.groupHidden && it.tmdbId == current.tmdbId }
+    } else emptyList()
+    return LibraryGroupingEngine.buildTvSeasonSlots(
+        members.takeIf { it.size >= 2 && it.any { row -> row.workId == current.workId } } ?: listOf(current)
+    )
+}
+
 @UnstableApi
 class DetailViewModel(
     private val sessionModel: AppSessionViewModel,
@@ -72,13 +115,28 @@ class DetailViewModel(
     private val store = sessionModel.accountStore
     private val mediaType = route.mediaType
     private val linkedRoute = scope.persistent && route.workId.isNotBlank()
+    private val switches = SeasonSwitch(scope, route.workId)
+    val activeWorkId = switches.activeWorkId
+    private val slots = switches.slots
+    val seasons = slots.asStateFlow()
+    private val selectedIndex = MutableStateFlow(-1)
+    val activeSeasonIndex = selectedIndex.asStateFlow()
+    private val work = MutableStateFlow<LibraryItemEntity?>(null)
+    val activeWorkState = work.asStateFlow()
+    private val prompt = MutableStateFlow<TvSeasonSlot?>(null)
+    val nextSeasonPrompt = prompt.asStateFlow()
+    private var target = route
+    private var metadataJob: Job? = null
+    private val actions = SupervisorJob(viewModelScope.coroutineContext.job)
+    private fun valid(token: SeasonSwitch.Token) = switches.accepts(token, active)
+
     private val progress = object : ProgressStorage by AccountStoreProgressStorage(store) {
         override suspend fun load(scope: SessionScope, mediaType: String, containerFid: String, fileFid: String) =
-            if (linkedRoute) store.resolveFileProgress(scope, route.workId, fileFid)
+            if (linkedRoute) store.resolveFileProgress(scope, activeWorkId.value, fileFid)
             else store.getProgress(scope, mediaType, containerFid, fileFid)
 
         override suspend fun latestForContainer(scope: SessionScope, mediaType: String, containerFid: String) =
-            if (linkedRoute) store.resolveWorkResume(scope, route.workId)
+            if (linkedRoute) store.resolveWorkResume(scope, activeWorkId.value)
             else store.latestForContainer(scope, mediaType, containerFid)
     }
     private val coordinator = PlaybackCoordinator(
@@ -86,8 +144,15 @@ class DetailViewModel(
         progress, sessionModel.sessionScope
     )
     val playback = coordinator.state
-    private val resolved = MutableStateFlow(DetailSource())
+    private val resolved = switches.resolved
     internal val source = resolved.asStateFlow()
+    internal val restoreAnchor = combine(work, resolved, playback) { row, page, playing ->
+        if (row == null || row.workId != activeWorkId.value || !active) return@combine null
+        val file = playing.items.getOrNull(playing.currentIndex)?.fid?.takeIf { fid ->
+            playing.containerFid == row.fid && (page.items.any { it.fid == fid } || page.seriesExtras.any { it.fid == fid })
+        }
+        row.detail(file ?: switches.token.fileAnchor) as? AppRoute.TvDetail
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
     private val info = MutableStateFlow(
         TmdbDetail(route.title.ifBlank { route.rawName }, null, null, null,
             route.posterUrl.takeUnless { linkedRoute }, emptyList(), emptyList())
@@ -103,59 +168,122 @@ class DetailViewModel(
     private val active get() = !leaving && store.isCurrent(scope)
 
     init {
+        sessionModel.openEntry = route
         sessionModel.attachPlaybackCoordinator(coordinator)
-        loadSource()
-        viewModelScope.launch(Dispatchers.IO) { loadMetadata() }
+        if (linkedRoute && route is AppRoute.TvDetail) {
+            viewModelScope.launch {
+                var initial = true
+                combine(store.observeActiveWorks(scope, MediaType.TV), store.observePreferences(scope)) { rows, prefs ->
+                    rows to prefs.groupMultiSeasonTv
+                }.collect { (rows, enabled) ->
+                    if (!active) return@collect
+                    val current = rows.find { it.workId == activeWorkId.value }
+                    work.value = current
+                    slots.value = current?.let { seasonSlots(rows, it, enabled) }.orEmpty()
+                    selectedIndex.value = slots.value.indexOfFirst { it.work.workId == activeWorkId.value }
+                    prompt.value = prompt.value?.let { next -> slots.value.find { it.work.workId == next.work.workId } }
+                    if (initial) {
+                        initial = false
+                        val entry = current?.detail(route.resumeFid) ?: route
+                        if (route.fromSeriesGroup && route.resumeFid.isNullOrBlank() && slots.value.size > 1) {
+                            recommend(entry, slots.value)
+                        } else start(entry)
+                    }
+                }
+            }
+        } else start(route)
     }
 
-    private fun loadSource() {
-        if (!active || sourceJob?.isActive == true) return
-        resolved.value = DetailSource()
+    private fun recommend(entry: AppRoute.Detail, members: List<TvSeasonSlot>) {
+        val token = switches.begin(entry.workId, null)
         sourceJob = viewModelScope.launch {
+            val choice = optional {
+                withContext(Dispatchers.IO) {
+                    val ids = members.map { it.work.workId }
+                    val history = store.resolveLatestProgressByWorkIds(scope, ids)
+                    val episodes = ids.associateWith { id ->
+                        val page = linkedSource(MediaType.TV, store.listWorkFiles(scope, id), emptySet(), null)
+                        (page.source as? ResolvedSource.Series)?.plan?.items.orEmpty()
+                    }
+                    LibraryGroupingEngine.recommendTvContinuation(members, null, history, episodes)
+                }
+            }
+            if (!valid(token)) return@launch
+            val selected = slots.value.find { it.work.workId == choice?.seasonWorkId }
+            start(selected?.work?.detail(choice?.fileFid) ?: entry)
+        }
+    }
+
+    fun selectSeason(targetWorkId: String) {
+        if (!active || targetWorkId == activeWorkId.value) return
+        val slot = slots.value.find { it.work.workId == targetWorkId } ?: return
+        start(slot.work.detail(), switching = true)
+    }
+
+    private fun start(entry: AppRoute.Detail, switching: Boolean = false) {
+        if (!active) return
+        sourceJob?.cancel()
+        metadataJob?.cancel()
+        actions.cancelChildren()
+        val token = switches.begin(entry.workId, entry.resumeFid)
+        target = entry
+        prompt.value = null
+        selectedIndex.value = slots.value.indexOfFirst { it.work.workId == token.workId }
+        work.value = slots.value.getOrNull(selectedIndex.value)?.work
+        info.value = TmdbDetail(entry.title.ifBlank { entry.rawName }, null, null, null,
+            entry.posterUrl.takeUnless { linkedRoute }, emptyList(), emptyList())
+        sourceJob = viewModelScope.launch {
+            if (switching) {
+                if (optional { coordinator.onPaused() } == null) saveFailed.value = true
+                if (!valid(token)) return@launch
+                coordinator.resetSelection()
+            }
+            if (!valid(token)) return@launch
+            metadataJob = viewModelScope.launch { loadMetadata(entry, token) }
             try {
-                val last = progress.latestForContainer(scope, mediaType, route.fid)
-                val resume = route.resumeFid?.let { progress.load(scope, mediaType, route.fid, it) }
+                val last = progress.latestForContainer(scope, mediaType, entry.fid)
+                val resume = entry.resumeFid?.let { progress.load(scope, mediaType, entry.fid, it) }
                     ?.takeUnless { it.completed } ?: last
-                val files = if (linkedRoute) store.listWorkFiles(scope, route.workId) else emptyList()
+                val files = if (linkedRoute) store.listWorkFiles(scope, entry.workId) else emptyList()
                 val page = withContext(Dispatchers.Default) {
                     when {
                         files.isNotEmpty() -> {
                             val keys = files.filter { it.role == WorkFileRole.EPISODE }
                                 .associate { it.file.fileFid to it.episodeGroupKey }
                             val preferred = if (keys.isEmpty()) emptySet()
-                                else store.preferredVersions(scope, route.workId, keys)
-                            val selected = resume?.fileFid
+                                else store.preferredVersions(scope, entry.workId, keys)
+                            val selected = token.fileAnchor?.takeIf { fid -> files.any { it.file.fileFid == fid } } ?: resume?.fileFid
                             val versions = if (selected == null) preferred
                                 else preferred.filterTo(hashSetOf()) { keys[it] != keys[selected] } + selected
                             linkedSource(mediaType, files, versions, selected)
                         }
-                        linkedRoute && (!route.workId.startsWith("v1:") || store.getWork(scope, route.workId) == null) ->
+                        linkedRoute && (!entry.workId.startsWith("v1:") || store.getWork(scope, entry.workId) == null) ->
                             throw CloudError(Issue.MISSING)
-                        route.folder -> DetailSource(resolveFolder(resume?.fileFid))
-                        else -> DetailSource(ResolvedSource.SingleFile(Entry(route.fid, route.rawName, false)))
+                        entry.folder -> DetailSource(resolveFolder(entry, token.fileAnchor ?: resume?.fileFid))
+                        else -> DetailSource(ResolvedSource.SingleFile(Entry(entry.fid, entry.rawName, false)))
                     }
                 }
-                if (!active) return@launch
-                resolved.value = page
+                if (!switches.publish(token, active, page)) return@launch
                 when (val source = page.source) {
                     is ResolvedSource.SingleFile ->
-                        coordinator.open(mediaType, route.fid, page.items, initialIndex = 0, allowAutoNext = false)
+                        coordinator.open(mediaType, entry.fid, page.items, initialIndex = 0, allowAutoNext = false)
                     is ResolvedSource.Series -> {
-                        val extra = page.seriesExtras.firstOrNull { it.fid == route.resumeFid && it.fid == resume?.fileFid }
+                        val extra = page.seriesExtras.firstOrNull { it.fid == token.fileAnchor }
                         if (extra != null) {
-                            coordinator.open(mediaType, route.fid, listOf(extra), 0, allowAutoNext = false)
+                            coordinator.open(mediaType, entry.fid, listOf(extra), 0, allowAutoNext = false)
                             return@launch
                         }
-                        val index = page.items.indexOfFirst { it.fid == resume?.fileFid }
+                        val anchor = token.fileAnchor?.takeIf { fid -> page.items.any { it.fid == fid } }
+                        val index = page.items.indexOfFirst { it.fid == (anchor ?: resume?.fileFid) }
                         val initial = when {
                             index >= 0 -> index
                             files.isEmpty() && resume != null -> null
                             else -> 0
                         }
-                        coordinator.open(MediaType.TV, route.fid, page.items, initialIndex = initial, allowAutoNext = true)
-                        if (files.isEmpty() && scope.persistent && route.dirFid.isNotBlank()) {
+                        coordinator.open(MediaType.TV, entry.fid, page.items, initialIndex = initial, allowAutoNext = true)
+                        if (files.isEmpty() && scope.persistent && entry.dirFid.isNotBlank()) {
                             optional {
-                                store.updateActualEpisodeCount(scope, MediaType.TV, route.dirFid, route.fid,
+                                store.updateActualEpisodeCount(scope, MediaType.TV, entry.dirFid, entry.fid,
                                     source.plan.items.size)
                             }
                         }
@@ -170,21 +298,21 @@ class DetailViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (active) resolved.value = DetailSource(error = (e as? CloudError)?.issue ?: Issue.NETWORK)
+                switches.publish(token, active, DetailSource(error = (e as? CloudError)?.issue ?: Issue.NETWORK))
             }
         }
     }
 
-    private suspend fun resolveFolder(lastFileFid: String?): ResolvedSource {
+    private suspend fun resolveFolder(entry: AppRoute.Detail, lastFileFid: String?): ResolvedSource {
         val listing = sessionModel.scanCoordinator.withForegroundPriority {
-            SourceResolver.listDirectoryEntries(drive, route.fid)
+            SourceResolver.listDirectoryEntries(drive, entry.fid)
         }
         // Incomplete pages cannot establish that the previous file disappeared.
         listing.interrupted?.let { throw it }
-        return when (route) {
+        return when (entry) {
             is AppRoute.TvDetail -> SourceResolver.resolveSeries(listing.entries, listing.subfolders)
             is AppRoute.MovieDetail -> {
-                val folder = Entry(route.fid, route.rawName, true)
+                val folder = Entry(entry.fid, entry.rawName, true)
                 SourceResolver.resolveMovie(folder, listing.entries + listing.subfolders, lastFileFid)
             }
         }
@@ -192,13 +320,13 @@ class DetailViewModel(
 
     private suspend fun openMovie(items: List<Entry>, index: Int) {
         if (index in items.indices) {
-            coordinator.open(mediaType, route.fid, items, initialIndex = index, allowAutoNext = false)
+            coordinator.open(mediaType, target.fid, items, initialIndex = index, allowAutoNext = false)
         }
     }
 
-    private suspend fun loadMetadata() {
-        val cached = if (linkedRoute) optional { store.getWork(scope, route.workId) } else null
-        if (!store.isCurrent(scope) || linkedRoute && cached == null) return
+    private suspend fun loadMetadata(entry: AppRoute.Detail, token: SeasonSwitch.Token) {
+        val cached = if (linkedRoute) optional { store.getWork(scope, entry.workId) } else null
+        if (!valid(token) || linkedRoute && cached == null) return
         val effectiveType = cached?.mediaType ?: mediaType
         val cachedGenres = cached?.let {
             TmdbCatalog.genreNames(effectiveType, TmdbCatalog.parseGenreIds(it.genreIds)).take(3)
@@ -206,25 +334,30 @@ class DetailViewModel(
         if (cached != null && optional { store.listMediaSources(scope) }.orEmpty().none {
                 it.sourceKey == cached.sourceKey && it.enabled && it.onlineMetadataEnabled
             }) {
+            if (!valid(token)) return
             info.value = TmdbDetail(cached.title, cached.overview, cached.rating, cached.year, null, cachedGenres, emptyList())
             return
         }
         if (cached != null) {
+            if (!valid(token)) return
             info.value = TmdbDetail(info.value.title, cached.overview, cached.rating, cached.year,
-                cached.posterUrl ?: route.posterUrl, cachedGenres, emptyList())
+                cached.posterUrl ?: entry.posterUrl, cachedGenres, emptyList())
         }
-        val id = cached?.tmdbId?.takeIf { it.isNotBlank() } ?: route.tmdbId?.takeIf { it.isNotBlank() } ?: return
-        val season = cached?.seasonNumber ?: (route as? AppRoute.TvDetail)?.seasonNumber ?: 1
-        val detail = optional { sessionModel.tmdbClient.fetchDetail(effectiveType, id, season) } ?: return
-        if (!store.isCurrent(scope)) return
+        val id = cached?.tmdbId?.takeIf { it.isNotBlank() } ?: entry.tmdbId?.takeIf { it.isNotBlank() } ?: return
+        val season = cached?.seasonNumber ?: (entry as? AppRoute.TvDetail)?.seasonNumber ?: 1
+        val detail = optional {
+            withContext(Dispatchers.IO) { sessionModel.tmdbClient.fetchDetail(effectiveType, id, season) }
+        } ?: return
+        if (!valid(token)) return
         if (linkedRoute) {
-            val latestWork = optional { store.getWork(scope, route.workId) } ?: return
+            val latestWork = optional { store.getWork(scope, entry.workId) } ?: return
             if (latestWork.mediaType != effectiveType || latestWork.tmdbId != id) return
             val stillAllowed = optional { store.listMediaSources(scope) }.orEmpty().any {
                 it.sourceKey == latestWork.sourceKey && it.enabled && it.onlineMetadataEnabled
             }
             if (!stillAllowed) return
         }
+        if (!valid(token)) return
         val previous = info.value
         info.value = TmdbDetail(
             previous.title, detail.overview ?: previous.overview, detail.rating ?: previous.rating,
@@ -238,12 +371,13 @@ class DetailViewModel(
             onDone(false)
             return
         }
+        val request = switches.token
         viewModelScope.launch {
             val ok = withContext(Dispatchers.IO) {
-                optional { store.pinWorkMediaType(scope, route.workId, targetMediaType) } == true
+                optional { store.pinWorkMediaType(scope, request.workId, targetMediaType) } == true
             }
             if (ok) sessionModel.requestMetadataEnrich()
-            onDone(ok)
+            if (valid(request)) onDone(ok)
         }
     }
 
@@ -252,16 +386,24 @@ class DetailViewModel(
             onDone(false)
             return
         }
+        val request = switches.token
         viewModelScope.launch {
             val ok = withContext(Dispatchers.IO) {
-                optional { store.resetWorkForReidentify(scope, route.workId) } == true
+                optional { store.resetWorkForReidentify(scope, request.workId) } == true
             }
-            if (ok) {
+            if (ok && valid(request)) {
+                metadataJob?.cancel()
                 info.value = TmdbDetail(info.value.title, null, null, null, null, emptyList(), emptyList())
                 sessionModel.requestMetadataEnrich()
             }
-            onDone(ok)
+            if (valid(request)) onDone(ok)
         }
+    }
+
+    fun setWorkGroupHidden(hidden: Boolean) {
+        if (!active || !linkedRoute || mediaType != MediaType.TV) return
+        val id = activeWorkId.value
+        viewModelScope.launch { optional { store.setWorkGroupHidden(scope, id, hidden) } }
     }
 
     private suspend fun <T> optional(block: suspend () -> T): T? = try {
@@ -273,9 +415,10 @@ class DetailViewModel(
 
     private fun command(action: suspend () -> Unit) {
         if (!active) return
-        viewModelScope.launch {
+        val request = switches.token
+        viewModelScope.launch(actions) {
             try {
-                action()
+                if (valid(request)) action()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -286,11 +429,12 @@ class DetailViewModel(
 
     fun selectItem(index: Int) {
         val page = resolved.value
+        prompt.value = null
         val fromExtra = page.source is ResolvedSource.Series && !playback.value.allowAutoNext
         if (index !in page.items.indices || !fromExtra && index == playback.value.currentIndex) return
         command {
             if (fromExtra) {
-                coordinator.open(mediaType, route.fid, page.items, index, allowAutoNext = true)
+                coordinator.open(mediaType, target.fid, page.items, index, allowAutoNext = true)
             } else if (page.source is ResolvedSource.MovieFolder && playback.value.items.isEmpty()) {
                 // No selection was opened for an ambiguous folder. Load only this file's history.
                 openMovie(page.items, index)
@@ -302,6 +446,7 @@ class DetailViewModel(
 
     fun selectVersion(fileFid: String) {
         val page = resolved.value
+        val request = switches.token
         val series = page.source as? ResolvedSource.Series ?: return
         val index = playback.value.currentIndex
         val slot = series.plan.items.getOrNull(index) ?: return
@@ -312,14 +457,14 @@ class DetailViewModel(
             slots[index] = EpisodeItem(entry, slot.season, slot.episode, slot.displayLabel, slot.shortName, slot.versions)
             val next = DetailSource(ResolvedSource.Series(EpisodePlan(slots, false), series.hasDeepSubfolders),
                 seriesExtras = page.seriesExtras)
-            coordinator.open(mediaType, route.fid, next.items, index, allowAutoNext = true)
-            resolved.value = next
+            coordinator.open(mediaType, target.fid, next.items, index, allowAutoNext = true)
+            if (resolved.value === page) switches.publish(request, active, next)
         }
     }
 
     fun selectExtra(entry: Entry) {
         if (entry !in resolved.value.seriesExtras) return
-        command { coordinator.open(mediaType, route.fid, listOf(entry), 0, allowAutoNext = false) }
+        command { coordinator.open(mediaType, target.fid, listOf(entry), 0, allowAutoNext = false) }
     }
 
     fun selectNextEpisode() {
@@ -330,14 +475,25 @@ class DetailViewModel(
     fun selectQuality(index: Int) = command { coordinator.selectQuality(index) }
 
     fun manualRetry() {
-        if (resolved.value.issue != null) loadSource() else command { coordinator.manualRetry() }
+        if (resolved.value.issue != null) start(target) else command { coordinator.manualRetry() }
     }
 
     fun onProgressTick(positionMs: Long, durationMs: Long, playing: Boolean, foreground: Boolean, scrubbing: Boolean) =
         command { coordinator.onProgressTick(positionMs, durationMs, playing, foreground, scrubbing) }
 
     fun onPaused() = command { coordinator.onPaused() }
-    fun onEnded() = command { coordinator.onEnded() }
+    fun dismissNextSeason() { prompt.value = null }
+
+    fun onEnded() = command {
+        val request = switches.token
+        val playing = playback.value
+        val last = playing.allowAutoNext && playing.items.isNotEmpty() && playing.currentIndex == playing.items.lastIndex
+        coordinator.onEnded()
+        if (valid(request) && last && resolved.value.source is ResolvedSource.Series) {
+            val number = work.value?.seasonNumber ?: return@command
+            prompt.value = slots.value.firstOrNull { number > 0 && it.seasonNumber == number + 1 }
+        }
+    }
 
     fun setFullscreen(value: Boolean) {
         if (active) fullscreenState.value = value
@@ -346,6 +502,8 @@ class DetailViewModel(
     fun leave(onDone: () -> Unit) {
         if (!active) return
         leaving = true
+        metadataJob?.cancel()
+        actions.cancelChildren()
         sourceJob?.cancel()
         viewModelScope.launch {
             withContext(NonCancellable) {

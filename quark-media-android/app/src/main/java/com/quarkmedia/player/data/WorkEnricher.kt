@@ -36,7 +36,9 @@ interface WorkEnrichmentStore {
         rating: String?,
         overview: String?,
         status: String,
-        checkedAt: Long
+        checkedAt: Long,
+        seriesTitle: String? = null,
+        seriesPosterUrl: String? = null
     ): Boolean
 }
 
@@ -70,10 +72,12 @@ class AccountStoreWorkEnrichmentStore(private val accountStore: AccountStore) : 
         rating: String?,
         overview: String?,
         status: String,
-        checkedAt: Long
+        checkedAt: Long,
+        seriesTitle: String?,
+        seriesPosterUrl: String?
     ) = accountStore.updateWorkMetaBackfill(
         scope, workId, expectedConfigVersion, expectedTmdbId, genreIds, regionCodes,
-        posterUrl, year, rating, overview, status, checkedAt
+        posterUrl, year, rating, overview, status, checkedAt, seriesTitle, seriesPosterUrl
     )
 }
 
@@ -238,6 +242,8 @@ class WorkEnricher(
                                     genreIds = meta.genreIds,
                                     regionCodes = meta.regionCodes,
                                     posterUrl = meta.posterUrl,
+                                    seriesTitle = meta.seriesTitle,
+                                    seriesPosterUrl = meta.seriesPosterUrl,
                                     year = meta.year,
                                     rating = meta.rating,
                                     overview = meta.overview,

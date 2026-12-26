@@ -85,7 +85,10 @@ fun VideoPlayerPanel(
     pickerItems: List<PlayerPickerItem> = emptyList(),
     pickerCurrentIndex: Int = -1,
     pickerCompactGrid: Boolean = true,
-    onSelectPickerItem: ((Int) -> Unit)? = null
+    onSelectPickerItem: ((Int) -> Unit)? = null,
+    seasonLabels: List<String> = emptyList(),
+    activeSeasonIndex: Int = -1,
+    onSelectSeason: ((Int) -> Unit)? = null
 ) {
     val player = playbackSession.playerFlow.collectAsStateWithLifecycle().value
     val status by playbackSession.status.collectAsStateWithLifecycle()
@@ -157,38 +160,39 @@ fun VideoPlayerPanel(
                     onRelogin()
                 }
             )
-            key(player) {
-                PlayerGestureOverlay(
-                    title = title,
-                    progress = progress,
-                    playing = status.playing,
-                    enabled = enabled,
-                    fullscreen = fullscreen,
-                    brightness = brightness,
-                    qualities = qualities,
-                    qualityIndex = coordinatorState.qualityIndex,
-                    onSelectQuality = onSelectQuality,
-                    selectedSpeed = selectedSpeed,
-                    longPressSpeed = longPressSpeed,
-                    onSelectSpeed = { selectedSpeed = it },
-                    onLongPressSpeedChange = { longPressSpeed = it },
-                    onTogglePlayback = {
-                        if (player != null && player === playbackSession.player) player.togglePlayback()
-                    },
-                    onSeekTo = { targetMs ->
-                        if (player != null && player === playbackSession.player && progress.seekable) {
-                            player.seekTo(targetMs.coerceIn(0L, progress.durationMs))
-                        }
-                    },
-                    onToggleFullscreen = { if (fullscreen) exitFullscreen() else onFullscreenChange(true) },
-                    onNextEpisode = onNextEpisode.takeIf { hasNextEpisode },
-                    pickerTitle = pickerTitle,
-                    pickerItems = pickerItems,
-                    pickerCurrentIndex = pickerCurrentIndex,
-                    pickerCompactGrid = pickerCompactGrid,
-                    onSelectPickerItem = onSelectPickerItem
-                )
-            }
+            PlayerGestureOverlay(
+                title = title,
+                progress = progress,
+                playing = status.playing,
+                enabled = enabled,
+                fullscreen = fullscreen,
+                brightness = brightness,
+                qualities = qualities,
+                qualityIndex = coordinatorState.qualityIndex,
+                onSelectQuality = onSelectQuality,
+                selectedSpeed = selectedSpeed,
+                longPressSpeed = longPressSpeed,
+                onSelectSpeed = { selectedSpeed = it },
+                onLongPressSpeedChange = { longPressSpeed = it },
+                onTogglePlayback = {
+                    if (player != null && player === playbackSession.player) player.togglePlayback()
+                },
+                onSeekTo = { targetMs ->
+                    if (player != null && player === playbackSession.player && progress.seekable) {
+                        player.seekTo(targetMs.coerceIn(0L, progress.durationMs))
+                    }
+                },
+                onToggleFullscreen = { if (fullscreen) exitFullscreen() else onFullscreenChange(true) },
+                onNextEpisode = onNextEpisode.takeIf { hasNextEpisode },
+                pickerTitle = pickerTitle,
+                pickerItems = pickerItems,
+                pickerCurrentIndex = pickerCurrentIndex,
+                pickerCompactGrid = pickerCompactGrid,
+                seasonLabels = seasonLabels,
+                activeSeasonIndex = activeSeasonIndex,
+                onSelectSeason = onSelectSeason,
+                onSelectPickerItem = onSelectPickerItem
+            )
         }
         if (!fullscreen && (qualities.isNotEmpty() || player != null)) {
             QualityAndSpeedBar(

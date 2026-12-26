@@ -287,7 +287,9 @@ class TmdbBasicMetadata(
     val posterUrl: String? = null,
     val year: String? = null,
     val rating: String? = null,
-    val overview: String? = null
+    val overview: String? = null,
+    val seriesTitle: String? = null,
+    val seriesPosterUrl: String? = null
 )
 
 sealed interface TmdbBackfillResult {
@@ -570,6 +572,8 @@ class TmdbClient internal constructor(
                             genreIds = match.genreIds,
                             regionCodes = match.regionCodes,
                             posterUrl = match.posterUrl,
+                            seriesTitle = match.seriesTitle,
+                            seriesPosterUrl = match.seriesPosterUrl,
                             year = match.year,
                             rating = match.rating,
                             overview = match.overview
@@ -634,7 +638,9 @@ class TmdbClient internal constructor(
             overview = season?.text("overview") ?: hit.text("overview"),
             mediaType = mediaType,
             genreIds = extractGenreIds(hit),
-            regionCodes = extractRegionCodes(hit)
+            regionCodes = extractRegionCodes(hit),
+            seriesTitle = if (mediaType == MediaType.TV) hit.text("name") ?: hit.text("original_name") else null,
+            seriesPosterUrl = if (mediaType == MediaType.TV) TmdbNameParser.imageUrl(hit.text("poster_path")) else null
         )
     }
 
