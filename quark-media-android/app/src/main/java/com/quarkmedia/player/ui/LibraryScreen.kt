@@ -158,7 +158,7 @@ fun LibraryScreen(
                     val progress = state.progress
                     if (keyword.isBlank() && recent != null && progress != null) {
                         item(key = RESUME_KEY, span = { GridItemSpan(maxLineSpan) }) {
-                            ContinueWatching(recent, progress, wide = wideContent) { openDetail(recent.detail()) }
+                            ContinueWatching(recent, progress, wide = wideContent) { openDetail(recent.detail(progress.fileFid)) }
                         }
                     }
                     when {
@@ -172,7 +172,7 @@ fun LibraryScreen(
                                         style = MaterialTheme.typography.bodyMedium.tabular)
                                 }
                             }
-                            items(state.items, key = { it.fid }) { item ->
+                            items(state.items, key = { it.workId }) { item ->
                                 LibraryCard(item) { openDetail(item.detail()) }
                             }
                         }
@@ -214,29 +214,29 @@ private fun rememberLibraryGrid(model: LibraryViewModel, state: LibraryUiState):
     val position = state.position
     // Detail and tab navigation remove this composition. A new resume card may shift indices.
     val initialIndex = remember(position) {
-        val card = position.firstFid?.let { fid -> state.items.indexOfFirst { it.fid == fid } } ?: -1
+        val card = position.firstWorkId?.let { id -> state.items.indexOfFirst { it.workId == id } } ?: -1
         if (card < 0) position.index else card + if (state.recent == null) 1 else 2
     }
     val grid = rememberLazyGridState(initialIndex, position.offset)
-    val resumeFid by rememberUpdatedState(state.recent?.fid)
+    val resumeWorkId by rememberUpdatedState(state.recent?.workId)
     DisposableEffect(grid) {
         onDispose {
             position.index = grid.firstVisibleItemIndex
             position.offset = grid.firstVisibleItemScrollOffset
-            position.firstFid = grid.layoutInfo.visibleItemsInfo.firstOrNull { it.index == position.index }?.key as? String
+            position.firstWorkId = grid.layoutInfo.visibleItemsInfo.firstOrNull { it.index == position.index }?.key as? String
         }
     }
     LaunchedEffect(grid) {
         snapshotFlow {
             val away = grid.firstVisibleItemIndex > 0 || grid.firstVisibleItemScrollOffset > 0
             val visible = grid.layoutInfo.visibleItemsInfo.mapNotNull {
-                if (it.key == RESUME_KEY) resumeFid else it.key as? String
+                if (it.key == RESUME_KEY) resumeWorkId else it.key as? String
             }
             away to visible
-        }.collect { (away, fids) ->
+        }.collect { (away, ids) ->
             if (model.uiState.value.position === position) {
                 model.onScrollChanged(away)
-                model.updateVisibleFids(fids)
+                model.updateVisibleWorkIds(ids)
             }
         }
     }
@@ -373,15 +373,17 @@ private fun LibraryNotice(text: String, action: String, onClick: () -> Unit) {
     }
 }
 
-private fun LibraryItemEntity.detail(): AppRoute.Detail = if (mediaType == MediaType.TV) {
-    AppRoute.TvDetail(fid, title, rawName, folder, dirFid, tmdbId, seasonNumber, posterUrl)
+internal fun LibraryItemEntity.detail(resumeFid: String? = null): AppRoute.Detail = if (mediaType == MediaType.TV) {
+    AppRoute.TvDetail(fid, title, rawName, folder, dirFid, tmdbId, seasonNumber, posterUrl,
+        if (accountId.isBlank()) "" else workId, resumeFid)
 } else {
-    AppRoute.MovieDetail(fid, title, rawName, folder, dirFid, tmdbId, posterUrl)
+    AppRoute.MovieDetail(fid, title, rawName, folder, dirFid, tmdbId, posterUrl,
+        if (accountId.isBlank()) "" else workId, resumeFid)
 }
 
 @Composable
 private fun Poster(item: LibraryItemEntity, modifier: Modifier) {
-    val fallback = painterResource(FallbackPosters.forFid(item.fid))
+    val fallback = painterResource(FallbackPosters.forFid(item.workId))
     val imageModel = remember(item.posterUrl) { TmdbNameParser.resolveImageUrl(item.posterUrl) }
     AsyncImage(
         model = imageModel,

@@ -36,11 +36,11 @@ sealed interface ResolvedSource {
 }
 
 object SourceResolver {
-    private val extra = Regex(
+    internal val extra = Regex(
         """预告|trailer|teaser|preview|花絮|幕后|特辑|making|featurette|extra|bonus|sample|样片|clip|删减|彩蛋|(?<![a-z0-9])pv(?![a-z0-9])""",
         RegexOption.IGNORE_CASE
     )
-    private val feature = Regex("正片|feature|完整版|主片", RegexOption.IGNORE_CASE)
+    internal val feature = Regex("正片|feature|完整版|主片", RegexOption.IGNORE_CASE)
 
     suspend fun findDirectory(
         drive: Drive,
@@ -116,6 +116,12 @@ object SourceResolver {
         if (!target.folder) return ResolvedSource.SingleFile(target)
 
         val (extras, versions) = children.filter(Entry::isCandidateVideo).partition { extra.containsMatchIn(it.name) }
+        return movieFolder(versions, extras, lastPlayedFileFid, children.any { it.folder })
+    }
+
+    fun movieFolder(
+        versions: List<Entry>, extras: List<Entry>, lastPlayedFileFid: String?, hasSubfolders: Boolean = false
+    ): ResolvedSource.MovieFolder {
         val features = versions.sortedByDescending { it.bytes }
         val explicit = features.filter { feature.containsMatchIn(it.name) }
         val previous = lastPlayedFileFid?.let { fid ->
@@ -128,7 +134,7 @@ object SourceResolver {
             recommended = if (missing) null else choice,
             lastFileMissing = missing,
             ambiguous = features.size > 1 && choice == null,
-            hasDeepSubfolders = children.any { it.folder }
+            hasDeepSubfolders = hasSubfolders
         )
     }
 

@@ -368,4 +368,29 @@ class EpisodeAndSourceTest {
             assertTrue(resolve(listOf(main, file("movie.主片.mkv", 10))).ambiguous)
         }
     }
+
+    class GroupedEpisodes {
+        @Test fun versionsShareOneSlotAndPlaybackAdvancesToTheSecondEpisode() {
+            val hd = file("E01.1080P.mkv", 100, "hd")
+            val uhd = file("E01.4K.mkv", 200, "uhd")
+            val next = file("E02.1080P.mkv", 120, "next")
+            val entries = listOf(next, uhd, hd, file("关注公众号.mp4", 1), folder("E03.mp4"))
+            val keys = mapOf("hd" to "ep:1", "uhd" to "ep:1", "next" to "ep:2")
+            val plan = EpisodeParser.parseGrouped(entries, keys, setOf("hd"))
+            assertEquals(2, plan.candidateCount)
+            assertEquals(listOf("第1集", "第2集"), plan.items.map { it.displayLabel })
+            assertEquals(listOf(uhd, hd), plan.items[0].versions)
+            assertEquals(listOf(hd, next), plan.items.map { it.entry })
+            assertSame(uhd, EpisodeParser.parseGrouped(entries, keys).items.first().entry)
+        }
+
+        @Test fun earliestNaturalNameOrdersTheGroupAndBlankKeysStayIndependent() {
+            val entries = files("E10.mp4", "E2.mp4", "E1.1080p.mp4", "Z.4K.mp4", "E9.mp4")
+            val plan = EpisodeParser.parseGrouped(entries, mapOf("f0" to "", "f1" to " ",
+                "f2" to "ep:1", "f3" to "ep:1"))
+            assertEquals(listOf("f3", "f1", "f4", "f0"), plan.items.map { it.entry.fid })
+            assertEquals(listOf(1, 2, 3, 4), plan.items.map { it.episode })
+            assertEquals(5, EpisodeParser.parse(entries).candidateCount)
+        }
+    }
 }

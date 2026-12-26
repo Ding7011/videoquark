@@ -3,11 +3,17 @@ package com.quarkmedia.player.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.util.UnstableApi
-import com.quarkmedia.player.data.SyncOutcome
+import com.quarkmedia.player.data.AccountStoreSyncStore
+import com.quarkmedia.player.data.LibrarySyncManager
+import com.quarkmedia.player.data.LibrarySyncStore
+import com.quarkmedia.player.data.ScanMode
+import com.quarkmedia.player.data.local.MediaSourceEntity
+import com.quarkmedia.player.data.local.ResolvedResume
 import com.quarkmedia.player.data.local.AccountPrefEntity
 import com.quarkmedia.player.data.local.LibraryItemEntity
 import com.quarkmedia.player.data.local.MediaType
 import com.quarkmedia.player.data.local.SessionScope
+import com.quarkmedia.player.data.local.SourceModeHint
 import com.quarkmedia.player.data.local.WatchProgressEntity
 import com.quarkmedia.player.data.tmdb.TmdbNameParser
 import com.quarkmedia.player.domain.CloudError
@@ -21,7 +27,7 @@ import kotlinx.coroutines.flow.*
 internal class LibraryPosition {
     var index = 0
     var offset = 0
-    var firstFid: String? = null
+    var firstWorkId: String? = null
 }
 
 internal data class LibraryUiState(
@@ -57,10 +63,10 @@ private class Shelf {
         latest = rows
         if (!away || displayed.isEmpty()) return applyLatest()
 
-        // Keep the current slots, even across a prune. Count against the displayed snapshot
-        // so that multiple page writes and TMDB updates cannot double-count an addition.
-        val remaining = rows.associateByTo(hashMapOf()) { it.fid }
-        displayed = displayed.map { remaining.remove(it.fid) ?: it }
+        // Preserve order for visible cards, but remove hidden and merged works immediately.
+        val remaining = rows.associateByTo(hashMapOf()) { it.workId }
+        displayed = displayed.mapNotNull { remaining.remove(it.workId) }
+        if (displayed.isEmpty()) return applyLatest()
         pending = remaining.size
     }
 
@@ -81,9 +87,10 @@ class LibraryViewModel(
     private val input = MutableStateFlow("")
     val keyword: StateFlow<String> = input.asStateFlow()
     private val refreshRequests = MutableSharedFlow<Boolean>(extraBufferCapacity = 1)
-    private val visibleFids = MutableStateFlow(emptyList<String>())
+    private val visibleWorkIds = MutableStateFlow(emptyList<String>())
     private val revision = MutableStateFlow(0L)
     private var retryNoMatch = false
+    private var resume: ResolvedResume? = null
     private var library = Shelf()
     private var results: Shelf? = null
     private val current get() = results ?: library
@@ -93,7 +100,9 @@ class LibraryViewModel(
         viewModelScope.launch {
             combine(sessionModel.sessionScope, sessionModel.drive, ::Pair).collectLatest { (scope, drive) ->
                 input.value = ""
-                visibleFids.value = emptyList()
+                resume = null
+                retryNoMatch = false
+                visibleWorkIds.value = emptyList()
                 library = Shelf()
                 results = null
                 state.value = LibraryUiState(position = library.position)
@@ -106,27 +115,37 @@ class LibraryViewModel(
     }
 
     fun onShown() {
-        // AppNav removes the library from composition while settings are open.
-        refreshRequests.tryEmit(false)
+        requestScan(ScanMode.QUICK)
     }
 
     fun refresh() {
         applyPending()
-        if (!state.value.loading && state.value.issue != Issue.SESSION) refreshRequests.tryEmit(true)
+        if (state.value.issue != Issue.SESSION) requestScan(ScanMode.ROUTINE)
+    }
+
+    private fun requestScan(mode: ScanMode) {
+        val scope = sessionModel.sessionScope.value ?: return
+        val drive = sessionModel.drive.value ?: return
+        if (scope.persistent) {
+            if (mode == ScanMode.ROUTINE) retryNoMatch = true
+            sessionModel.scanCoordinator.requestScan(scope, drive, mode)
+        } else if (mode == ScanMode.ROUTINE && !state.value.loading) {
+            refreshRequests.tryEmit(true)
+        }
     }
 
     fun changeKeyword(value: String) {
         val next = value.take(120)
         if (next.trim() != input.value.trim()) {
             results = if (next.isBlank()) null else Shelf()
-            visibleFids.value = emptyList()
+            visibleWorkIds.value = emptyList()
             publish()
         }
         input.value = next
     }
 
-    fun updateVisibleFids(fids: List<String>) {
-        visibleFids.value = fids.distinct()
+    fun updateVisibleWorkIds(ids: List<String>) {
+        visibleWorkIds.value = ids.distinct()
     }
 
     fun onScrollChanged(isScrolledAwayFromTop: Boolean) {
@@ -141,7 +160,7 @@ class LibraryViewModel(
         publish()
     }
 
-    private fun publish(progress: WatchProgressEntity? = state.value.progress) {
+    private fun publish() {
         val shelf = current
         state.value = state.value.copy(
             items = shelf.displayed,
@@ -149,9 +168,9 @@ class LibraryViewModel(
             hasCache = library.displayed.isNotEmpty() || shelf.displayed.isNotEmpty(),
             searching = results != null && shelf.latest == null,
             pendingNewCount = shelf.pending,
-            progress = progress,
-            recent = if (results == null && progress != null) {
-                library.latest?.firstOrNull { it.fid == progress.containerFid }
+            progress = resume?.record,
+            recent = if (results == null) resume?.let { resolved ->
+                library.latest?.firstOrNull { it.workId == resolved.work.workId }
             } else null,
             position = shelf.position
         )
@@ -172,7 +191,7 @@ class LibraryViewModel(
                 val target = results ?: return@collect
                 val rows = try {
                     if (scope.persistent) {
-                        store.searchLibrary(scope, mediaType, query).distinctBy { it.fid }
+                        store.searchActiveWorks(scope, mediaType, query).distinctBy { it.workId }
                     } else {
                         library.latest.orEmpty().filter {
                             it.title.contains(query, true) || it.rawName.contains(query, true)
@@ -195,141 +214,106 @@ class LibraryViewModel(
         }
     }
 
-    private fun AccountPrefEntity.directory() = if (mediaType == MediaType.TV) {
-        tvDirName to tvDirFid
-    } else {
-        movieDirName to movieDirFid
-    }
-
-    private suspend fun watchEnrichment(
-        scope: SessionScope, observedDir: StateFlow<String?>, syncVersion: StateFlow<Long>
-    ) {
-        var lastTokenRev = sessionModel.secretVault.tmdbTokenRevision.value
+    private suspend fun watchEnrichment(scope: SessionScope) {
+        val vault = sessionModel.secretVault
+        var lastTokenRev = vault.tmdbTokenRevision.value
         combine(
-            observedDir,
-            sessionModel.secretVault.tmdbTokenConfigured,
-            sessionModel.secretVault.tmdbTokenRevision,
-            visibleFids,
-            syncVersion
-        ) { fid, configured, tokenRev, visible, _ ->
-            if (configured && fid != null) Triple(fid, visible, tokenRev) else null
+            store.observeMediaSources(scope),
+            vault.tmdbTokenConfigured,
+            vault.tmdbTokenRevision,
+            visibleWorkIds,
+            sessionModel.scanCoordinator.state.map { it.running }.distinctUntilChanged()
+        ) { sources, configured, tokenRev, visible, scanning ->
+            if (!configured || scanning) null else Triple(sources, visible, tokenRev)
         }.collectLatest { request ->
             if (request == null) return@collectLatest
             delay(220)
-            if (!store.isCurrent(scope)) return@collectLatest
-            val (dirFid, visible, tokenRev) = request
-            val tokenChanged = tokenRev != lastTokenRev
+            val (sources, visible, tokenRev) = request
+            val force = retryNoMatch || tokenRev != lastTokenRev
             lastTokenRev = tokenRev
-            val force = retryNoMatch || tokenChanged
             retryNoMatch = false
-            try {
-                withContext(Dispatchers.IO) {
-                    sessionModel.syncManager.enrichLibrary(scope, mediaType, dirFid, visible,
-                        forceRetryNoMatch = force)
+            val anchors = library.latest.orEmpty().associate { it.workId to it.fid }
+            for (source in sources.filter { it.enabled && it.onlineMetadataEnabled && it.rootFid != null }) {
+                if (!store.isCurrent(scope)) break
+                try {
+                    withContext(Dispatchers.IO) {
+                        enrich(scope, source, visible.mapNotNull(anchors::get), force)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Artwork failures must not replace the scanner's status.
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Artwork is optional. Never replace the directory's loading or error state.
             }
         }
     }
 
-    private suspend fun watchSession(scope: SessionScope, drive: Drive) = coroutineScope {
-        var directory: Pair<String, String?>? = null
-        var syncJob: Job? = null
-        val observedDir = MutableStateFlow<String?>(null)
-        val syncVersion = MutableStateFlow(0L)
-        launch { watchSearch(scope) }
-        if (scope.persistent) {
-            launch { watchEnrichment(scope, observedDir, syncVersion) }
-            launch {
-                store.observeLatestUnfinished(scope, mediaType).catch { emit(null) }.collect { progress ->
-                    if (store.isCurrent(scope)) publish(progress)
-                }
-            }
-            launch {
-                observedDir.collectLatest { fid ->
-                    if (fid == null) return@collectLatest
-                    store.observeLibrary(scope, mediaType, fid)
-                        .distinctUntilChanged()
-                        .catch {
-                            if (store.isCurrent(scope) && fid == observedDir.value) {
-                                observedDir.value = null
-                                state.value = state.value.copy(readingCache = false, issue = state.value.issue ?: Issue.NETWORK)
-                            }
-                        }
-                        .collect { rows ->
-                            if (store.isCurrent(scope) && fid == observedDir.value) receiveLibrary(rows)
-                        }
-                }
-            }
-        }
+    // Reuse the existing throttling and retry policy, scoped to this source and its active works.
+    private suspend fun enrich(scope: SessionScope, source: MediaSourceEntity, anchors: List<String>, force: Boolean) {
+        val adapter = object : LibrarySyncStore by AccountStoreSyncStore(store) {
+            override suspend fun listLibrary(scope: SessionScope, mediaType: String, dirFid: String) =
+                store.listActiveWorks(scope, mediaType).filter {
+                    it.sourceKey == source.sourceKey && it.recognitionName.isNotBlank()
+                }.map { it.copy(rawName = it.recognitionName) }
 
-        refreshRequests.onStart { emit(false) }.collect { manual ->
-            val prefs = try {
-                if (scope.persistent) store.loadPreferences(scope) else AccountPrefEntity("")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                state.value = state.value.copy(syncing = false, issue = Issue.NETWORK)
-                return@collect
-            }
-            val next = prefs.directory()
-            if (!store.isCurrent(scope) || (!manual && directory == next)) return@collect
-            syncJob?.cancelAndJoin()
-            state.value = state.value.copy(syncing = true, issue = null)
-            if (directory != next) {
-                if (directory != null) changeKeyword("")
-                directory = next
-                library = Shelf()
-                visibleFids.value = emptyList()
-                retryNoMatch = false
-                observedDir.value = next.second
-                state.value = state.value.copy(folderName = next.first, readingCache = next.second != null)
-                publish()
-            } else if (observedDir.value == null) {
-                observedDir.value = next.second
-            }
-            syncJob = launch {
+            override suspend fun updateTmdbMetadata(scope: SessionScope, item: LibraryItemEntity) =
+                store.updateWorkMetadata(scope, item, source.configVersion)
+        }
+        LibrarySyncManager(adapter, sessionModel.tmdbClient).enrichLibrary(
+            scope, mediaType, requireNotNull(source.rootFid), anchors, forceRetryNoMatch = force)
+    }
+
+    private suspend fun watchSession(scope: SessionScope, drive: Drive) = coroutineScope {
+        launch { watchSearch(scope) }
+        if (!scope.persistent) {
+            val prefs = AccountPrefEntity("")
+            val name = if (mediaType == MediaType.TV) prefs.tvDirName else prefs.movieDirName
+            refreshRequests.onStart { emit(false) }.collect {
+                state.value = state.value.copy(syncing = true, issue = null, folderName = name)
                 val issue = try {
-                    if (scope.persistent) {
-                        val outcome = withContext(Dispatchers.IO) {
-                            sessionModel.syncManager.syncDirectory(scope, drive, mediaType)
-                        }
-                        ensureActive()
-                        if (!store.isCurrent(scope)) return@launch
-                        if (outcome is SyncOutcome.Success) {
-                            directory = next.first to outcome.dirFid
-                            observedDir.value = outcome.dirFid
-                        } else if (outcome.totalCount > 0 && observedDir.value == null) {
-                            // A first scan can fail after some pages were already saved.
-                            observedDir.value = outcome.dirFid
-                        }
-                        retryNoMatch = manual
-                        syncVersion.value++
-                        if (results != null) revision.value++
-                        when (outcome) {
-                            is SyncOutcome.MissingDirectory -> Issue.MISSING
-                            is SyncOutcome.Failed -> outcome.issue
-                            else -> null
-                        }
-                    } else {
-                        val rows = withContext(Dispatchers.IO) { guestPage(drive, next.first) }
-                        if (!store.isCurrent(scope)) return@launch
-                        receiveLibrary(rows)
-                        null
-                    }
+                    val rows = withContext(Dispatchers.IO) { guestPage(drive, name) }
+                    if (!store.isCurrent(scope)) return@collect
+                    receiveLibrary(rows)
+                    null
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     (e as? CloudError)?.issue ?: Issue.NETWORK
                 }
-                // A newly resolved directory may still be waiting for its first Room emission.
-                if (store.isCurrent(scope)) state.value = state.value.copy(
-                    syncing = false, issue = issue,
-                    readingCache = observedDir.value != null && library.latest == null
-                )
+                if (store.isCurrent(scope)) state.value = state.value.copy(syncing = false, issue = issue)
+            }
+            return@coroutineScope
+        }
+
+        state.value = state.value.copy(readingCache = true)
+        launch { watchEnrichment(scope) }
+        launch {
+            store.observeHomeResume(scope, mediaType).catch { emit(null) }.collect {
+                if (store.isCurrent(scope)) {
+                    resume = it
+                    publish()
+                }
+            }
+        }
+        launch {
+            store.observeActiveWorks(scope, mediaType).catch {
+                state.value = state.value.copy(readingCache = false, issue = Issue.NETWORK)
+            }.collect { rows ->
+                if (store.isCurrent(scope)) receiveLibrary(rows)
+            }
+        }
+        combine(sessionModel.scanCoordinator.state, store.observeMediaSources(scope)) { scan, sources ->
+            val relevant = sources.filter { it.enabled && (it.modeHint == mediaType || it.modeHint == SourceModeHint.AUTO) }
+            val missing = relevant.firstOrNull { it.rootFid == null }
+            val issue = when {
+                scan.lastIssue == Issue.MISSING && missing == null && relevant.isNotEmpty() -> null
+                scan.truncatedFolders > 0 && scan.lastIssue == null -> Issue.REPEAT
+                else -> scan.lastIssue
+            }
+            Triple(scan.running, issue, (missing ?: relevant.firstOrNull())?.displayName.orEmpty())
+        }.collect { (running, issue, name) ->
+            if (store.isCurrent(scope)) {
+                state.value = state.value.copy(syncing = running, issue = issue, folderName = name)
             }
         }
     }

@@ -5,7 +5,8 @@ class EpisodeItem(
     val season: Int?,
     val episode: Int?,
     val displayLabel: String,
-    val shortName: String
+    val shortName: String,
+    val versions: List<Entry> = listOf(entry)
 )
 
 class EpisodePlan(val items: List<EpisodeItem>, val fallbackToNaturalOrder: Boolean) {
@@ -19,7 +20,7 @@ object EpisodeParser {
     private const val TINY_PLACEHOLDER_BYTES = 5L * 1024 * 1024
     private const val AD_BUMPER_MAX_BYTES = 25L * 1024 * 1024
     private val checksum = Regex("""[\[(][a-f0-9]{8}[\])]""", RegexOption.IGNORE_CASE)
-    private val technical = Regex(
+    internal val technical = Regex(
         """(?<![a-z0-9])(?:480p|720p|1080p|2160p|[48]k|(?:8|10)bit|[hx]\.?26[45]|hevc|av1|avc|""" +
             """web[ ._-]?dl|webrip|blu[ ._-]?ray|hdr(?:10)?|sdr)(?![a-z0-9])""",
         RegexOption.IGNORE_CASE
@@ -102,9 +103,37 @@ object EpisodeParser {
     private val naturalOrder = Comparator(::naturalCompare)
         .thenBy { it.entry.name }.thenBy { it.entry.fid }
 
-    fun parse(entries: List<Entry>): EpisodePlan {
-        val candidates = filterPlayableSeriesCandidates(entries.filter(Entry::isCandidateVideo).map(::Candidate))
-        val ordered = candidates.sortedWith(naturalOrder)
+    private val resolution = Regex("""(?i)(?<![a-z0-9])([248]k|\d{3,4}p)(?![a-z0-9])""")
+
+    private fun resolutionRank(entry: Entry) = when (val tag = resolution.find(entry.name)?.value?.lowercase()) {
+        "8k" -> 4320
+        "4k" -> 2160
+        "2k" -> 1440
+        else -> tag?.dropLast(1)?.toIntOrNull() ?: 0
+    }
+
+    fun parseGrouped(
+        entries: List<Entry>, groupKeysByFid: Map<String, String>, preferredFileFids: Set<String> = emptySet()
+    ): EpisodePlan {
+        // Linked insertion order fixes a slot's position before choosing its playback version.
+        val slots = playable(entries).groupBy { candidate ->
+            val key = groupKeysByFid[candidate.entry.fid]
+            if (key.isNullOrBlank()) "file:${candidate.entry.fid}" else "group:$key"
+        }
+        val quality = compareBy<Candidate> { it.entry.fid in preferredFileFids }
+            .thenBy { it.entry.bytes }.thenBy { resolutionRank(it.entry) }
+        val versions = slots.values.associate { group -> group.maxWith(quality) to group.map { it.entry } }
+        return number(versions.keys.toList(), versions)
+    }
+
+    private fun playable(entries: List<Entry>) =
+        filterPlayableSeriesCandidates(entries.filter(Entry::isCandidateVideo).map(::Candidate)).sortedWith(naturalOrder)
+
+    internal fun orderedEntries(entries: List<Entry>) = playable(entries).map { it.entry }
+
+    fun parse(entries: List<Entry>): EpisodePlan = number(playable(entries))
+
+    private fun number(ordered: List<Candidate>, versions: Map<Candidate, List<Entry>> = emptyMap()): EpisodePlan {
         if (ordered.isEmpty()) return EpisodePlan(emptyList(), false)
         val nameCounts = ordered.groupingBy { it.shortName }.eachCount()
         val reserved = nameCounts.keys.toMutableSet()
@@ -121,7 +150,8 @@ object EpisodeParser {
                 suffixes[base] = suffix
             }
             val episode = index + 1
-            EpisodeItem(candidate.entry, null, episode, "第${episode}集", shortName)
+            EpisodeItem(candidate.entry, null, episode, "第${episode}集", shortName,
+                versions[candidate] ?: listOf(candidate.entry))
         }
         return EpisodePlan(items, false)
     }

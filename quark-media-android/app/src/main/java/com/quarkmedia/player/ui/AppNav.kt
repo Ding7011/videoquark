@@ -32,7 +32,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.media3.common.util.UnstableApi
 import com.quarkmedia.player.data.AccountScanCoordinator
 import com.quarkmedia.player.data.AccountStoreScanStore
-import com.quarkmedia.player.data.LibrarySyncManager
+import com.quarkmedia.player.data.ScannedFolderSnapshot
 import com.quarkmedia.player.data.QuarkDrive
 import com.quarkmedia.player.data.Responses
 import com.quarkmedia.player.data.driveClient
@@ -43,6 +43,7 @@ import com.quarkmedia.player.domain.AccountKey
 import com.quarkmedia.player.domain.CloudError
 import com.quarkmedia.player.domain.Issue
 import com.quarkmedia.player.domain.SessionAccess
+import com.quarkmedia.player.domain.WorkAggregator
 import com.quarkmedia.player.player.PlaybackCoordinator
 import com.quarkmedia.player.player.PlaybackSession
 import com.quarkmedia.player.ui.theme.*
@@ -85,10 +86,22 @@ sealed interface StartupState {
 class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
     val database = MediaDatabase.create(app)
     val accountStore = AccountStore(database)
-    val scanCoordinator = AccountScanCoordinator(AccountStoreScanStore(accountStore), viewModelScope)
+    val scanCoordinator = AccountScanCoordinator(AccountStoreScanStore(accountStore), viewModelScope,
+        onFolderComplete = ::aggregateFolder)
+
+    private suspend fun aggregateFolder(snapshot: ScannedFolderSnapshot) = withContext(Dispatchers.Default) {
+        val folder = snapshot.folder
+        val source = snapshot.source
+        val history = accountStore.folderHistory(snapshot.scope, folder) ?: return@withContext
+        val result = WorkAggregator.aggregate(folder, history.ancestorNames, snapshot.files, source,
+            history.works, history.links)
+        accountStore.commitFolderAggregation(snapshot.scope, source.sourceKey, source.configVersion,
+            folder.lastScanBatchId, folder.folderFid, result.works, result.workFiles)
+        Unit
+    }
+
     val secretVault by lazy { SecretVault(app) }
     val tmdbClient by lazy { TmdbClient(secretVault) }
-    val syncManager by lazy { LibrarySyncManager(accountStore, tmdbClient) }
     val playbackSession = PlaybackSession(app)
     // Retain the active detail through rotation, but never cache a closed player per film.
     internal val detailOwner = object : ViewModelStoreOwner {
@@ -108,6 +121,7 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
     private val tasks = viewModelScope
     private var loginJob: Job? = null
     private var coordinator: PlaybackCoordinator? = null
+    internal val hasOpenDetail get() = coordinator != null
     private var foreground = false
     private var leaving = false
 
@@ -290,6 +304,8 @@ sealed interface AppRoute {
         val dirFid: String
         val tmdbId: String?
         val posterUrl: String?
+        val workId: String
+        val resumeFid: String?
     }
 
     data class TvDetail(
@@ -300,7 +316,9 @@ sealed interface AppRoute {
         override val dirFid: String,
         override val tmdbId: String? = null,
         val seasonNumber: Int = 1,
-        override val posterUrl: String? = null
+        override val posterUrl: String? = null,
+        override val workId: String = "",
+        override val resumeFid: String? = null
     ) : Detail {
         override fun toString() = "TvDetail"
     }
@@ -312,14 +330,50 @@ sealed interface AppRoute {
         override val folder: Boolean,
         override val dirFid: String,
         override val tmdbId: String? = null,
-        override val posterUrl: String? = null
+        override val posterUrl: String? = null,
+        override val workId: String = "",
+        override val resumeFid: String? = null
     ) : Detail {
         override fun toString() = "MovieDetail"
     }
 }
 
-private data class Navigation(val tab: String = MediaType.TV, val secondary: AppRoute? = null) {
+private data class Navigation(
+    val tab: String = MediaType.TV, val secondary: AppRoute? = null, val restored: Boolean = false
+) {
     val current: AppRoute get() = secondary ?: if (tab == MediaType.MOVIE) AppRoute.MovieLibrary else AppRoute.TvLibrary
+}
+
+internal fun AppRoute.Detail.savedFields() = mapOf(
+    "fid" to fid, "dirFid" to dirFid, "title" to title, "rawName" to rawName,
+    "tmdbId" to tmdbId, "posterUrl" to posterUrl, "workId" to workId, "resumeFid" to resumeFid
+)
+
+internal fun restoredDetail(tab: String, folder: Boolean, season: Int, field: (String) -> String?): AppRoute.Detail? {
+    val fid = field("fid")?.takeIf { it.isNotBlank() } ?: return null
+    val dir = field("dirFid") ?: return null
+    val title = field("title") ?: return null
+    val raw = field("rawName") ?: return null
+    val workId = field("workId").orEmpty()
+    val resume = field("resumeFid")
+    return if (tab == MediaType.TV) {
+        AppRoute.TvDetail(fid, title, raw, folder, dir, field("tmdbId"), season, field("posterUrl"), workId, resume)
+    } else {
+        AppRoute.MovieDetail(fid, title, raw, folder, dir, field("tmdbId"), field("posterUrl"), workId, resume)
+    }
+}
+
+internal suspend fun AppRoute.Detail.resolveRoute(
+    findWork: suspend (String) -> LibraryItemEntity?,
+    byFiles: suspend (List<String>) -> List<LibraryItemEntity>,
+    byContainer: suspend (String) -> List<LibraryItemEntity>
+): AppRoute.Detail? {
+    val direct = workId.takeIf { it.isNotBlank() }?.let { findWork(it) }
+    if (direct != null) return direct.detail(resumeFid)
+    val anchors = listOfNotNull(resumeFid, fid.takeUnless { folder }).distinct()
+    val owners = if (anchors.isEmpty()) emptyList() else byFiles(anchors)
+    val matches = if (owners.isEmpty() && (folder || workId.isBlank())) byContainer(fid) else owners
+    return matches.distinctBy { it.workId }.singleOrNull()?.detail(resumeFid)
 }
 
 private val navigationSaver = Saver<Navigation, Bundle>(
@@ -330,13 +384,8 @@ private val navigationSaver = Saver<Navigation, Bundle>(
                 AppRoute.Settings -> putString("page", "settings")
                 is AppRoute.Detail -> {
                     putString("page", "detail")
-                    putString("fid", page.fid)
-                    putString("title", page.title)
-                    putString("rawName", page.rawName)
+                    page.savedFields().forEach { (key, value) -> putString(key, value) }
                     putBoolean("folder", page.folder)
-                    putString("dirFid", page.dirFid)
-                    putString("tmdbId", page.tmdbId)
-                    putString("posterUrl", page.posterUrl)
                     if (page is AppRoute.TvDetail) putInt("season", page.seasonNumber)
                 }
                 else -> Unit
@@ -347,23 +396,10 @@ private val navigationSaver = Saver<Navigation, Bundle>(
         val tab = saved.getString("tab")?.takeIf(MediaType::isValid) ?: MediaType.TV
         val page = when (saved.getString("page")) {
             "settings" -> AppRoute.Settings
-            "detail" -> with(saved) {
-                val fid = getString("fid")?.takeIf { it.isNotBlank() } ?: return@with null
-                val dir = getString("dirFid") ?: return@with null
-                val title = getString("title") ?: return@with null
-                val raw = getString("rawName") ?: return@with null
-                val folder = getBoolean("folder")
-                val tmdb = getString("tmdbId")
-                val poster = getString("posterUrl")
-                if (tab == MediaType.TV) {
-                    AppRoute.TvDetail(fid, title, raw, folder, dir, tmdb, getInt("season", 1), poster)
-                } else {
-                    AppRoute.MovieDetail(fid, title, raw, folder, dir, tmdb, poster)
-                }
-            }
+            "detail" -> restoredDetail(tab, saved.getBoolean("folder"), saved.getInt("season", 1), saved::getString)
             else -> null
         }
-        Navigation(tab, page)
+        Navigation(tab, page, restored = page is AppRoute.Detail)
     }
 )
 
@@ -409,9 +445,25 @@ fun AppNavHost(
                 SideEffect { nav = Navigation() }
                 LoginScreen(model)
             }
-            is AppRoute.Detail -> detail(model, route) {
-                model.detailOwner.viewModelStore.clear()
-                back()
+            is AppRoute.Detail -> {
+                val scope = model.sessionScope.value
+                if (nav.restored && scope?.persistent == true && !model.hasOpenDetail) {
+                    LaunchedEffect(route, scope) {
+                        val store = model.accountStore
+                        val page = try {
+                            route.resolveRoute({ store.getWork(scope, it) },
+                                { store.findWorksByFileFids(scope, it) }, { store.routeCandidates(scope, it) })
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (store.isCurrent(scope)) nav = Navigation(page?.mediaType ?: nav.tab, page)
+                    }
+                } else detail(model, route) {
+                    model.detailOwner.viewModelStore.clear()
+                    back()
+                }
             }
             AppRoute.Settings, AppRoute.TvLibrary, AppRoute.MovieLibrary -> {
                 BoxWithConstraints(Modifier.fillMaxSize()) {

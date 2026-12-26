@@ -1,0 +1,332 @@
+package com.quarkmedia.player
+
+import com.quarkmedia.player.data.local.*
+import com.quarkmedia.player.domain.*
+import com.quarkmedia.player.player.*
+import com.quarkmedia.player.ui.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.*
+import org.junit.Test
+
+class WorkAggregatorTest {
+    private val source = MediaSourceEntity("account", "source", "root", "收藏", "收藏")
+    private fun folder(name: String, fid: String = "folder") =
+        ScannedFolderEntity("account", "source", fid, "root", name, "收藏/$name",
+            lastScanBatchId = 8, scanStatus = FolderScanStatus.COMPLETE)
+
+    private fun files(vararg names: String, parent: String = "folder") = names.mapIndexed { index, name ->
+        MediaFileEntity("account", "f$index", "source", parent, name, 100L + index, 10, 8)
+    }
+
+    private fun aggregate(
+        name: String, files: List<MediaFileEntity>, old: FolderAggregation? = null,
+        mode: String = SourceModeHint.AUTO, ancestors: List<String> = listOf("收藏"), fid: String = "folder"
+    ) = WorkAggregator.aggregate(folder(name, fid), ancestors, files, source.copy(modeHint = mode),
+        old?.works.orEmpty(), old?.workFiles.orEmpty())
+
+    private fun FolderAggregation.links(title: String): List<WorkFileEntity> {
+        val id = works.single { it.title == title }.workId
+        return workFiles.filter { it.workId == id }
+    }
+
+    private fun FolderAggregation.joined(files: List<MediaFileEntity>, id: String = works.single().workId) =
+        workFiles.filter { it.workId == id }.map { link ->
+            WorkMediaFile(files.single { it.fileFid == link.fileFid }, link.role, link.sortOrder, link.episodeGroupKey)
+        }
+
+    @Test fun threeMoviesAreIndependentEvenWhenTheSourceIsMovieOnly() {
+        val movies = files("星际穿越.mkv", "流浪地球.mkv", "火星救援.mkv")
+        for (mode in listOf(SourceModeHint.AUTO, MediaType.MOVIE)) {
+            val result = aggregate("科幻", movies, mode = mode)
+            assertEquals(3, result.works.map { it.workId }.distinct().size)
+            for (file in movies) {
+                val title = file.rawName.substringBeforeLast('.')
+                val link = result.links(title).single()
+                assertEquals(file.fileFid, link.fileFid)
+                assertEquals(WorkFileRole.FEATURE, link.role)
+                val row = result.works.single { it.workId == link.workId }
+                assertEquals(MediaType.MOVIE, row.mediaType)
+                val page = linkedSource(row.mediaType, result.joined(movies, row.workId), emptySet(), null)
+                assertEquals(file.fileFid, (page.source as ResolvedSource.SingleFile).entry.fid)
+            }
+        }
+    }
+
+    @Test fun naturalOrderAndCountAreIndependentOfGapsAndInputOrder() {
+        val input = files("10.mp4", "02.mp4", "01.mp4")
+        val result = aggregate("某剧", input)
+        val work = result.works.single()
+        assertEquals(MediaType.TV, work.mediaType)
+        assertEquals("某剧", work.recognitionName)
+        assertEquals(3, work.actualEpisodeCount)
+        assertEquals(listOf("f2", "f1", "f0"), result.workFiles.map { it.fileFid })
+        assertEquals(listOf("ep:1", "ep:2", "ep:10"), result.workFiles.map { it.episodeGroupKey })
+        assertEquals(result.works, aggregate("某剧", input.reversed()).works)
+    }
+
+    @Test fun seasonOnlyDirectoriesUseNearestMeaningfulAncestorAndKeepTheirOwnFiles() {
+        val results = listOf("第1季", "Season 2", "S03", "第四期").mapIndexed { index, name ->
+            val fid = "season$index"
+            val videos = files("01.mp4", parent = fid).map { it.copy(fileFid = "video$index") }
+            val result = aggregate(name, videos, ancestors = listOf("收藏", "某剧", "合集"), fid = fid)
+            val work = result.works.single()
+            assertEquals("某剧 第${index + 1}季", work.title)
+            assertEquals(work.title, work.recognitionName)
+            assertEquals(index + 1, work.seasonNumber)
+            assertEquals(fid, work.primaryFolderFid)
+            val page = linkedSource(work.mediaType, result.joined(videos), emptySet(), null)
+            assertEquals("video$index", page.items.single().fid)
+            work.workId
+        }
+        assertEquals(4, results.toSet().size)
+    }
+
+    @Test fun singleEpisodeShowsWithDifferentNamesOrSeasonsStaySeparate() {
+        val result = aggregate("追番", files("甲剧.S01E01.mkv", "乙剧.S01E01.mkv", "甲剧.S02E01.mkv"))
+        assertEquals(setOf("甲剧 第1季", "乙剧 第1季", "甲剧 第2季"), result.works.map { it.title }.toSet())
+        assertTrue(result.works.all { it.mediaType == MediaType.TV && it.actualEpisodeCount == 1 })
+    }
+
+    @Test fun moviesWithOnlyQualityTagsUseDirectoryAndKeepTrailerOutOfRecommendations() {
+        val input = files("4K.mkv", "1080P.mkv", "预告.mp4")
+        val result = aggregate("沙丘2 (2024)", input)
+        assertEquals("沙丘2 (2024)", result.works.single().recognitionName)
+        assertEquals("2024", result.works.single().year)
+        assertEquals(2, result.workFiles.count { it.role == WorkFileRole.VERSION })
+        assertEquals("f2", result.workFiles.single { it.role == WorkFileRole.EXTRA }.fileFid)
+        val movie = linkedSource(MediaType.MOVIE, result.joined(input), emptySet(), "f0").source as ResolvedSource.MovieFolder
+        assertEquals("f0", movie.recommended?.fid)
+        assertEquals("f2", movie.extras.single().fid)
+        assertEquals(setOf("f0", "f1"), movie.features.map { it.fid }.toSet())
+    }
+
+    @Test fun parentAndChildDoNotCreateAnExtraFolderPoster() {
+        assertTrue(aggregate("收藏", emptyList()).works.isEmpty())
+        val parent = aggregate("收藏", files("甲电影.mkv"))
+        val child = aggregate("乙剧", files("01.mp4", parent = "child").map { it.copy(fileFid = "episode") }, fid = "child")
+        assertEquals("甲电影", parent.works.single().title)
+        assertEquals(MediaType.MOVIE, parent.works.single().mediaType)
+        assertEquals("乙剧", child.works.single().title)
+        assertEquals(MediaType.TV, child.works.single().mediaType)
+    }
+
+    @Test fun genericContainersNeverBecomeRecognitionNamesOrNumberedSeries() {
+        for (name in listOf("下载", "转存", "新建文件夹", "电影", "电视剧", "科幻", "合集", "来自共享")) {
+            val result = aggregate(name, files("01.mp4", "02.mp4"))
+            assertEquals(2, result.works.size)
+            assertTrue(result.works.all { it.recognitionName.isEmpty() && it.title.isNotEmpty() })
+            assertEquals(2, result.workFiles.map { it.workId }.distinct().size)
+        }
+    }
+
+    @Test fun extrasRequireUniqueEvidenceAndNeverJoinEpisodesOrAutoplay() {
+        val input = files("甲.mkv", "乙.mkv", "甲-预告.mp4", "花絮.mp4", "丙-预告.mp4")
+        val result = aggregate("收藏", input)
+        assertEquals("f2", result.links("甲").single { it.role == WorkFileRole.EXTRA }.fileFid)
+        assertEquals("f1", result.links("乙").single().fileFid)
+        for (fid in listOf("f3", "f4")) {
+            val orphan = result.workFiles.single { it.fileFid == fid }
+            assertEquals(WorkFileRole.EXTRA, orphan.role)
+            val page = linkedSource(MediaType.MOVIE, result.joined(input, orphan.workId), emptySet(), null)
+            assertNull((page.source as ResolvedSource.MovieFolder).recommended)
+            assertEquals(fid, page.items.single().fid)
+        }
+        val versions = aggregate("电影", files("甲.2024.4K.mkv", "甲.2024.x265.mkv", "甲.2022.mkv",
+            "甲.2022.预告.mp4", "甲-预告.mp4"))
+        assertEquals(2, versions.links("甲 (2024)").size)
+        assertEquals("f3", versions.links("甲 (2022)").single { it.role == WorkFileRole.EXTRA }.fileFid)
+        assertEquals(3, versions.works.size)
+    }
+
+    @Test fun twoVersionsAndAnExtraDoNotInflatePlaybackOrPrefetchQueue() {
+        val input = files("E01.1080P.mkv", "E01.4K.mkv", "E02.1080P.mkv", "花絮.mp4")
+        val result = aggregate("某剧", input)
+        assertEquals(2, result.works.single().actualEpisodeCount)
+        assertEquals(listOf("ep:1", "ep:1", "ep:2", ""), result.workFiles.map { it.episodeGroupKey })
+        val page = linkedSource(MediaType.TV, result.joined(input), setOf("f0"), "f0")
+        assertEquals(listOf("f0", "f2"), page.items.map { it.fid })
+        assertEquals("f3", page.seriesExtras.single().fid)
+        assertEquals(2, (page.source as ResolvedSource.Series).plan.items.first().versions.size)
+    }
+
+    @Test fun playerRequestsOnlyTheSelectedFileAndReusesTheNextEpisodePrefetch() = runTest {
+        val input = files("某剧.01.1080P.mkv", "某剧.01.4K.mkv", "某剧.02.mkv", "某剧-预告.mp4")
+        val result = aggregate("某剧", input)
+        val page = linkedSource(MediaType.TV, result.joined(input), setOf("f0"), "f0")
+        val requests = mutableListOf<String>()
+        val starts = mutableListOf<String>()
+        val drive = object : Drive {
+            override suspend fun streams(entry: Entry): List<Stream> {
+                requests.add(entry.fid)
+                return listOf(Stream("high", entry.fid))
+            }
+            override suspend fun list(folder: String, page: Int): Page = error("unexpected directory lookup")
+            override suspend fun begin(): LoginChallenge = error("unexpected login")
+            override suspend fun poll(code: LoginChallenge): Scan = error("unexpected login")
+            override suspend fun authorize(confirmed: Scan.Confirmed): AccountKey = error("unexpected login")
+            override fun close() = Unit
+        }
+        val engine = object : PlaybackEngine {
+            override val status = MutableStateFlow(PlaybackStatus(firstFrameMs = 1))
+            override fun currentPositionMs() = 0L
+            override fun durationMs() = 600_000L
+            override fun isPlayWhenReady() = true
+            override fun start(
+                stream: Stream, requestedAt: Long, positionMs: Long, autoPlay: Boolean,
+                operation: PlaybackOperationToken, refresher: MediaStreamRefresher,
+                onRecovered: (List<Stream>, Int) -> Unit
+            ) { starts.add(stream.uri) }
+            override fun background() = Unit
+            override fun foreground() = Unit
+            override fun stop() = Unit
+        }
+        val scope = SessionScope(AccountKey("account"), 1)
+        val progress = object : ProgressStorage {
+            override suspend fun load(scope: SessionScope, mediaType: String, containerFid: String, fileFid: String) = null
+            override suspend fun latestForContainer(scope: SessionScope, mediaType: String, containerFid: String) = null
+            override suspend fun save(
+                scope: SessionScope, mediaType: String, containerFid: String, fileFid: String,
+                positionMs: Long, durationMs: Long, completed: Boolean, preferredQuality: String?, nowMs: Long
+            ): Boolean {
+                assertNotEquals(result.works.single().workId, containerFid)
+                assertTrue(fileFid == "f0" || fileFid == "f2")
+                return true
+            }
+        }
+        val player = PlaybackCoordinator(backgroundScope, drive, engine, progress, MutableStateFlow(scope),
+            elapsedMs = { 0L })
+        player.open(MediaType.TV, result.works.single().fid, page.items, 0)
+        testScheduler.runCurrent()
+        assertEquals(listOf("f0"), requests)
+        player.onProgressTick(510_000, 600_000, playing = true, foreground = true, scrubbing = false)
+        testScheduler.runCurrent()
+        assertEquals(listOf("f0", "f2"), requests)
+        assertEquals(listOf("f0"), starts)
+        player.onEnded()
+        testScheduler.runCurrent()
+        assertEquals(listOf("f0", "f2"), starts)
+        assertEquals(starts, requests)
+        assertFalse(player.state.value.hasNextEpisode)
+    }
+
+    @Test fun classificationCorrectionAndSourceHintChangeDoNotRebuildTheWork() {
+        val input = files("甲.mkv")
+        val first = aggregate("收藏", input)
+        val correction = first.works.single().copy(mediaType = MediaType.TV,
+            classificationSource = ClassificationSource.TMDB, tmdbMatched = true, tmdbId = "1")
+        val auto = aggregate("收藏", input, FolderAggregation(listOf(correction), first.workFiles))
+        assertEquals(MediaType.TV, auto.works.single().mediaType)
+        val movie = aggregate("收藏", input, auto, MediaType.MOVIE)
+        assertEquals(MediaType.MOVIE, movie.works.single().mediaType)
+        assertEquals(correction.workId, movie.works.single().workId)
+    }
+
+    @Test fun refreshRenamePinAndMetadataCorrectionKeepIdentityButInvalidateStaleArtwork() {
+        val original = aggregate("某剧", files("01.mp4"))
+        val art = original.works.single().copy(tmdbId = "42", posterUrl = "poster", tmdbMatched = true,
+            classificationSource = ClassificationSource.TMDB, genreIds = "3", groupingLocked = true)
+        val input = files("01.mp4", "02.mp4")
+        val refreshed = aggregate("某剧", input, FolderAggregation(listOf(art), original.workFiles))
+        assertEquals(art.workId, refreshed.works.single().workId)
+        assertEquals("poster", refreshed.works.single().posterUrl)
+        assertEquals("3", refreshed.works.single().genreIds)
+        val pinned = refreshed.works.single().copy(userPinnedMediaType = MediaType.MOVIE)
+        val changed = aggregate("改名", input, FolderAggregation(listOf(pinned), refreshed.workFiles), MediaType.TV)
+        val current = changed.works.single()
+        assertEquals(art.workId, current.workId)
+        assertEquals(MediaType.MOVIE, current.mediaType)
+        assertEquals(ClassificationSource.MANUAL, current.classificationSource)
+        assertTrue(current.groupingLocked)
+        assertNull(current.posterUrl)
+        assertNull(current.tmdbId)
+        assertTrue(changed.workFiles.all { it.role == WorkFileRole.VERSION })
+    }
+
+    @Test fun firstScanLinksOnlyTheMatchingLegacyFolder() {
+        val old = aggregate("某剧", files("01.mp4")).works.single().copy(
+            workId = "v1:tv:root:folder", fid = "folder", folder = true, legacyFid = "folder")
+        val history = FolderAggregation(listOf(old), emptyList())
+        assertEquals(old.workId, aggregate("某剧", files("01.mp4"), history).works.single().workId)
+        val other = aggregate("某剧", files("01.mp4", parent = "other"), history, fid = "other")
+        assertNotEquals(old.workId, other.works.single().workId)
+    }
+
+    @Test fun splitGivesOnlyLargestOverlapTheIdAndLocksEvenIfSeedFileWentElsewhere() {
+        val before = aggregate("某剧", files("01.mp4", "02.mp4", "03.mp4"))
+        val pinned = before.works.single().copy(userPinnedMediaType = MediaType.TV, groupingLocked = true, posterUrl = "old")
+        val history = FolderAggregation(listOf(pinned), before.workFiles)
+        val input = files("甲.mkv", "乙.E01.mkv", "乙.E02.mkv")
+        val split = aggregate("收藏", input, history)
+        val fresh = split.works.single { it.title == "甲" }
+        assertNotEquals(pinned.workId, fresh.workId)
+        assertNull(fresh.userPinnedMediaType)
+        assertFalse(fresh.groupingLocked)
+        assertNull(fresh.posterUrl)
+        assertEquals(pinned.workId, split.works.single { it.title == "乙" }.workId)
+        assertEquals(split.works, aggregate("收藏", input.reversed(), history).works)
+    }
+
+    @Test fun mergeUsesPinnedThenSharedCountThenIdAndConflictingLocksStaySplit() {
+        val input = files("某剧.E01.mkv", "某剧.E02.mkv", "某剧.E03.mkv")
+        val before = aggregate("收藏", files("甲.mkv", "乙.E01.mkv", "乙.E02.mkv"))
+        val one = before.works.single { it.title == "甲" }
+        val two = before.works.single { it.title == "乙" }
+        fun merge(a: LibraryItemEntity, b: LibraryItemEntity, n: Int = 3) =
+            aggregate("收藏", input.take(n), FolderAggregation(listOf(b, a), before.workFiles))
+        assertEquals(two.workId, merge(one, two).works.single().workId)
+        assertEquals(minOf(one.workId, two.workId), merge(one, two, 2).works.single().workId)
+        val pinned = one.copy(userPinnedMediaType = MediaType.MOVIE)
+        assertEquals(one.workId, merge(pinned, two).works.single().workId)
+        val conflict = merge(pinned, two.copy(userPinnedMediaType = MediaType.TV))
+        assertEquals(setOf(one.workId, two.workId), conflict.works.map { it.workId }.toSet())
+        assertEquals(3, conflict.workFiles.distinctBy { it.fileFid }.size)
+        assertEquals(2, merge(one.copy(groupingLocked = true), two.copy(groupingLocked = true)).works.size)
+    }
+
+    @Test fun noOverlapOrForeignHistoryCannotInheritByName() {
+        val before = aggregate("某剧", files("01.mp4"))
+        val input = files("01.mp4").map { it.copy(fileFid = "unrelated") }
+        val next = aggregate("某剧", input, before)
+        assertNotEquals(before.works.single().workId, next.works.single().workId)
+        val foreign = FolderAggregation(before.works.map { it.copy(accountId = "foreign", workId = "foreign") },
+            before.workFiles.map { it.copy(accountId = "foreign", workId = "foreign") })
+        assertNotEquals("foreign", aggregate("某剧", files("01.mp4"), foreign).works.single().workId)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun partialFolderIsNeverAggregated() {
+        WorkAggregator.aggregate(folder("某剧").copy(scanStatus = FolderScanStatus.TRUNCATED),
+            emptyList(), files("01.mp4"), source)
+    }
+
+    @Test fun savedRoutesRoundTripBothKindsAndAcceptOldBundles() {
+        val routes = listOf(
+            AppRoute.TvDetail("fid", "剧", "raw", true, "root", "10", 2, "poster", "show", "episode"),
+            AppRoute.MovieDetail("file", "片", "raw", false, "root", "20", "poster", "film")
+        )
+        for (route in routes) {
+            val fields = route.savedFields()
+            val season = (route as? AppRoute.TvDetail)?.seasonNumber ?: 1
+            assertEquals(route, restoredDetail(route.mediaType, route.folder, season, fields::get))
+            assertEquals("", restoredDetail(route.mediaType, route.folder, season, (fields - "workId")::get)?.workId)
+            assertNull(restoredDetail(route.mediaType, route.folder, season, (fields - "fid")::get))
+        }
+    }
+
+    @Test fun restoredRouteUsesStableIdThenUniqueRealOwnerAndRejectsAmbiguity() = runTest {
+        val works = aggregate("收藏", files("甲.mkv", "乙.mkv")).works
+        val route = works.first().detail()
+        val winner = works.last().copy(mediaType = MediaType.TV)
+        assertEquals(winner.detail(), route.resolveRoute({ null }, {
+            assertEquals(listOf(route.fid), it)
+            listOf(winner)
+        }, { error("no folder fallback") }))
+        assertEquals(route, route.resolveRoute({ works.first() }, { error("no lookup") }, { error("no lookup") }))
+        assertNull(route.resolveRoute({ null }, { works }, { emptyList() }))
+        assertNull(route.resolveRoute({ null }, { emptyList() }, { emptyList() }))
+        val legacy = AppRoute.MovieDetail("folder", "旧", "旧", true, "root")
+        assertNull(legacy.resolveRoute({ null }, { emptyList() }, { works }))
+        assertEquals(winner.detail(), legacy.resolveRoute({ null }, { emptyList() }, { listOf(winner) }))
+    }
+}

@@ -300,8 +300,108 @@ private const val DIRECTORY_ITEMS = """
     ORDER BY updatedAt DESC, fid ASC
 """
 
+// UNION terminates even if a remote directory points back to itself.
+private const val ACTIVE_WORKS = """
+    WITH RECURSIVE hidden(fid) AS (
+        SELECT folderFid FROM excluded_folders WHERE accountId = :id
+        UNION SELECT f.folderFid FROM scanned_folders f JOIN hidden h ON f.parentFid = h.fid
+            WHERE f.accountId = :id
+    )
+    SELECT i.* FROM library_items i JOIN media_sources s
+        ON s.accountId = i.accountId AND s.sourceKey = i.sourceKey
+    WHERE i.accountId = :id AND s.enabled = 1
+    AND (i.legacyFid IS NOT NULL OR EXISTS (
+        SELECT 1 FROM work_files w WHERE w.accountId = i.accountId AND w.workId = i.workId
+    ))
+    AND NOT EXISTS (
+        SELECT 1 FROM hidden WHERE fid IN (s.rootFid, i.dirFid, i.primaryFolderFid,
+            CASE WHEN i.folder = 1 THEN COALESCE(i.legacyFid, i.fid) END)
+    )
+"""
+private const val ACTIVE_ORDER = " ORDER BY i.updatedAt DESC, i.workId ASC"
+private const val ACTIVE_SHELF = "$ACTIVE_WORKS AND i.mediaType = :mediaType"
+
 @Dao
 interface LibraryDao {
+    @Query("""
+        UPDATE library_items SET sourceKey = :key, legacyFid = fid,
+            primaryFolderFid = CASE WHEN folder = 1 THEN fid ELSE dirFid END
+        WHERE accountId = :id AND sourceKey = '' AND dirFid = :dir AND workId LIKE 'v1:%'
+    """)
+    suspend fun attachLegacy(id: String, dir: String, key: String)
+
+    @Query(ACTIVE_SHELF + ACTIVE_ORDER)
+    fun observeActiveWorks(id: String, mediaType: String): Flow<List<LibraryItemEntity>>
+
+    @Query(ACTIVE_SHELF + ACTIVE_ORDER)
+    suspend fun listActiveWorks(id: String, mediaType: String): List<LibraryItemEntity>
+
+    @Query(ACTIVE_SHELF + """
+        AND (i.title LIKE '%' || :keyword || '%' ESCAPE '\'
+          OR i.rawName LIKE '%' || :keyword || '%' ESCAPE '\'
+          OR i.recognitionName LIKE '%' || :keyword || '%' ESCAPE '\')
+    """ + ACTIVE_ORDER)
+    suspend fun searchActiveWorks(id: String, mediaType: String, keyword: String): List<LibraryItemEntity>
+
+    @Query("$ACTIVE_WORKS AND i.workId = :workId")
+    suspend fun getWork(id: String, workId: String): LibraryItemEntity?
+
+    @Query(ACTIVE_WORKS + """ AND i.workId IN (
+        SELECT workId FROM work_files WHERE accountId = :id AND fileFid IN (:fileFids)
+    )""")
+    suspend fun findWorksByFileFids(id: String, fileFids: List<String>): List<LibraryItemEntity>
+
+    @Query(ACTIVE_WORKS + """ AND (i.primaryFolderFid = :fid OR i.legacyFid = :fid OR i.fid = :fid)""")
+    suspend fun routeCandidates(id: String, fid: String): List<LibraryItemEntity>
+
+    @Query("""
+        SELECT * FROM library_items WHERE accountId = :id AND sourceKey = :key
+        AND workId LIKE 'v1:%' AND folder = 1 AND legacyFid = :folder
+        AND NOT EXISTS (SELECT 1 FROM work_files w WHERE w.accountId = :id AND w.workId = library_items.workId)
+    """)
+    suspend fun legacyFolders(id: String, key: String, folder: String): List<LibraryItemEntity>
+
+    // Only a reappearing real file can reclaim a detached work. Never match on title or episode number.
+    @Query("""
+        SELECT i.* FROM media_files m JOIN library_items i ON i.accountId = m.accountId AND i.fid = m.fileFid
+        WHERE m.accountId = :id AND m.sourceKey = :key AND m.parentFolderFid = :folder AND i.folder = 0
+          AND NOT EXISTS (SELECT 1 FROM work_files w WHERE w.accountId = i.accountId AND w.workId = i.workId)
+        ORDER BY i.workId
+    """)
+    suspend fun detachedWorks(id: String, key: String, folder: String): List<LibraryItemEntity>
+
+    @Query("""
+        UPDATE library_items SET legacyFid = NULL, tmdbStatus = 'PENDING'
+        WHERE accountId = :id AND workId IN (:workIds)
+          AND NOT EXISTS (SELECT 1 FROM work_files w WHERE w.accountId = :id AND w.workId = library_items.workId)
+    """)
+    suspend fun markDetached(id: String, workIds: List<String>)
+
+    @Query("""
+        DELETE FROM library_items WHERE accountId = :id AND sourceKey = :key AND workId LIKE 'v1:%'
+          AND folder = 1 AND legacyFid = :parent AND userPinnedMediaType IS NULL AND groupingLocked = 0
+          AND EXISTS (SELECT 1 FROM scanned_folders WHERE accountId = :id AND sourceKey = :key
+            AND folderFid = :parent AND scanStatus = 'COMPLETE')
+          AND NOT EXISTS (SELECT 1 FROM media_files WHERE accountId = :id AND sourceKey = :key
+            AND parentFolderFid = :parent)
+          AND NOT EXISTS (SELECT 1 FROM work_files WHERE accountId = :id AND workId = library_items.workId)
+    """)
+    suspend fun deleteEmptyLegacyContainer(id: String, key: String, parent: String)
+
+    @Query("""
+        DELETE FROM library_items WHERE accountId = :id AND workId IN (:workIds)
+        AND NOT EXISTS (SELECT 1 FROM work_files w WHERE w.accountId = :id AND w.workId = library_items.workId)
+    """)
+    suspend fun deleteReplaced(id: String, workIds: List<String>)
+
+    @Query("""
+        UPDATE library_items SET actualEpisodeCount = (
+            SELECT COUNT(DISTINCT CASE WHEN episodeGroupKey = '' THEN 'file:' || fileFid ELSE episodeGroupKey END)
+            FROM work_files WHERE accountId = :id AND workId = library_items.workId AND role = 'EPISODE'
+        ) WHERE accountId = :id AND mediaType = 'tv' AND workId IN (:workIds)
+    """)
+    suspend fun recountEpisodes(id: String, workIds: List<String>)
+
     @Query(DIRECTORY_ITEMS)
     fun observeItems(accountId: String, mediaType: String, dirFid: String): Flow<List<LibraryItemEntity>>
 
@@ -366,6 +466,11 @@ private const val SOURCES = """
 
 @Dao
 interface MediaSourceDao {
+    @Query("""
+        SELECT * FROM scanned_folders WHERE accountId = :id AND sourceKey = :key AND folderFid = :fid
+    """)
+    suspend fun folder(id: String, key: String, fid: String): ScannedFolderEntity?
+
     @Query(SOURCES)
     suspend fun list(accountId: String): List<MediaSourceEntity>
 
@@ -510,6 +615,40 @@ private const val WATCHED_LINKS = "FROM work_files WHERE accountId = :accountId 
 
 @Dao
 interface WorkFileDao {
+    @Upsert
+    suspend fun upsertLinks(links: List<WorkFileEntity>)
+
+    @Query("""
+        SELECT m.*, w.role, w.sortOrder, w.episodeGroupKey FROM work_files w
+        JOIN media_files m ON m.accountId = w.accountId AND m.fileFid = w.fileFid
+        WHERE w.accountId = :id AND w.workId = :workId ORDER BY w.sortOrder, w.fileFid
+    """)
+    suspend fun listWorkFiles(id: String, workId: String): List<WorkMediaFile>
+
+    @Query("""
+        SELECT w.* FROM work_files w JOIN media_files m
+            ON m.accountId = w.accountId AND m.fileFid = w.fileFid
+        WHERE m.accountId = :id AND m.sourceKey = :key AND m.parentFolderFid = :folder
+    """)
+    suspend fun folderLinks(id: String, key: String, folder: String): List<WorkFileEntity>
+
+    @Query("""
+        SELECT fileFid FROM media_files WHERE accountId = :id AND sourceKey = :key AND parentFolderFid = :folder
+            AND lastSeenBatchId = :batch
+    """)
+    suspend fun seenFiles(id: String, key: String, folder: String, batch: Long): List<String>
+
+    @Query("SELECT DISTINCT workId FROM work_files WHERE accountId = :id AND fileFid IN (:fids)")
+    suspend fun owners(id: String, fids: List<String>): List<String>
+
+    @Query("""
+        SELECT DISTINCT w.workId FROM work_files w JOIN media_files m
+            ON m.accountId = w.accountId AND m.fileFid = w.fileFid
+        WHERE w.accountId = :id AND w.workId IN (:workIds)
+          AND (m.sourceKey != :key OR m.parentFolderFid != :folder)
+    """)
+    suspend fun linkedElsewhere(id: String, key: String, folder: String, workIds: List<String>): List<String>
+
     @Upsert
     suspend fun upsert(link: WorkFileEntity)
 

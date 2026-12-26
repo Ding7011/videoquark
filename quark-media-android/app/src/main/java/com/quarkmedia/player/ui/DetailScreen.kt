@@ -62,12 +62,14 @@ fun DetailScreen(
     val mediaType = route.mediaType
     val model = viewModel<DetailViewModel>(
         viewModelStoreOwner = sessionModel.detailOwner,
-        key = "detail_${sessionGen}_${mediaType}_${route.fid}"
+        key = "detail_${sessionGen}_${mediaType}_${route.workId.ifBlank { route.fid }}"
     ) { DetailViewModel(sessionModel, route) }
 
     val fullscreen by model.fullscreen.collectAsStateWithLifecycle()
-    val playback by model.playback.collectAsStateWithLifecycle()
+    val current by model.playback.collectAsStateWithLifecycle()
     val page by model.source.collectAsStateWithLifecycle()
+    val playingExtra = page.source is ResolvedSource.Series && !current.allowAutoNext && current.items.isNotEmpty()
+    val playback = if (playingExtra) current.copy(currentIndex = -1) else current
     val info by model.metadata.collectAsStateWithLifecycle()
     val warning by model.progressWarning.collectAsStateWithLifecycle()
     val back = { model.leave(goBack) }
@@ -75,6 +77,7 @@ fun DetailScreen(
 
     val episode = (page.source as? ResolvedSource.Series)?.plan?.items?.getOrNull(playback.currentIndex)
     val heading = when {
+        playingExtra -> "预告与花絮"
         episode == null -> if (route is AppRoute.TvDetail) "剧集详情" else "电影详情"
         episode.episode != null && episode.displayLabel == "第${episode.episode}集" -> "第 ${episode.episode} 集"
         else -> episode.displayLabel
@@ -89,7 +92,7 @@ fun DetailScreen(
         when (val source = page.source) {
             is ResolvedSource.Series -> true
             is ResolvedSource.MovieFolder ->
-                (source.features.size + source.extras.size) > 1 || source.ambiguous || source.lastFileMissing
+                source.extras.isNotEmpty() || source.features.size > 1 || source.ambiguous || source.lastFileMissing
             is ResolvedSource.SingleFile -> false
             null -> route is AppRoute.TvDetail && route.folder
         }
@@ -160,7 +163,13 @@ fun DetailScreen(
                         maxWidth = topBarMaxWidth,
                         back = back,
                         next = model::selectNextEpisode
-                    )
+                    ) {
+                        val versions = episode?.versions.orEmpty()
+                        if (versions.size > 1 || page.seriesExtras.isNotEmpty()) {
+                            SeriesFilesMenu(versions, page.seriesExtras, current.items.getOrNull(current.currentIndex),
+                                model::selectVersion, model::selectExtra)
+                        }
+                    }
                 }
                 val rowLimit = if (fullscreen) Modifier else Modifier.widthIn(max = topBarMaxWidth)
                 Row(Modifier.weight(1f).then(rowLimit).fillMaxWidth()) {
@@ -180,7 +189,7 @@ fun DetailScreen(
                         VideoPlayerPanel(
                             title = if (episode == null) title else "$title · $heading",
                             playbackSession = sessionModel.playbackSession,
-                            coordinatorState = panelState,
+                            coordinatorState = if (playingExtra) current else panelState,
                             sourceError = page.issue,
                             fullscreen = fullscreen,
                             onFullscreenChange = model::setFullscreen,
@@ -198,7 +207,7 @@ fun DetailScreen(
                             pickerItems = pickerItems,
                             pickerCurrentIndex = playback.currentIndex,
                             pickerCompactGrid = pickerCompactGrid,
-                            onSelectPickerItem = if (pickerItems.size > 1) model::selectItem else null
+                            onSelectPickerItem = if (pickerItems.size > 1 || playingExtra) model::selectItem else null
                         )
                         if (!fullscreen) {
                             when {
@@ -270,7 +279,42 @@ fun DetailScreen(
 }
 
 @Composable
-private fun DetailTopBar(title: String, hasNext: Boolean, maxWidth: Dp, back: () -> Unit, next: () -> Unit) {
+private fun SeriesFilesMenu(
+    versions: List<Entry>, extras: List<Entry>, current: Entry?,
+    chooseVersion: (String) -> Unit, chooseExtra: (Entry) -> Unit
+) {
+    var expanded by remember(current) { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { expanded = true }) {
+            Text(if (versions.size > 1) "文件版本" else "花絮")
+        }
+        DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+            if (versions.size > 1) {
+                versions.forEach { entry ->
+                    DropdownMenuItem(
+                        text = { Text(entry.name, maxLines = 3, overflow = TextOverflow.Ellipsis) },
+                        enabled = entry.fid != current?.fid,
+                        onClick = { expanded = false; chooseVersion(entry.fid) }
+                    )
+                }
+                if (extras.isNotEmpty()) HorizontalDivider()
+            }
+            extras.forEach { entry ->
+                DropdownMenuItem(
+                    text = { Text("花絮 · ${entry.name}", maxLines = 3, overflow = TextOverflow.Ellipsis) },
+                    enabled = entry.fid != current?.fid,
+                    onClick = { expanded = false; chooseExtra(entry) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailTopBar(
+    title: String, hasNext: Boolean, maxWidth: Dp, back: () -> Unit, next: () -> Unit,
+    files: @Composable () -> Unit
+) {
     val palette = QuarkTheme.palette
     val touch = Modifier.size(QuarkSpacing.MinTouchTarget)
     Row(
@@ -281,6 +325,7 @@ private fun DetailTopBar(title: String, hasNext: Boolean, maxWidth: Dp, back: ()
         Text(title, Modifier.weight(1f).semantics { heading() }, color = palette.ink,
             style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
+        files()
         if (hasNext) {
             IconButton(onClick = next, modifier = touch) { Icon(QuarkIcons.Next, "下一集", tint = palette.ink) }
         } else Spacer(touch)

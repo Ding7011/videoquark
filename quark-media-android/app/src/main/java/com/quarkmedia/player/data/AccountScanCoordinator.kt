@@ -66,7 +66,7 @@ interface ScanStore {
 
 class AccountStoreScanStore(private val store: AccountStore) : ScanStore {
     override fun isCurrent(scope: SessionScope) = store.isCurrent(scope)
-    override suspend fun listMediaSources(scope: SessionScope) = store.listMediaSources(scope)
+    override suspend fun listMediaSources(scope: SessionScope) = store.scanSources(scope)
     override suspend fun resolvePendingSource(
         scope: SessionScope, sourceKey: String, rootFid: String, expectedConfigVersion: Long
     ) = store.resolvePendingSource(scope, sourceKey, rootFid, expectedConfigVersion)
@@ -388,7 +388,7 @@ class AccountScanCoordinator(
                 }
                 for (folder in children) {
                     val old = known[folder.folderFid]
-                    if (old == null || old.remoteUpdatedAt != folder.remoteUpdatedAt ||
+                    if (old == null || old.remoteUpdatedAt != folder.remoteUpdatedAt || old.folderName != folder.folderName ||
                         old.scanStatus == FolderScanStatus.FAILED || old.scanStatus == FolderScanStatus.CANCELLED ||
                         old.scanStatus == FolderScanStatus.TRUNCATED || old.scanStatus == FolderScanStatus.PENDING
                     ) targets[folder.folderFid] = folder
@@ -407,12 +407,24 @@ class AccountScanCoordinator(
                         write(folder, FolderScanStatus.SKIPPED)
                     }
                 }
+                val seasons = mutableListOf<ScannedFolderEntity>()
                 scanLevel(targets.values.toList()) { nested ->
-                    // Keep a frontier for later routine rotations without expanding a quick scan recursively.
+                    // A new show may contain only season folders. Read those leaves on the first visit.
                     for (folder in nested) {
-                        if (folder.folderFid !in known && folder.folderFid !in targets && visited.add(folder.folderFid)) {
+                        if (folder.folderFid in targets || folder.folderFid in visited) continue
+                        val old = known[folder.folderFid]
+                        if (WorkAggregator.isSeasonDirectory(folder.folderName) &&
+                            (old == null || old.pathText != folder.pathText || old.remoteUpdatedAt != folder.remoteUpdatedAt)
+                        ) {
+                            seasons.add(folder)
+                        } else if (old == null && visited.add(folder.folderFid)) {
                             write(folder, FolderScanStatus.SKIPPED)
                         }
+                    }
+                }
+                scanLevel(seasons) { nested ->
+                    for (child in nested) {
+                        if (child.folderFid !in known && visited.add(child.folderFid)) write(child, FolderScanStatus.SKIPPED)
                     }
                 }
             }
