@@ -55,6 +55,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 private const val SMALL_VIDEO_THRESHOLD_BYTES = 30L * 1024L * 1024L
+private const val AGGREGATOR_REVISION = 2
 
 @UnstableApi
 class AppActivity : ComponentActivity() {
@@ -197,11 +198,36 @@ class AppSessionViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun activate(client: QuarkDrive, access: SessionAccess) {
         scanCoordinator.cancelForSession()
-        accountStore.activate(access.account)
+        val scope = accountStore.activate(access.account)
         activeDrive.value = client
         guest.value = !access.persistent
         login.value = LoginState.Generating
         startup.value = StartupState.Authenticated
+        maybeReaggregateCachedFolders(scope)
+    }
+
+    private fun maybeReaggregateCachedFolders(scope: SessionScope) {
+        val id = scope.accountId ?: return
+        val prefs = getApplication<Application>().getSharedPreferences("kino_runtime", android.content.Context.MODE_PRIVATE)
+        val key = "aggregator_rev_$id"
+        if (prefs.getInt(key, 1) >= AGGREGATOR_REVISION) return
+        tasks.launch(Dispatchers.IO) {
+            try {
+                val snapshots = accountStore.listCompleteFolderSnapshots(scope)
+                for (snapshot in snapshots) {
+                    if (!accountStore.isCurrent(scope)) return@launch
+                    aggregateFolder(snapshot)
+                }
+                if (accountStore.isCurrent(scope)) {
+                    prefs.edit().putInt(key, AGGREGATOR_REVISION).apply()
+                    requestMetadataEnrich()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Retry on next activation if local re-aggregation was interrupted.
+            }
+        }
     }
 
     private fun requestLogin() {

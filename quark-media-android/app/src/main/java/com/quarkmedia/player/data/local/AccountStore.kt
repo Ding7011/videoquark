@@ -3,6 +3,7 @@ package com.quarkmedia.player.data.local
 import androidx.room.Embedded
 import androidx.room.withTransaction
 import com.quarkmedia.player.data.ScanMode
+import com.quarkmedia.player.data.ScannedFolderSnapshot
 import com.quarkmedia.player.data.tmdb.TmdbCatalog
 import com.quarkmedia.player.data.tmdb.TmdbMatch
 import com.quarkmedia.player.domain.AccountKey
@@ -422,6 +423,20 @@ class AccountStore(private val db: MediaDatabase) {
 
     suspend fun listAllScannedFolders(scope: SessionScope): List<ScannedFolderEntity> =
         read(scope) { db.mediaSourceDao().listScannedFolders(it) }.orEmpty()
+
+    suspend fun listCompleteFolderSnapshots(scope: SessionScope): List<ScannedFolderSnapshot> =
+        read(scope) { id ->
+            val sources = db.mediaSourceDao().list(id).filter { it.enabled }.associateBy { it.sourceKey }
+            if (sources.isEmpty()) return@read emptyList()
+            val folders = db.mediaSourceDao().listScannedFolders(id)
+                .filter { it.scanStatus == FolderScanStatus.COMPLETE && it.sourceKey in sources }
+            val filesDao = db.workFileDao()
+            folders.mapNotNull { folder ->
+                val source = sources[folder.sourceKey] ?: return@mapNotNull null
+                val files = filesDao.filesForBatch(id, folder.sourceKey, folder.folderFid, folder.lastScanBatchId)
+                if (files.isEmpty()) null else ScannedFolderSnapshot(scope, source, folder, files)
+            }
+        }.orEmpty()
 
     suspend fun resolvePendingSource(
         scope: SessionScope, sourceKey: String, rootFid: String, expectedConfigVersion: Long? = null

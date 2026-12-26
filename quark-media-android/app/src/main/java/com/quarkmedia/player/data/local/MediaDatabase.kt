@@ -668,6 +668,12 @@ interface WorkFileDao {
     """)
     suspend fun seenFiles(id: String, key: String, folder: String, batch: Long): List<String>
 
+    @Query("""
+        SELECT * FROM media_files WHERE accountId = :id AND sourceKey = :key AND parentFolderFid = :folder
+            AND lastSeenBatchId = :batch
+    """)
+    suspend fun filesForBatch(id: String, key: String, folder: String, batch: Long): List<MediaFileEntity>
+
     @Query("SELECT DISTINCT workId FROM work_files WHERE accountId = :id AND fileFid IN (:fids)")
     suspend fun owners(id: String, fids: List<String>): List<String>
 

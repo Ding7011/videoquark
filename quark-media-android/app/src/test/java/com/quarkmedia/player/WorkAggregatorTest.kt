@@ -329,4 +329,65 @@ class WorkAggregatorTest {
         assertNull(legacy.resolveRoute({ null }, { emptyList() }, { works }))
         assertEquals(winner.detail(), legacy.resolveRoute({ null }, { emptyList() }, { listOf(winner) }))
     }
+
+    @Test fun fansubBracketedDashLeadingAndUnknownTagSeriesAggregateIntoSingleWork() {
+        // Real-world BDRip fansub naming: [DBD-Raws][假面骑士555][01][1080P][BDRip][HEVC-10bit][FLAC].mkv
+        val kamenFiles = files(
+            "[DBD-Raws][假面骑士555][01][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "[DBD-Raws][假面骑士555][02][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "[DBD-Raws][假面骑士555][04][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "[DBD-Raws][假面骑士555][NCOP][1080P][BDRip][HEVC-10bit][FLAC].mkv"
+        )
+        val kamen = aggregate("假面骑士555", kamenFiles, mode = MediaType.TV)
+        val show = kamen.works.single()
+        assertEquals(MediaType.TV, show.mediaType)
+        assertEquals("假面骑士555", show.title)
+        assertEquals(3, show.actualEpisodeCount)
+        assertEquals(listOf("ep:1", "ep:2", "ep:4"), kamen.workFiles.filter { it.role == WorkFileRole.EPISODE }.map { it.episodeGroupKey })
+        assertEquals(1, kamen.workFiles.count { it.role == WorkFileRole.EXTRA })
+
+        // Dash-separated anime fansub naming
+        val ani = aggregate(
+            "追番",
+            files(
+                "[ANi] 冰之城墙 - 01 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4",
+                "[ANi] 冰之城墙 - 02 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4"
+            )
+        )
+        assertEquals(1, ani.works.size)
+        assertEquals("冰之城墙", ani.works.single().title)
+        assertEquals(2, ani.works.single().actualEpisodeCount)
+
+        // Unknown release group + unknown trailing codec tag + space inside title number ("假面骑士 555")
+        val unknown = aggregate(
+            "特摄",
+            files(
+                "FooGroup 假面骑士 555 01 CustomCodec.mkv",
+                "FooGroup 假面骑士 555 02 CustomCodec.mkv",
+                "FooGroup 假面骑士 555 03 CustomCodec.mkv"
+            )
+        )
+        assertEquals(1, unknown.works.size)
+        assertEquals(3, unknown.works.single().actualEpisodeCount)
+        assertEquals(listOf("ep:1", "ep:2", "ep:3"), unknown.workFiles.map { it.episodeGroupKey })
+
+        // Leading episode numbers with episode subtitles inside a dedicated show folder
+        val leading = aggregate("光阴之外", files("01 初入世.mp4", "02 炼气.mp4", "03 筑基.mp4"))
+        assertEquals(1, leading.works.size)
+        assertEquals("光阴之外", leading.works.single().title)
+        assertEquals(3, leading.works.single().actualEpisodeCount)
+
+        // Episodes with optional year / season1 tag on only one file stay together
+        val mixedYear = aggregate("某剧", files("某剧.2003.S01E01.mkv", "某剧.E02.mkv"))
+        assertEquals(1, mixedYear.works.size)
+        assertEquals(2, mixedYear.works.single().actualEpisodeCount)
+        assertEquals("2003", mixedYear.works.single().year)
+        assertEquals(1, mixedYear.works.single().seasonNumber)
+
+        // Movie sequels in a generic movie folder stay separate; bracket-enclosed movie title stays movie
+        val sequels = aggregate("电影", files("流浪地球 1.mkv", "流浪地球 2.mkv", "[超时空辉夜姬！].mkv"))
+        assertEquals(3, sequels.works.size)
+        assertTrue(sequels.works.all { it.mediaType == MediaType.MOVIE })
+        assertTrue(sequels.works.any { it.title == "超时空辉夜姬!" })
+    }
 }

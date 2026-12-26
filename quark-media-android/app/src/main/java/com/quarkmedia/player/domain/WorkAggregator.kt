@@ -11,18 +11,38 @@ object WorkAggregator {
     private val container = Regex(
         """(?i)下载|转存|新建文件夹(?:\s*\(\d+\))?|电影|电视剧|剧集|科幻|合集|来自共享|收藏|追番|""" +
             """视频|影视|资源|网盘|我的资源|来自分享|番剧|动漫|动画|综艺|纪录片|动作|喜剧|爱情|恐怖|悬疑|""" +
-            """movies?|tv|series|downloads?|videos?"""
+            """特摄|国漫|日漫|美剧|韩剧|日剧|港剧|台剧|movies?|tv|series|downloads?|videos?"""
     )
     private val season = Regex(
         """(?i)第\s*([零一二三四五六七八九十两\d]+)\s*[季期]|(?<![a-z0-9])s(?:eason)?[ ._-]*(\d{1,3})(?!\d)"""
     )
-    private val episode = Regex("""(?i)(?<![a-z])ep?[ ._-]*(\d{1,5})(?!\d)|第\s*(\d+)\s*[集话話]""")
+    private val episode = Regex(
+        """(?i)(?<![a-z])(?:episode|ep?)[ ._-]*(\d{1,5})(?!\d)|(?:第\s*)?(\d{1,4})\s*[集话話]"""
+    )
+    private val bracketEpisode = Regex(
+        """(?i)[\[\(【（]\s*(?:ep?\s*)?(\d{1,4})(?:v\d)?(?:\s*(?:end|fin|完|完结))?\s*[\]\)】）]"""
+    )
+    private val dashEpisode = Regex(
+        """(?i)\s+[-–—]\s+(\d{1,4})(?:v\d)?(?=$|[\s\[\(【（._-])"""
+    )
+    private val releaseGroupBracket = Regex(
+        """(?i)[\[\(【（]\s*(?:(?:ani|lolihouse|sweetsub|kamigami|subsplease|erai-raws|vcb-studio|dbd-raws|kisssub|dmhy|""" +
+            """nc-raws|nekomoe[^\]\)】）]*|sakurato[^\]\)】）]*)|""" +
+            """[^\]\)】）]{1,48}?(?:raws?|subs?|studio|rips?|team|group|字幕组|压制组|汉化组|搬运组?|发布组|""" +
+            """桜都|幻樱|漫猫|星空|诸神|千夏|澄空|华盟|极影|动漫国|喵萌)[^\]\)】）]*)\s*[\]\)】）]"""
+    )
     private val year = Regex("""(?<![a-zA-Z0-9])(?:19|20)\d{2}(?![a-zA-Z0-9])""")
     private val number = Regex("""\d{1,3}""")
     private val numberedTitle = Regex("""^(.+?)\s+(0\d{1,2}|\d{1,3})$""")
+    private val leadingNumberTitle = Regex("""^(\d{1,3})\s+(.+)$""")
     private val technical = Regex(
-        """(?i)(?<![a-z0-9])(?:2k|1440p|remux|bdrip|aac|atmos|truehd|dovi|dv|[a-f0-9]{8})(?![a-z0-9])|""" +
-            """国语|粤语|中字|双语字幕|高清|超清|蓝光|未删减版?"""
+        """(?i)(?<![a-z0-9])(?:2k|1440p|remux|bdremux|bdrip|bdmv|dvdrip|tvrip|hdtv|hdrip|""" +
+            """flac(?:x\d)?|dts(?:-?hd)?(?:\s*ma)?|e-?ac-?3|ddp?(?:\d\.\d)?|dd\+|aac(?:\d(?:\.\d)?)?|""" +
+            """mp3|opus|alac|l?pcm|atmos|truehd|ma10p|hi10p|hi444pp|dovi|dv|""" +
+            """60fps|120fps|2\.0|5\.1|7\.1|chs|cht|jpn|jap|eng|kor|sub|gb|big5|ass|srt|baha|amzn|nf|cr|""" +
+            """v[2-9]|fin|end|[a-f0-9]{8})(?![a-z0-9])|""" +
+            """国语|粤语|国配|日配|台配|国日|中字|中英字幕|中英双字|双语字幕|双字|""" +
+            """简中|繁中|简日|繁日|简繁|简体|繁体|内封|内嵌|外挂|官中|无水印|高清|超清|蓝光|未删减版?|修复版?|完整版?"""
     )
     private val separators = Regex("""[\s._\-\[\]()【】《》]+""")
 
@@ -30,7 +50,6 @@ object WorkAggregator {
 
     private fun clues(stem: String, directory: Boolean = false): Clues {
         var name = Normalizer.normalize(stem, Normalizer.Form.NFKC)
-            .replace(EpisodeParser.technical, " ").replace(technical, " ")
         val extra = !directory && SourceResolver.extra.containsMatchIn(name)
         val date = year.find(name)?.value
         val seasonToken = season.find(name)
@@ -38,13 +57,43 @@ object WorkAggregator {
             it.groupValues[2].toIntOrNull() ?: TmdbNameParser.parseLibraryTitle(it.value).seasonNumber
         }
         name = name.replace(year, " ").replace(season, " ")
-        val ep = if (directory) null else episode.find(name)
-        if (ep != null) name = name.substring(0, ep.range.first)
+        if (!directory) {
+            val withoutGroup = name.replace(releaseGroupBracket, " ")
+            if (withoutGroup.replace(separators, "").isNotEmpty()) {
+                name = withoutGroup
+            }
+        }
+        var epIndex: Int? = null
+        if (!directory) {
+            val explicit = episode.find(name)
+            if (explicit != null) {
+                epIndex = explicit.groupValues.drop(1).firstNotNullOfOrNull { it.toIntOrNull() }
+                name = name.substring(0, explicit.range.first)
+            } else {
+                val bracket = bracketEpisode.findAll(name).firstOrNull { match ->
+                    val num = match.groupValues[1].toIntOrNull()
+                    num != null && num !in 1900..2099
+                }
+                if (bracket != null) {
+                    epIndex = bracket.groupValues[1].toIntOrNull()
+                    name = name.substring(0, bracket.range.first)
+                } else {
+                    val dashed = dashEpisode.findAll(name).firstOrNull { match ->
+                        val num = match.groupValues[1].toIntOrNull()
+                        num != null && num !in 1900..2099
+                    }
+                    if (dashed != null) {
+                        epIndex = dashed.groupValues[1].toIntOrNull()
+                        name = name.substring(0, dashed.range.first)
+                    }
+                }
+            }
+        }
+        name = name.replace(EpisodeParser.technical, " ").replace(technical, " ")
         if (extra) name = name.replace("预告片", "预告").replace(SourceResolver.extra, " ")
         name = name.replace(SourceResolver.feature, " ").replace(separators, " ").trim()
         val numeric = number.matches(name)
-        val index = ep?.groupValues?.drop(1)?.firstNotNullOfOrNull { it.toIntOrNull() }
-            ?: if (numeric && !directory) name.toIntOrNull() else null
+        val index = epIndex ?: if (numeric && !directory) name.toIntOrNull() else null
         val title = name.takeUnless { numeric || directory && container.matches(it) }.orEmpty()
         return Clues(title, date, seasonNumber, index, extra)
     }
@@ -63,34 +112,147 @@ object WorkAggregator {
     private class Group(val key: Key, val title: String, val main: List<Video>) {
         val extras = mutableListOf<Video>()
         val files get() = main + extras
+        val consensusYear: String? = key.year ?: main.firstNotNullOfOrNull { it.clues.year }
         val recognitionName = if (title.isBlank()) "" else buildString {
             append(title)
-            key.year?.let { append(" ($it)") }
+            consensusYear?.let { append(" ($it)") }
             key.season?.let { append(" 第${it}季") }
         }
     }
 
     private val LibraryItemEntity.locked get() = groupingLocked || userPinnedMediaType != null
 
+    private fun extractSiblingEpisodes(
+        candidates: List<Video>,
+        directory: Clues,
+        modeHint: String
+    ): List<Video> {
+        val updated = candidates.toMutableList()
+        val dirTitle = directory.title
+
+        // Pass 1: exact "<dirTitle> <num>" or "<dirTitle> <num> <epTitle>" inside a dedicated show folder.
+        if (dirTitle.isNotEmpty()) {
+            val dirPrefixHits = mutableListOf<Triple<Int, Int, Boolean>>()
+            val leadingHits = mutableListOf<Pair<Int, Int>>()
+            val dirPrefixRegex = Regex("""(?i)^${Regex.escape(dirTitle)}\s+(\d{1,3})(?:\s+.*)?$""")
+            updated.forEachIndexed { idx, video ->
+                val clue = video.clues
+                if (clue.episode != null) return@forEachIndexed
+                val numbered = numberedTitle.matchEntire(clue.title)
+                if (numbered != null && numbered.groupValues[1].equals(dirTitle, true)) {
+                    updated[idx] = Video(video.file, Clues(dirTitle, clue.year, clue.season, numbered.groupValues[2].toInt(), false))
+                    return@forEachIndexed
+                }
+                val prefixMatch = dirPrefixRegex.matchEntire(clue.title)
+                if (prefixMatch != null) {
+                    val rawNum = prefixMatch.groupValues[1]
+                    val num = rawNum.toIntOrNull()
+                    if (num != null) dirPrefixHits.add(Triple(idx, num, rawNum.length >= 2 && rawNum.startsWith('0')))
+                    return@forEachIndexed
+                }
+                val leadingMatch = leadingNumberTitle.matchEntire(clue.title)
+                if (leadingMatch != null) {
+                    val num = leadingMatch.groupValues[1].toIntOrNull()
+                    if (num != null) leadingHits.add(idx to num)
+                }
+            }
+            if (modeHint != MediaType.MOVIE &&
+                (dirPrefixHits.map { it.second }.distinct().size >= 2 || dirPrefixHits.any { it.third })
+            ) {
+                for ((idx, num, _) in dirPrefixHits) {
+                    val video = updated[idx]
+                    updated[idx] = Video(video.file, Clues(dirTitle, video.clues.year, video.clues.season, num, false))
+                }
+            }
+            if (modeHint != MediaType.MOVIE && leadingHits.map { it.second }.distinct().size >= 2) {
+                for ((idx, num) in leadingHits) {
+                    val video = updated[idx]
+                    updated[idx] = Video(video.file, Clues(dirTitle, video.clues.year, video.clues.season, num, false))
+                }
+            }
+        }
+
+        // Pass 2: generalized sibling template clustering for unknown release groups / suffixes
+        // (e.g. "FooGroup ShowName 01 CustomTag" / "FooGroup ShowName 02 CustomTag").
+        if (modeHint != MediaType.MOVIE) {
+            data class SlotMatch(val videoIndex: Int, val prefix: String, val suffix: String, val rawNum: String, val num: Int)
+            val bySignature = linkedMapOf<Pair<String, String>, MutableList<SlotMatch>>()
+            updated.forEachIndexed { idx, video ->
+                val clue = video.clues
+                if (clue.episode != null || clue.title.isBlank()) return@forEachIndexed
+                val tokens = clue.title.split(' ').filter { it.isNotEmpty() }
+                if (tokens.size < 2) return@forEachIndexed
+                for (k in tokens.indices) {
+                    val token = tokens[k]
+                    if (!number.matches(token)) continue
+                    val prefix = tokens.subList(0, k).joinToString(" ")
+                    val suffix = tokens.subList(k + 1, tokens.size).joinToString(" ")
+                    if (prefix.isBlank()) continue
+                    val sig = prefix.lowercase() to suffix.lowercase()
+                    bySignature.getOrPut(sig) { mutableListOf() }
+                        .add(SlotMatch(idx, prefix, suffix, token, token.toInt()))
+                }
+            }
+            val claimed = hashSetOf<Int>()
+            val rankedSignatures = bySignature.values
+                .filter { matches ->
+                    val distinctVideos = matches.map { it.videoIndex }.distinct().size
+                    val distinctNums = matches.map { it.num }.distinct().size
+                    if (distinctVideos < 2 || distinctNums < 2) return@filter false
+                    val hasZeroPad = matches.any { it.rawNum.length >= 2 && it.rawNum.startsWith('0') }
+                    val hasSuffix = matches.first().suffix.isNotEmpty()
+                    // Keep movie sequels like "流浪地球 1" / "流浪地球 2" separate in mixed movie folders.
+                    hasZeroPad || hasSuffix || distinctVideos >= 3 || dirTitle.isNotEmpty()
+                }
+                .sortedWith(
+                    compareByDescending<List<SlotMatch>> { it.map { m -> m.videoIndex }.distinct().size }
+                        .thenByDescending { it.first().prefix.length }
+                )
+            for (cluster in rankedSignatures) {
+                if (cluster.any { it.videoIndex in claimed }) continue
+                val samplePrefix = cluster.first().prefix
+                val resolvedTitle = if (dirTitle.isNotEmpty() && samplePrefix.contains(dirTitle, ignoreCase = true)) {
+                    dirTitle
+                } else {
+                    samplePrefix
+                }
+                for (match in cluster) {
+                    claimed.add(match.videoIndex)
+                    val video = updated[match.videoIndex]
+                    updated[match.videoIndex] = Video(
+                        video.file,
+                        Clues(resolvedTitle, video.clues.year, video.clues.season, match.num, false)
+                    )
+                }
+            }
+        }
+
+        return updated
+    }
+
     private fun split(
-        videos: List<Video>, directory: Clues, owners: Map<String, LibraryItemEntity>
+        videos: List<Video>, directory: Clues, owners: Map<String, LibraryItemEntity>, modeHint: String
     ): List<Group> {
         val (extras, candidates) = videos.partition { it.clues.extra }
-        // "剧名.01" in a matching folder is an episode. A sequel number in a mixed folder is part of the title.
-        val features = candidates.map { video ->
-            val clue = video.clues
-            val numbered = numberedTitle.matchEntire(clue.title)
-            if (clue.episode == null && numbered != null && numbered.groupValues[1].equals(directory.title, true)) {
-                Video(video.file, Clues(directory.title, clue.year, clue.season, numbered.groupValues[2].toInt(), false))
-            } else video
-        }
+        val features = extractSiblingEpisodes(candidates, directory, modeHint)
+
+        // If a show has explicit season 1 on some files and no season tag on others (with no season >= 2),
+        // align untagged episodes to season 1 so they do not split into two cards.
+        val seasonsByTitle = features.groupBy { it.clues.title.ifEmpty { directory.title }.lowercase() }
+            .mapValues { (_, list) -> list.mapNotNull { it.clues.season }.toSet() }
+
         val grouped = features.groupBy { video ->
             val clue = video.clues
             val title = clue.title.ifEmpty { directory.title }
+            val normTitle = title.lowercase()
             val matchesFolder = title.equals(directory.title, true)
-            val season = clue.season ?: directory.season.takeIf { matchesFolder || clue.episode != null }
-            Key(title.lowercase(), clue.year ?: directory.year.takeIf { matchesFolder }, season,
-                season != null || clue.episode != null && title.isNotBlank(), video.fid.takeIf { title.isEmpty() })
+            val explicitSeasons = seasonsByTitle[normTitle].orEmpty()
+            val rawSeason = clue.season ?: directory.season.takeIf { matchesFolder || clue.episode != null }
+            val season = rawSeason ?: if (clue.episode != null && explicitSeasons == setOf(1)) 1 else null
+            val episodic = season != null || clue.episode != null && title.isNotBlank()
+            // Movies with different years stay distinct (remakes), while episodes of the same show do not split by year.
+            val keyYear = if (episodic) null else (clue.year ?: directory.year.takeIf { matchesFolder })
+            Key(normTitle, keyYear, season, episodic, video.fid.takeIf { title.isEmpty() })
         }
         val groups = grouped.flatMap { (key, files) ->
             val title = files.first().clues.title.ifEmpty { directory.title }
@@ -108,7 +270,8 @@ object WorkAggregator {
                 val identified = clue.title.isNotEmpty() || clue.year != null ||
                     (groups.size == 1 && directory.title.isNotEmpty() && directory.title.equals(group.title, true))
                 identified && (clue.title.isEmpty() || key.title == clue.title.lowercase()) &&
-                    (clue.year == null || key.year == clue.year) && (clue.season == null || key.season == clue.season)
+                    (clue.year == null || group.consensusYear == clue.year) &&
+                    (clue.season == null || key.season == clue.season)
             }
             if (owner != null) owner.extras.add(video)
             else unassigned.add(Group(Key("", null, null, false, video.fid), "", emptyList()).apply {
@@ -179,9 +342,12 @@ object WorkAggregator {
                 .firstOrNull { it.title.isNotEmpty() }
             Clues(parent?.title.orEmpty(), local.year ?: parent?.year, local.season, null, false)
         } else local
-        val groups = split(videos, directory, links.mapNotNull { (fid, link) ->
-            old[link.workId]?.let { fid to it }
-        }.toMap())
+        val groups = split(
+            videos = videos,
+            directory = directory,
+            owners = links.mapNotNull { (fid, link) -> old[link.workId]?.let { fid to it } }.toMap(),
+            modeHint = source.modeHint
+        )
         val inherited = inherit(groups, old, links, folder)
         val reserved = old.keys.toMutableSet().apply { addAll(links.values.map { it.workId }) }
         val result = mutableListOf<WorkFileEntity>()
@@ -234,7 +400,7 @@ object WorkAggregator {
                 actualEpisodeCount = if (tv) group.main.distinctBy { it.groupKey.ifEmpty { "file:${it.fid}" } }.size else null,
                 syncBatchId = folder.lastScanBatchId, tmdbId = cached?.tmdbId,
                 seasonNumber = group.key.season ?: cached?.seasonNumber ?: 1, posterUrl = cached?.posterUrl,
-                year = cached?.year ?: group.key.year, rating = cached?.rating, overview = cached?.overview,
+                year = cached?.year ?: group.consensusYear, rating = cached?.rating, overview = cached?.overview,
                 tmdbMatched = cached?.tmdbMatched ?: false, tmdbCheckedAt = cached?.tmdbCheckedAt ?: 0,
                 sourceNameHash = hash, workId = workId, sourceKey = source.sourceKey, primaryFolderFid = folder.folderFid,
                 parentPath = folder.pathText, recognitionName = recognition, genreIds = cached?.genreIds.orEmpty(),
