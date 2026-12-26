@@ -65,18 +65,24 @@ object TmdbNameParser {
     private val pureYear = Regex("""^((?:19|20)\d{2})$""")
     private val multiSpace = Regex("""\s+""")
     private val bracketNoise = Regex(
-        """^(?:.*?(?:字幕组|压制组|搬运组?|发布组|汉化组)|(?:更新至|全|共)?\d+[集话話]|完结|合集|全集|官中|简中|繁中|简日|繁日|双语|无水印|资源|电影|剧集|番剧|动画|国漫|日漫|美剧|韩剧|日剧)$""",
+        """^(?:.*?(?:字幕组|压制组|搬运组?|发布组|汉化组)|(?:更新至|全|共)?\d+[集话話]|完结|合集|全集|""" +
+            """官方(?:中字|简中|繁中|简繁|双语|双字|字幕|正片|版)?|高码率?|原盘|原画|杜比视界|杜比全景声|杜比|臻彩|帧享|""" +
+            """官中|简中|繁中|简日|繁日|双语|无水印|资源|电影|剧集|番剧|动画|国漫|日漫|美剧|韩剧|日剧)$""",
         RegexOption.IGNORE_CASE
     )
     // Use ASCII word boundaries like the original JS, including next to Chinese characters.
     private val tech = Regex(
-        """(?<![a-z0-9_])(?:4k|8k|2160p|1080p|720p|480p|bluray|blu-ray|bdrip|webrip|web-dl|webdl|""" +
-            """hdrip|dvdrip|remux|hdr(?:10?)?|dovi|dv|x264|x265|h\.?264|h\.?265|hevc|aac\d?|ac3|""" +
-            """eac3|dts-hd|dts|truehd|atmos|10bit|hq|hd)(?![a-z0-9_])""",
+        """(?<![a-z0-9_])(?:4k|8k|2k|2160p|1440p|1080p|720p|480p|uhd|fhd|bluray|blu-ray|bdremux|bdrip|webrip|web-dl|webdl|""" +
+            """hdrip|dvdrip|remux|hdr(?:10\+?)?|dolby(?:\s*vision)?|dovi|dv|imax|x264|x265|h\.?264|h\.?265|hevc|av1|""" +
+            """flac(?:x\d)?|aac\d?|ac3|eac3|ddp?(?:\d\.\d)?|dts-hd|dts|truehd|atmos|10bit|8bit|60fps|120fps|hq|hd)(?![a-z0-9_])""",
         RegexOption.IGNORE_CASE
     )
     private val edition = Regex(
-        """国语|粤语|国配|中字|中英字幕|中英双字|双语字幕|双字|高清|超清|蓝光|未删减版?|导演剪辑版?|加长版|修复版?|完整版?"""
+        """官方(?:中字|简中|繁中|简繁|双语|双字|字幕|正片|压制|译制|国配|原版|版)|(?<![一-龥])官方(?![一-龥])|""" +
+            """高码率?|原盘|原画|杜比视界|杜比全景声|(?<![一-龥])杜比(?![一-龥])|臻彩|帧享|高帧率|\d{2,3}帧|""" +
+            """无损|满血|特效字幕|硬字幕|软字幕|内封字幕|中文字幕|英文字幕|双音轨|多音轨|次世代|精校|""" +
+            """国英双语|国粤双语|国粤英|国语|粤语|国配|日配|台配|中字|中英字幕|中英双字|双语字幕|双字|""" +
+            """简繁英|简英|繁英|简中|繁中|简日|繁日|简繁|官中|高清|超清|蓝光|未删减版?|导演剪辑版?|导剪版|加长版|重制版?|修复版?|完整版?|纯享版|典藏版|收藏版"""
     )
     private val separators = Regex("""[._\s\p{Zs}—–《》-]+""")
     private val yearToken = Regex("""(?:^|[\s._\-()\[\]【】（）])((?:19|20)\d{2})(?=$|[\s._\-()\[\]【】（）])""")
@@ -147,8 +153,8 @@ object TmdbNameParser {
         if (cjkTokens.isNotEmpty() && latinTokens.isNotEmpty()) {
             val cjkPart = cjkTokens.joinToString(" ").trim()
             val latinPart = latinTokens.joinToString(" ").trim()
-            if (cjkPart.length >= 2) parts.add(cjkPart)
-            if (latinPart.length >= 3) parts.add(latinPart)
+            if (cjkPart.length >= 2 && !bracketNoise.matches(cjkPart)) parts.add(cjkPart)
+            if (latinPart.length >= 3 && !bracketNoise.matches(latinPart)) parts.add(latinPart)
         }
         return parts.filter { it != text }
     }
@@ -438,7 +444,9 @@ class TmdbClient internal constructor(
             val tv = mediaType == MediaType.TV
             val queries = TmdbNameParser.searchCandidates(if (tv) title.mainTitle else title.title)
             if (queries.isEmpty()) return TmdbLookupResult.TransientError
-            for ((query, year) in queries) {
+            val expectedYear = queries.firstNotNullOfOrNull { it.year.takeIf(String::isNotEmpty) }?.toIntOrNull()
+            for ((index, candidate) in queries.withIndex()) {
+                val (query, year) = candidate
                 val url = endpoint("search/$mediaType")
                     .addQueryParameter("query", query)
                     .addQueryParameter("include_adult", "false")
@@ -446,7 +454,8 @@ class TmdbClient internal constructor(
                 if (year.isNotEmpty()) url.addQueryParameter(if (tv) "first_air_date_year" else "year", year)
                 val results = get(url.build())?.optJSONArray("results") ?: return TmdbLookupResult.TransientError
                 if (results.length() == 0) continue
-                val hit = results.getJSONObject(0)
+                val hit = selectSingleTypeHit(results, query, expectedYear, hasMoreCandidates = index < queries.lastIndex)
+                    ?: continue
                 val id = hit.text("id")?.takeIf(ID::matches) ?: return TmdbLookupResult.TransientError
                 val number = if (tv) title.seasonNumber else 1
                 val season = if (tv) season(id, number) else null
@@ -730,6 +739,56 @@ class TmdbClient internal constructor(
         return sameTypeBest?.takeIf {
             it.titleScore >= 15 || it.exactYearMatch || it.filteredRank == 0
         }
+    }
+
+    private fun selectSingleTypeHit(
+        results: org.json.JSONArray,
+        query: String,
+        expectedYear: Int?,
+        hasMoreCandidates: Boolean
+    ): JSONObject? {
+        val normQuery = normalizeTitle(query)
+        var best: JSONObject? = null
+        var bestScore = Int.MIN_VALUE
+        var bestExactTitle = false
+        var bestYearDelta: Int? = null
+        for (i in 0 until results.length()) {
+            val obj = results.optJSONObject(i) ?: continue
+            val names = listOfNotNull(
+                obj.text("title"), obj.text("original_title"), obj.text("name"), obj.text("original_name")
+            ).map(::normalizeTitle).filter { it.isNotEmpty() }
+            val exactTitle = normQuery.isNotEmpty() && names.any { it == normQuery }
+            val hitYear = (obj.text("release_date") ?: obj.text("first_air_date"))?.take(4)?.toIntOrNull()
+            val delta = if (expectedYear != null && hitYear != null) kotlin.math.abs(expectedYear - hitYear) else null
+            val yearScore = when {
+                delta == null -> 0
+                delta == 0 -> 40
+                delta == 1 -> 20
+                delta == 2 -> 5
+                else -> -25
+            }
+            val titleScore = when {
+                exactTitle -> 50
+                normQuery.isNotEmpty() && names.any { it.contains(normQuery) || normQuery.contains(it) } -> 15
+                else -> 0
+            }
+            val rankScore = (10 - i).coerceAtLeast(0)
+            val score = titleScore + yearScore + rankScore
+            if (score > bestScore) {
+                bestScore = score
+                best = obj
+                bestExactTitle = exactTitle
+                bestYearDelta = delta
+            }
+        }
+        val chosen = best ?: return null
+        // When more candidate queries remain (e.g. bilingual split), skip obvious year+title mismatches
+        // like matching a short partial token to a film from 7 years earlier.
+        val hasTitleFields = listOf("title", "original_title", "name", "original_name").any { chosen.text(it) != null }
+        if (hasMoreCandidates && hasTitleFields && !bestExactTitle && bestYearDelta != null && bestYearDelta > 2) {
+            return null
+        }
+        return chosen
     }
 
     private fun normalizeTitle(text: String): String =

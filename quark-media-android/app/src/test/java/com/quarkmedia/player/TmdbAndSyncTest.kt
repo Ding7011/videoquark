@@ -860,6 +860,31 @@ class TmdbAndSyncTest {
         assertTrue(resolver.resolveWorkResume(records, currentWork.workId)!!.completed)
     }
 
+    @Test fun officialNoiseTagIsStrippedAndDoesNotMismatchOfficialSecrets() = runTest {
+        val candidates = TmdbNameParser.searchCandidates("Chou Kaguya hime 官方 (2026)")
+        assertFalse(candidates.any { it.query == "官方" })
+        assertTrue(candidates.any { it.query == "Chou Kaguya hime" && it.year == "2026" })
+
+        // Real film title "官方机密 (2019)" stays intact.
+        val secrets = TmdbNameParser.searchCandidates("官方机密 (2019)")
+        assertTrue(secrets.any { it.query == "官方机密" && it.year == "2019" })
+
+        // Even when an earlier query returns a far-off-year partial title mismatch, matchMedia skips to the exact match.
+        val c = client { req ->
+            when (req.url.queryParameter("query")) {
+                "超时空辉夜姬! Chou Kaguya hime" -> empty
+                "超时空辉夜姬!" -> TmdbResponse(
+                    200,
+                    """{"results":[{"id":9001,"title":"超时空辉夜姬！","release_date":"2026-01-22","vote_average":8.1,"poster_path":"/kaguya.jpg"}]}"""
+                )
+                else -> empty
+            }
+        }
+        val matched = c.matchMedia(MOVIE, "超时空辉夜姬! Chou Kaguya hime (2026)") as TmdbLookupResult.Matched
+        assertEquals("9001", matched.match.tmdbId)
+        assertEquals("2026", matched.match.year)
+    }
+
     private fun workRow(
         workId: String,
         sourceKey: String,

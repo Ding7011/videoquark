@@ -412,4 +412,30 @@ class WorkAggregatorTest {
         assertEquals("", tvWork.genreIds)
         assertEquals("", tvWork.regionCodes)
     }
+
+    @Test fun highBitrateSpecOnlyFileFallsBackToParentFolderAndChineseFolderOverridesRomanizedFile() {
+        // Folder "欢迎来龙餐馆" with quality-spec-only file "4K HDR 高码率.mkv" must use folder title.
+        val dragon = aggregate("欢迎来龙餐馆", files("4K HDR 高码率.mkv"), mode = MediaType.MOVIE)
+        val dragonWork = dragon.works.single()
+        assertEquals("欢迎来龙餐馆", dragonWork.title)
+        assertEquals("欢迎来龙餐馆", dragonWork.recognitionName)
+
+        // Folder "[超时空辉夜姬！]" with romanized file "Chou Kaguya-hime (2026) 官方简中.mkv":
+        // must strip "官方简中", display Chinese folder title, and keep Latin alias for TMDB bilingual lookup.
+        val kaguya = aggregate(
+            "[超时空辉夜姬！]",
+            files("Chou Kaguya-hime (2026) 官方简中.mkv"),
+            mode = MediaType.MOVIE
+        )
+        val kaguyaWork = kaguya.works.single()
+        assertEquals("超时空辉夜姬!", kaguyaWork.title)
+        assertTrue(kaguyaWork.recognitionName.contains("超时空辉夜姬!"))
+        assertTrue(kaguyaWork.recognitionName.contains("Chou Kaguya hime"))
+        assertFalse(kaguyaWork.recognitionName.contains("官方"))
+        assertEquals("2026", kaguyaWork.year)
+
+        // Real movie title starting with "官方" (like "官方机密.2019.mkv") must NOT lose "官方".
+        val secrets = aggregate("电影", files("官方机密.2019.mkv"), mode = MediaType.MOVIE)
+        assertEquals("官方机密 (2019)", secrets.works.single().title)
+    }
 }

@@ -36,14 +36,22 @@ object WorkAggregator {
     private val numberedTitle = Regex("""^(.+?)\s+(0\d{1,2}|\d{1,3})$""")
     private val leadingNumberTitle = Regex("""^(\d{1,3})\s+(.+)$""")
     private val technical = Regex(
-        """(?i)(?<![a-z0-9])(?:2k|1440p|remux|bdremux|bdrip|bdmv|dvdrip|tvrip|hdtv|hdrip|""" +
+        """(?i)(?<![a-z0-9])(?:2k|1440p|uhd|fhd|remux|bdremux|bdrip|bdmv|dvdrip|tvrip|hdtv|hdrip|""" +
             """flac(?:x\d)?|dts(?:-?hd)?(?:\s*ma)?|e-?ac-?3|ddp?(?:\d\.\d)?|dd\+|aac(?:\d(?:\.\d)?)?|""" +
-            """mp3|opus|alac|l?pcm|atmos|truehd|ma10p|hi10p|hi444pp|dovi|dv|""" +
-            """60fps|120fps|2\.0|5\.1|7\.1|chs|cht|jpn|jap|eng|kor|sub|gb|big5|ass|srt|baha|amzn|nf|cr|""" +
+            """mp3|opus|alac|l?pcm|atmos|truehd|ma10p|hi10p|hi444pp|dovi|dv|hdr10\+?|dolby(?:\s*vision)?|imax|""" +
+            """60fps|120fps|24fps|2\.0|5\.1|7\.1|chs|cht|jpn|jap|eng|kor|sub|gb|big5|ass|srt|""" +
+            """baha|amzn|netflix|nf|dsnp|hmax|atvp|hulu|cr|b-?global|""" +
             """v[2-9]|fin|end|[a-f0-9]{8})(?![a-z0-9])|""" +
-            """国语|粤语|国配|日配|台配|国日|中字|中英字幕|中英双字|双语字幕|双字|""" +
-            """简中|繁中|简日|繁日|简繁|简体|繁体|内封|内嵌|外挂|官中|无水印|高清|超清|蓝光|未删减版?|修复版?|完整版?"""
+            """官方(?:中字|简中|繁中|简繁|双语|双字|字幕|正片|压制|译制|国配|原版|版)|(?<![一-龥])官方(?![一-龥])|""" +
+            """高码率?|原盘|原画|杜比视界|杜比全景声|(?<![一-龥])杜比(?![一-龥])|臻彩|帧享|高帧率|\d{2,3}帧|""" +
+            """无损|满血|特效字幕|硬字幕|软字幕|内封字幕|中文字幕|英文字幕|双音轨|多音轨|次世代|精校|""" +
+            """国英双语|国粤双语|国粤英|国语|粤语|国配|日配|台配|国日|中字|中英字幕|中英双字|双语字幕|双字|""" +
+            """简繁英|简英|繁英|简中|繁中|简日|繁日|简繁|简体|繁体|内封|内嵌|外挂|官中|无水印|""" +
+            """高清|超清|蓝光|未删减版?|导演剪辑版?|导剪版|加长版|重制版?|修复版?|完整版?|纯享版|典藏版|收藏版"""
     )
+    private val hanzi = Regex("""[一-龥]""")
+    private val kana = Regex("""[\u3040-\u30ff]""")
+    private val latin = Regex("""[a-zA-Z]""")
     private val separators = Regex("""[\s._\-\[\]()【】《》]+""")
 
     private class Clues(val title: String, val year: String?, val season: Int?, val episode: Int?, val extra: Boolean)
@@ -114,13 +122,28 @@ object WorkAggregator {
         val title: String, val year: String?, val season: Int?, val episodic: Boolean, val standalone: String?
     )
 
-    private class Group(val key: Key, val title: String, val main: List<Video>) {
+    private class Group(
+        val key: Key,
+        val title: String,
+        val main: List<Video>,
+        val displayTitle: String = title,
+        val extraRecognitionAlias: String? = null
+    ) {
         val extras = mutableListOf<Video>()
         val files get() = main + extras
         val consensusYear: String? = key.year ?: main.firstNotNullOfOrNull { it.clues.year }
-        val recognitionName = if (title.isBlank()) "" else buildString {
-            append(title)
+        val recognitionName = if (displayTitle.isBlank()) "" else buildString {
+            append(displayTitle)
+            extraRecognitionAlias?.takeIf { it.isNotBlank() && !it.equals(displayTitle, true) }?.let {
+                append(' ')
+                append(it)
+            }
             consensusYear?.let { append(" ($it)") }
+            key.season?.let { append(" 第${it}季") }
+        }
+        val cardTitle = if (displayTitle.isBlank()) "" else buildString {
+            append(displayTitle)
+            consensusYear?.let { if (extraRecognitionAlias == null) append(" ($it)") }
             key.season?.let { append(" 第${it}季") }
         }
     }
@@ -260,12 +283,26 @@ object WorkAggregator {
             Key(normTitle, keyYear, season, episodic, video.fid.takeIf { title.isEmpty() })
         }
         val groups = grouped.flatMap { (key, files) ->
-            val title = files.first().clues.title.ifEmpty { directory.title }
+            val rawTitle = files.first().clues.title.ifEmpty { directory.title }
+            // When a dedicated single-work folder has a Chinese title and the file only has a Latin/romanized
+            // title (e.g. "[超时空辉夜姬！]/Chou Kaguya-hime (2026).mkv"), show the Chinese folder title and
+            // keep the Latin title as a bilingual recognition alias for TMDB.
+            val useChineseFolder = grouped.size == 1 &&
+                directory.title.isNotBlank() &&
+                hanzi.containsMatchIn(directory.title) &&
+                rawTitle.isNotBlank() &&
+                !hanzi.containsMatchIn(rawTitle) &&
+                !kana.containsMatchIn(rawTitle) &&
+                latin.containsMatchIn(rawTitle)
+            val display = if (useChineseFolder) directory.title else rawTitle
+            val alias = if (useChineseFolder) rawTitle else null
             val locked = files.mapNotNull { owners[it.fid] }.distinctBy { it.workId }.filter { it.locked }
             val conflict = locked.mapNotNull { it.userPinnedMediaType }.distinct().size > 1 ||
                 locked.size > 1 && locked.any { it.groupingLocked }
-            if (!conflict) listOf(Group(key, title, files))
-            else files.groupBy { owners[it.fid]?.workId }.values.map { Group(key, title, it) }
+            if (!conflict) listOf(Group(key, rawTitle, files, displayTitle = display, extraRecognitionAlias = alias))
+            else files.groupBy { owners[it.fid]?.workId }.values.map {
+                Group(key, rawTitle, it, displayTitle = display, extraRecognitionAlias = alias)
+            }
         }
         val unassigned = mutableListOf<Group>()
         for (video in extras) {
@@ -399,7 +436,7 @@ object WorkAggregator {
                     if (role == WorkFileRole.EPISODE) video.groupKey else ""))
             }
             // A real file is also a recovery anchor for a saved route whose work has since merged.
-            val title = recognition.ifBlank { anchor.file.rawName.substringBeforeLast('.') }
+            val title = group.cardTitle.ifBlank { anchor.file.rawName.substringBeforeLast('.') }
             LibraryItemEntity(
                 accountId = id, mediaType = type, dirFid = source.rootFid ?: folder.folderFid,
                 fid = anchor.fid, title = title, rawName = anchor.file.rawName, folder = false, fileType = 1,
