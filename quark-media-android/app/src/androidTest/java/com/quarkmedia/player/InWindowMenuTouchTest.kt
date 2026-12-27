@@ -4,6 +4,7 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -28,16 +29,26 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.quarkmedia.player.ui.VideoChoice
+import com.quarkmedia.player.ui.player.PlayerGestureOverlay
+import com.quarkmedia.player.ui.player.PlayerPickerItem
+import com.quarkmedia.player.ui.player.PlayerProgress
+import com.quarkmedia.player.ui.player.WindowBrightness
 import com.quarkmedia.player.ui.theme.InWindowMenuHost
 import com.quarkmedia.player.ui.theme.InWindowMenuPanelSpec
+import com.quarkmedia.player.ui.theme.InWindowMenuState
 import com.quarkmedia.player.ui.theme.InWindowMenuSwitchGroup
 import com.quarkmedia.player.ui.theme.KinoMenuBox
 import com.quarkmedia.player.ui.theme.KinoMenuPanelBox
+import com.quarkmedia.player.ui.theme.LocalInWindowMenuState
 import com.quarkmedia.player.ui.theme.QuarkTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -357,6 +368,136 @@ class InWindowMenuTouchTest {
             assertNotNull("Tapping an episode tile should select an episode", selectedEpisode)
             assertFalse(pickerOpenState)
             assertEquals(0, backgroundTouches)
+        }
+    }
+
+    private fun findComposeRoot(view: View): ViewRootForTest? {
+        if (view is ViewRootForTest) return view
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                findComposeRoot(view.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun collectNodes(node: SemanticsNode, out: MutableList<SemanticsNode>) {
+        out.add(node)
+        for (child in node.children) collectNodes(child, out)
+    }
+
+    private fun findNodeByDescOrText(decor: View, needle: String): SemanticsNode? {
+        val root = findComposeRoot(decor)?.semanticsOwner?.unmergedRootSemanticsNode ?: return null
+        val all = mutableListOf<SemanticsNode>()
+        collectNodes(root, all)
+        return all.firstOrNull { node ->
+            val descs = node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+            val texts = node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+            descs.any { it == needle } || texts.any { it.contains(needle) }
+        }
+    }
+
+    @Test
+    fun qualityStreamResetClosesQualityMenuAndNeverHijacksPickerOnRecovery() {
+        ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+            lateinit var decor: View
+            var menuState: InWindowMenuState? = null
+            var qualities by mutableStateOf(listOf("4K", "1080P"))
+            val pickerItems = List(4) { idx ->
+                PlayerPickerItem("ep$idx", "${idx + 1}", "第${idx + 1}集", "show_E0${idx + 1}.mkv")
+            }
+
+            scenario.onActivity { activity ->
+                decor = activity.window.decorView
+                val progress = PlayerProgress { 0L }
+                val brightness = WindowBrightness(activity.window, activity.lifecycle)
+                activity.setContent {
+                    QuarkTheme {
+                        InWindowMenuHost {
+                            menuState = LocalInWindowMenuState.current
+                            PlayerGestureOverlay(
+                                title = "测试剧集",
+                                progress = progress,
+                                playing = false,
+                                enabled = true,
+                                fullscreen = true,
+                                brightness = brightness,
+                                qualities = qualities,
+                                qualityIndex = 0,
+                                onSelectQuality = {},
+                                selectedSpeed = 1.0f,
+                                longPressSpeed = null,
+                                onSelectSpeed = {},
+                                onLongPressSpeedChange = {},
+                                onTogglePlayback = {},
+                                onSeekTo = {},
+                                onToggleFullscreen = {},
+                                onNextEpisode = null,
+                                pickerTitle = "选集",
+                                pickerItems = pickerItems,
+                                pickerCurrentIndex = 0,
+                                pickerCompactGrid = true,
+                                onSelectPickerItem = {}
+                            )
+                        }
+                    }
+                }
+            }
+
+            waitUntil { findNodeByDescOrText(decor, "切换画质") != null && findNodeByDescOrText(decor, "打开选集列表") != null }
+            settle(160)
+
+            // Case 1: Tap quality -> clear quality list (simulating auto-next beginSelection) -> restore list.
+            // Quality menu must NOT pop back up on its own.
+            var qualityBtnRect: Rect? = null
+            instrumentation.runOnMainSync { qualityBtnRect = findNodeByDescOrText(decor, "切换画质")?.boundsInWindow }
+            val qRect = requireNotNull(qualityBtnRect)
+            tapAt(decor, qRect.center.x, qRect.center.y)
+            waitUntil { menuState?.active != null && findNodeByDescOrText(decor, "1080P") != null }
+
+            instrumentation.runOnMainSync { qualities = emptyList() }
+            waitUntil { menuState?.active == null }
+            settle(120)
+
+            instrumentation.runOnMainSync { qualities = listOf("4K", "1080P") }
+            waitUntil { findNodeByDescOrText(decor, "切换画质") != null }
+            settle(160)
+            var activeAfterRestore: Any? = null
+            instrumentation.runOnMainSync { activeAfterRestore = menuState?.active }
+            assertNull("Restoring quality list must not reopen quality menu on its own", activeAfterRestore)
+
+            // Case 2: Tap quality -> clear list -> tap picker (verify open) -> restore list.
+            // Picker MUST remain open and must NOT be hijacked by quality menu.
+            instrumentation.runOnMainSync { qualityBtnRect = findNodeByDescOrText(decor, "切换画质")?.boundsInWindow }
+            val qRect2 = requireNotNull(qualityBtnRect)
+            tapAt(decor, qRect2.center.x, qRect2.center.y)
+            waitUntil { menuState?.active != null && findNodeByDescOrText(decor, "1080P") != null }
+
+            instrumentation.runOnMainSync { qualities = emptyList() }
+            waitUntil { menuState?.active == null }
+            settle(120)
+
+            var pickerBtnRect: Rect? = null
+            instrumentation.runOnMainSync { pickerBtnRect = findNodeByDescOrText(decor, "打开选集列表")?.boundsInWindow }
+            val pRect = requireNotNull(pickerBtnRect)
+            tapAt(decor, pRect.center.x, pRect.center.y)
+            waitUntil { menuState?.active != null && findNodeByDescOrText(decor, "共 4 集") != null }
+            var pickerActiveId: Any? = null
+            instrumentation.runOnMainSync { pickerActiveId = menuState?.active?.id }
+            assertNotNull(pickerActiveId)
+
+            instrumentation.runOnMainSync { qualities = listOf("4K", "1080P") }
+            waitUntil { findNodeByDescOrText(decor, "切换画质") != null }
+            settle(180)
+
+            var pickerStillVisible = false
+            var activeIdAfterRestore: Any? = null
+            instrumentation.runOnMainSync {
+                pickerStillVisible = findNodeByDescOrText(decor, "共 4 集") != null
+                activeIdAfterRestore = menuState?.active?.id
+            }
+            assertTrue("Picker must remain visible when quality streams recover", pickerStillVisible)
+            assertEquals("Active menu must remain picker, not be hijacked by quality", pickerActiveId, activeIdAfterRestore)
         }
     }
 }

@@ -72,6 +72,8 @@ internal fun formatPlaybackSpeed(speed: Float): String {
     return if ('.' in text) "${text}x" else "${text}.0x"
 }
 
+private enum class FullscreenMenu { PICKER, SPEED, QUALITY }
+
 @Immutable
 data class PlayerPickerItem(
     val id: String,
@@ -128,21 +130,22 @@ internal fun PlayerGestureOverlay(
         )
     var visible by remember(fullscreen, enabled, foreground) { mutableStateOf(true) }
     var pressed by remember { mutableStateOf(false) }
-    var qualityOpen by remember(fullscreen) { mutableStateOf(false) }
-    var speedOpen by remember(fullscreen) { mutableStateOf(false) }
-    var pickerOpen by remember(fullscreen) { mutableStateOf(false) }
+    var activeMenu by remember(fullscreen) { mutableStateOf<FullscreenMenu?>(null) }
     var hud by remember { mutableStateOf<String?>(null) }
     var hint by remember { mutableStateOf<String?>(null) }
     var lastBoostText by remember { mutableStateOf("") }
     var lastHudText by remember { mutableStateOf("") }
-    if (!canOpenPicker && pickerOpen) pickerOpen = false
+    if (activeMenu == FullscreenMenu.PICKER && !canOpenPicker) activeMenu = null
+    if (activeMenu == FullscreenMenu.QUALITY && qualities.isEmpty()) activeMenu = null
+    val qualityOpen = activeMenu == FullscreenMenu.QUALITY
+    val speedOpen = activeMenu == FullscreenMenu.SPEED
+    val pickerOpen = activeMenu == FullscreenMenu.PICKER
     if (longPressSpeed != null) lastBoostText = "▶▶ ${formatPlaybackSpeed(longPressSpeed)} 倍速播放中"
     (hud ?: hint)?.let { lastHudText = it }
     val timeout = LocalAccessibilityManager.current?.calculateRecommendedTimeoutMillis(
         originalTimeoutMillis = 4_000L, containsIcons = true, containsText = true, containsControls = true
     ) ?: 4_000L
-    val idle = !pressed && !progress.scrubbing && hud == null && longPressSpeed == null &&
-        !qualityOpen && !speedOpen && !pickerOpen
+    val idle = !pressed && !progress.scrubbing && hud == null && longPressSpeed == null && activeMenu == null
     LaunchedEffect(playing, foreground, talkBack) {
         if (!playing || talkBack || !foreground) visible = true
     }
@@ -203,15 +206,24 @@ internal fun PlayerGestureOverlay(
                 labels = qualities,
                 selected = qualityIndex,
                 expanded = qualityOpen,
-                setExpanded = { qualityOpen = it },
+                setExpanded = { open ->
+                    activeMenu = if (open) FullscreenMenu.QUALITY
+                        else if (activeMenu == FullscreenMenu.QUALITY) null else activeMenu
+                },
                 onSelect = onSelectQuality,
                 selectedSpeed = selectedSpeed,
                 speedExpanded = speedOpen,
-                setSpeedExpanded = { speedOpen = it },
+                setSpeedExpanded = { open ->
+                    activeMenu = if (open) FullscreenMenu.SPEED
+                        else if (activeMenu == FullscreenMenu.SPEED) null else activeMenu
+                },
                 onSelectSpeed = onSelectSpeed,
                 pickerTitle = pickerTitle,
                 pickerOpen = pickerOpen,
-                setPickerOpen = if (canOpenPicker) { open -> pickerOpen = open } else null,
+                setPickerOpen = if (canOpenPicker) { open ->
+                    activeMenu = if (open) FullscreenMenu.PICKER
+                        else if (activeMenu == FullscreenMenu.PICKER) null else activeMenu
+                } else null,
                 pickerCompactGrid = pickerCompactGrid,
                 pickerContent = {
                     FullscreenPickerPanelContent(
@@ -219,7 +231,7 @@ internal fun PlayerGestureOverlay(
                         seasonLabels, activeSeasonIndex, onSelectSeason,
                         pickerLoading, pickerError, onRetryPicker, pickerSeasonKey,
                         onSelect = { index ->
-                            pickerOpen = false
+                            if (activeMenu == FullscreenMenu.PICKER) activeMenu = null
                             onSelectPickerItem?.invoke(index)
                         }
                     )
