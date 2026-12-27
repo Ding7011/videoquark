@@ -53,7 +53,6 @@ import com.quarkmedia.player.ui.theme.KinoMenuPanelBox
 import com.quarkmedia.player.ui.theme.KinoMenuBox
 import com.quarkmedia.player.ui.theme.QuarkIcons
 import com.quarkmedia.player.ui.theme.QuarkInsets
-import com.quarkmedia.player.ui.theme.QuarkSpacing
 import com.quarkmedia.player.ui.theme.QuarkTheme
 import com.quarkmedia.player.ui.theme.rememberReducedMotion
 import com.quarkmedia.player.ui.theme.tabular
@@ -222,8 +221,7 @@ internal fun PlayerGestureOverlay(
                         onSelect = { index ->
                             pickerOpen = false
                             onSelectPickerItem?.invoke(index)
-                        },
-                        onClose = { pickerOpen = false }
+                        }
                     )
                 },
                 onNextEpisode = onNextEpisode,
@@ -598,8 +596,7 @@ private fun FullscreenPickerPanelContent(
     pickerError: Issue?,
     onRetryPicker: (() -> Unit)?,
     pickerSeasonKey: String,
-    onSelect: (Int) -> Unit,
-    onClose: () -> Unit
+    onSelect: (Int) -> Unit
 ) {
     val palette = QuarkTheme.palette
     BoxWithConstraints {
@@ -625,7 +622,10 @@ private fun FullscreenPickerPanelContent(
             }
         }
         Column(Modifier.width(width)) {
-            Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = if (short) 6.dp else 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(pickerTitle, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
                 Text(
                     when {
@@ -635,9 +635,6 @@ private fun FullscreenPickerPanelContent(
                     },
                     Modifier.weight(1f), color = palette.sub, style = MaterialTheme.typography.bodySmall.tabular
                 )
-                IconButton(onClick = onClose, modifier = Modifier.size(QuarkSpacing.MinTouchTarget)) {
-                    Icon(QuarkIcons.Clear, "关闭$pickerTitle", Modifier.size(20.dp))
-                }
             }
             if (seasonLabels.size > 1 && onSelectSeason != null) {
                 Box(Modifier.padding(horizontal = 12.dp)) {

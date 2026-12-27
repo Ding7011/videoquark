@@ -407,10 +407,13 @@ private fun InWindowMenuOverlay(
                     modifier = Modifier
                         .then(if (spec == null) Modifier.widthIn(min = 136.dp, max = 300.dp) else Modifier)
                         .pointerInput(entry.id) {
+                            // Keep a non-consuming hit-test boundary on the card itself: touches inside
+                            // the surface do not fall through to the sibling backdrop or video overlay,
+                            // while child scrollables (LazyVerticalGrid/LazyColumn/LazyRow/verticalScroll)
+                            // keep receiving unconsumed pre-slop moves during slow drags.
                             awaitPointerEventScope {
                                 while (true) {
-                                    val event = awaitPointerEvent()
-                                    event.changes.forEach { if (!it.isConsumed) it.consume() }
+                                    awaitPointerEvent()
                                 }
                             }
                         },
