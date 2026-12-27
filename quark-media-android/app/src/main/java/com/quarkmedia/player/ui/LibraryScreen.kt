@@ -1228,8 +1228,11 @@ private fun LibraryCard(
         Box {
             Poster(item, Modifier.fillMaxWidth(), allowRemotePoster = allowRemotePoster)
             val tv = item.mediaType == MediaType.TV
-            val badge = if (series != null) "共 ${series.distinctSeasonCount} 季" else if (tv) item.actualEpisodeCount?.takeIf { it > 0 }?.let { "$it 集" }
-            else item.rating?.takeIf { it.isNotBlank() }
+            val badge = when {
+                series != null -> series.cardBadgeText
+                tv -> item.actualEpisodeCount?.takeIf { it > 0 }?.let { "$it 集" }
+                else -> item.rating?.takeIf { it.isNotBlank() }
+            }
             if (badge != null) {
                 Row(
                     Modifier.align(Alignment.BottomEnd).padding(9.dp)

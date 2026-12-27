@@ -287,15 +287,22 @@ class TmdbAndSyncTest {
     }
 
     @Test fun movieAndTvUseDifferentYearFiltersAndSeasonOverrides() = runTest {
-        for (type in listOf(MOVIE, TV)) {
+        // Movie, TV Season 1, TV unknown season, and TV S00 keep year / first_air_date_year filters.
+        val cases = listOf(
+            Triple(MOVIE, "北风.2020.mkv", 1),
+            Triple(TV, "北风.2020第一季", 1),
+            Triple(TV, "北风.2020", 1),
+            Triple(TV, "北风.2020 S00", 0)
+        )
+        for ((type, raw, expectedSeason) in cases) {
             val queries = mutableListOf<String>()
             val client = client {
                 val url = it.url
                 assertEquals("api.tmdb.org", url.host)
                 assertTrue(url.isHttps)
                 assertEquals("zh-CN", url.queryParameter("language"))
-                if (url.encodedPath == "/3/tv/42/season/2") {
-                    TmdbResponse(200, """{"poster_path":"/two.jpg","overview":"第二季"}""")
+                if (url.encodedPath == "/3/tv/42/season/$expectedSeason") {
+                    TmdbResponse(200, """{"poster_path":"/s$expectedSeason.jpg","overview":"季$expectedSeason"}""")
                 } else {
                     assertEquals("/3/search/$type", url.encodedPath)
                     assertEquals("false", url.queryParameter("include_adult"))
@@ -308,15 +315,35 @@ class TmdbAndSyncTest {
                     }
                 }
             }
-            val raw = if (type == TV) "北风.2020第二季" else "北风.2020.mkv"
             val match = (client.matchMedia(type, raw) as TmdbLookupResult.Matched).match
             assertEquals(listOf("北风 2020", "北风"), queries)
             assertEquals("42", match.tmdbId)
             assertEquals("8.2", match.rating)
             assertEquals("2020", match.year)
-            assertEquals(if (type == TV) "第二季" else "原简介", match.overview)
-            assertTrue(match.posterUrl!!.endsWith(if (type == TV) "/two.jpg" else "/show.jpg"))
+            assertEquals(if (type == TV) "季$expectedSeason" else "原简介", match.overview)
+            assertTrue(match.posterUrl!!.endsWith(if (type == TV) "/s$expectedSeason.jpg" else "/show.jpg"))
         }
+
+        // Explicit TV Season 2+ drops first_air_date_year, deduplicates queries, and validates /season/2.
+        val s2Queries = mutableListOf<String>()
+        val s2Client = client {
+            val url = it.url
+            if (url.encodedPath == "/3/tv/42/season/2") {
+                TmdbResponse(200, """{"season_number":2,"poster_path":"/two.jpg","overview":"第二季"}""")
+            } else {
+                assertEquals("/3/search/tv", url.encodedPath)
+                assertNull(url.queryParameter("first_air_date_year"))
+                assertNull(url.queryParameter("year"))
+                s2Queries.add(url.queryParameter("query")!!)
+                if (s2Queries.size == 1) empty else hit
+            }
+        }
+        val s2Match = (s2Client.matchMedia(TV, "北风.2020第二季") as TmdbLookupResult.Matched).match
+        assertEquals(listOf("北风 2020", "北风"), s2Queries)
+        assertEquals("42", s2Match.tmdbId)
+        assertEquals(2, s2Match.seasonNumber)
+        assertEquals("第二季", s2Match.overview)
+        assertTrue(s2Match.posterUrl!!.endsWith("/two.jpg"))
     }
 
     @Test fun detailLimitsGenresAndCastAndHandlesFailure() = runTest {
@@ -932,6 +959,252 @@ class TmdbAndSyncTest {
         val slash = TmdbNameParser.searchCandidates("午夜的倾心旋律/午夜心旋律")
         assertTrue(TmdbQuery("午夜的倾心旋律") in slash)
         assertTrue(TmdbQuery("午夜心旋律") in slash)
+    }
+
+    @Test fun laterTvSeasonDropsFirstAirYearValidatesTargetSeasonAndHandlesErrors() = runTest {
+        // 1. "毛骗 (2015) 第3季" & "毛骗 第3季": main show (2010, 3 seasons) beats same-year 1-season duplicate
+        // in both matchMedia and matchMulti with ZERO first_air_date_year and ZERO extra season probes.
+        val maopianResults = """{"results":[
+            {"media_type":"tv","id":320986,"name":"毛骗 终结篇","first_air_date":"2015-09-10","vote_average":9.1,"vote_count":80,"poster_path":"/dup.jpg"},
+            {"media_type":"tv","id":78013,"name":"毛骗","first_air_date":"2010-06-07","vote_average":9.3,"vote_count":120,"poster_path":"/main.jpg"}
+        ]}"""
+        for (raw in listOf("毛骗 (2015) 第3季", "毛骗 第3季")) {
+            val paths = mutableListOf<String>()
+            val c = client { req ->
+                paths.add(req.url.encodedPath)
+                when (req.url.encodedPath) {
+                    "/3/search/tv" -> {
+                        assertNull(req.url.queryParameter("first_air_date_year"))
+                        assertEquals("毛骗", req.url.queryParameter("query"))
+                        TmdbResponse(200, maopianResults)
+                    }
+                    "/3/search/multi" -> TmdbResponse(200, maopianResults)
+                    "/3/tv/78013/season/3" -> TmdbResponse(
+                        200,
+                        """{"season_number":3,"air_date":"2015-09-10","poster_path":"/s3.jpg","overview":"终结篇"}"""
+                    )
+                    "/3/tv/320986/season/3" -> TmdbResponse(404)
+                    else -> error("unexpected ${req.url.encodedPath}")
+                }
+            }
+            val single = (c.matchMedia(TV, raw) as TmdbLookupResult.Matched).match
+            assertEquals("78013", single.tmdbId)
+            assertEquals(3, single.seasonNumber)
+            assertTrue(single.posterUrl!!.endsWith("/s3.jpg"))
+            assertEquals(listOf("/3/search/tv", "/3/tv/78013/season/3"), paths)
+
+            paths.clear()
+            val multi = (c.matchMulti(raw, TV, allowReclassify = true) as TmdbLookupResult.Matched).match
+            assertEquals("78013", multi.tmdbId)
+            assertEquals(3, multi.seasonNumber)
+            assertEquals(listOf("/3/search/multi", "/3/tv/78013/season/3"), paths)
+        }
+
+        // 2. When a 1-season exact-title duplicate ranks #1 and returns 404 on /season/3,
+        // both matchMedia and matchMulti reject it and fall through to #2 on the SAME search page.
+        val tieSamePage = """{"results":[
+            {"media_type":"tv","id":320986,"name":"毛骗","first_air_date":"2015-09-10","vote_average":9.0,"vote_count":80,"poster_path":"/dup.jpg"},
+            {"media_type":"tv","id":78013,"name":"毛骗","first_air_date":"2010-06-07","vote_average":9.3,"vote_count":80,"poster_path":"/main.jpg"}
+        ]}"""
+        val fallbackPaths = mutableListOf<String>()
+        val fallbackClient = client { req ->
+            fallbackPaths.add(req.url.encodedPath)
+            when (req.url.encodedPath) {
+                "/3/search/tv", "/3/search/multi" -> TmdbResponse(200, tieSamePage)
+                "/3/tv/320986/season/3" -> TmdbResponse(404)
+                "/3/tv/78013/season/3" -> TmdbResponse(200, """{"season_number":3,"poster_path":"/s3.jpg"}""")
+                else -> error("unexpected ${req.url.encodedPath}")
+            }
+        }
+        assertEquals("78013", (fallbackClient.matchMedia(TV, "毛骗 第3季") as TmdbLookupResult.Matched).match.tmdbId)
+        assertEquals(listOf("/3/search/tv", "/3/tv/320986/season/3", "/3/tv/78013/season/3"), fallbackPaths)
+        fallbackPaths.clear()
+        assertEquals("78013", (fallbackClient.matchMulti("毛骗 第3季", TV) as TmdbLookupResult.Matched).match.tmdbId)
+        assertEquals(listOf("/3/search/multi", "/3/tv/320986/season/3", "/3/tv/78013/season/3"), fallbackPaths)
+
+        // 3. Only 1-season candidate returning 404 or mismatched season_number MUST return NoMatch (never Matched!).
+        val onlyDup = """{"results":[{"media_type":"tv","id":320986,"name":"毛骗","first_air_date":"2015-09-10","poster_path":"/dup.jpg"}]}"""
+        for (seasonResp in listOf(TmdbResponse(404), TmdbResponse(200, """{"season_number":1,"poster_path":"/wrong.jpg"}"""))) {
+            val noSeasonClient = client { req ->
+                when (req.url.encodedPath) {
+                    "/3/search/tv", "/3/search/multi" -> TmdbResponse(200, onlyDup)
+                    "/3/tv/320986/season/3" -> seasonResp
+                    else -> error("unexpected ${req.url.encodedPath}")
+                }
+            }
+            assertSame(TmdbLookupResult.NoMatch, noSeasonClient.matchMedia(TV, "毛骗 第3季"))
+            assertSame(TmdbLookupResult.NoMatch, noSeasonClient.matchMulti("毛骗 第3季", TV))
+        }
+
+        // 4. Transient 503 / 429 on target season MUST return TransientError immediately without switching shows or writing NoMatch.
+        for (errorCode in listOf(503, 429)) {
+            val errPaths = mutableListOf<String>()
+            val errClient = TmdbClient(
+                TmdbTokenSource { it("fixture") },
+                TmdbTransport { req ->
+                    errPaths.add(req.url.encodedPath)
+                    when (req.url.encodedPath) {
+                        "/3/search/tv", "/3/search/multi" -> TmdbResponse(200, tieSamePage)
+                        "/3/tv/320986/season/3" -> TmdbResponse(errorCode, retryAfter = "1")
+                        else -> error("must not probe another show after transient error: ${req.url.encodedPath}")
+                    }
+                },
+                clock = { testScheduler.currentTime },
+                delayFn = { delay(it) }
+            )
+            assertSame(TmdbLookupResult.TransientError, errClient.matchMedia(TV, "毛骗 第3季"))
+            assertFalse("/3/tv/78013/season/3" in errPaths)
+            errPaths.clear()
+            assertSame(TmdbLookupResult.TransientError, errClient.matchMulti("毛骗 第3季", TV))
+            assertFalse("/3/tv/78013/season/3" in errPaths)
+        }
+
+        // 5. Same-title remake tie-breaking uses season air_date proximity (within 1 extra probe);
+        // missing season air_date/poster never disqualifies a valid single candidate.
+        val remakes = """{"results":[
+            {"media_type":"tv","id":100,"name":"流星花园","first_air_date":"2001-04-12","vote_count":100,"poster_path":"/old.jpg"},
+            {"media_type":"tv","id":200,"name":"流星花园","first_air_date":"2018-07-09","vote_count":100,"poster_path":"/new.jpg"}
+        ]}"""
+        val remakePaths = mutableListOf<String>()
+        val remakeClient = client { req ->
+            remakePaths.add(req.url.encodedPath)
+            when (req.url.encodedPath) {
+                "/3/search/tv", "/3/search/multi" -> TmdbResponse(200, remakes)
+                "/3/tv/100/season/2" -> TmdbResponse(200, """{"season_number":2,"air_date":"2002-11-11"}""")
+                "/3/tv/200/season/2" -> TmdbResponse(200, """{"season_number":2,"air_date":"2019-07-09","poster_path":"/new_s2.jpg"}""")
+                else -> error("unexpected ${req.url.encodedPath}")
+            }
+        }
+        assertEquals("200", (remakeClient.matchMedia(TV, "流星花园 (2019) 第2季") as TmdbLookupResult.Matched).match.tmdbId)
+        assertEquals(listOf("/3/search/tv", "/3/tv/100/season/2", "/3/tv/200/season/2"), remakePaths)
+        remakePaths.clear()
+        assertEquals("200", (remakeClient.matchMulti("流星花园 (2019) 第2季", TV) as TmdbLookupResult.Matched).match.tmdbId)
+        assertEquals(listOf("/3/search/multi", "/3/tv/100/season/2", "/3/tv/200/season/2"), remakePaths)
+
+        // Missing air_date and poster_path on target season still matches and falls back to series poster.
+        val missingDateClient = client { req ->
+            when (req.url.encodedPath) {
+                "/3/search/tv" -> TmdbResponse(
+                    200,
+                    """{"results":[{"id":555,"name":"冰之城墙","first_air_date":"2026-04-01","poster_path":"/ice.jpg"}]}"""
+                )
+                "/3/tv/555/season/2" -> TmdbResponse(200, """{"season_number":2}""")
+                else -> error("unexpected ${req.url.encodedPath}")
+            }
+        }
+        val iceMatch = (missingDateClient.matchMedia(TV, "冰之城墙 第2季 (2026)") as TmdbLookupResult.Matched).match
+        assertEquals("555", iceMatch.tmdbId)
+        assertTrue(iceMatch.posterUrl!!.endsWith("/ice.jpg"))
+
+        // 6. Per-lookup (id, season) cache prevents duplicate season requests across bilingual queries,
+        // and multi-search keeps Movie year scoring intact while applying later-season rules to TV only.
+        var season3Calls = 0
+        val cacheClient = client { req ->
+            when (req.url.encodedPath) {
+                "/3/search/tv" -> TmdbResponse(
+                    200,
+                    """{"results":[{"id":320986,"name":"毛骗","first_air_date":"2015-09-10"}]}"""
+                )
+                "/3/tv/320986/season/3" -> {
+                    season3Calls++
+                    TmdbResponse(404)
+                }
+                else -> error("unexpected ${req.url.encodedPath}")
+            }
+        }
+        assertSame(TmdbLookupResult.NoMatch, cacheClient.matchMedia(TV, "毛骗 Maopian (2015) 第3季"))
+        assertEquals(1, season3Calls)
+
+        // Multi-search preserves Movie release_date year scoring when comparing same-title Movies.
+        val movieYearMulti = client { req ->
+            assertEquals("/3/search/multi", req.url.encodedPath)
+            TmdbResponse(
+                200,
+                """{"results":[
+                    {"media_type":"movie","id":11,"title":"沙丘","release_date":"1984-12-14","vote_count":100,"poster_path":"/old.jpg"},
+                    {"media_type":"movie","id":22,"title":"沙丘","release_date":"2021-09-15","vote_count":100,"poster_path":"/new.jpg"}
+                ]}"""
+            )
+        }
+        val duneMatch = (movieYearMulti.matchMulti("沙丘 (2021)", MOVIE) as TmdbLookupResult.Matched).match
+        assertEquals(MOVIE, duneMatch.mediaType)
+        assertEquals("22", duneMatch.tmdbId)
+    }
+
+    @Test fun theatricalMarkerFallbackPreservesOriginalFirstProtectsCoreTitleAndSkipsWeakHits() = runTest {
+        // Standalone theatrical markers keep original query first and append cleaned fallback preserving 555 & subtitle.
+        assertEquals(
+            listOf(TmdbQuery("假面骑士555 剧场 消失的天堂"), TmdbQuery("假面骑士555 消失的天堂")),
+            TmdbNameParser.searchCandidates("假面骑士555 剧场 消失的天堂")
+        )
+        assertEquals(
+            listOf(
+                TmdbQuery("假面骑士555 剧场版 消失的天堂", "2003"),
+                TmdbQuery("假面骑士555 剧场版 消失的天堂"),
+                TmdbQuery("假面骑士555 消失的天堂", "2003"),
+                TmdbQuery("假面骑士555 消失的天堂")
+            ),
+            TmdbNameParser.searchCandidates("假面骑士555 剧场版 消失的天堂 (2003)")
+        )
+        assertEquals(
+            listOf(TmdbQuery("假面骑士555 劇場版 消失的天堂"), TmdbQuery("假面骑士555 消失的天堂")),
+            TmdbNameParser.searchCandidates("假面骑士555 劇場版 消失的天堂")
+        )
+        // Core titles containing "剧场" as part of the word MUST NOT be stripped.
+        assertEquals(
+            listOf(TmdbQuery("午夜剧场", "2020"), TmdbQuery("午夜剧场")),
+            TmdbNameParser.searchCandidates("午夜剧场 (2020)")
+        )
+        assertEquals(listOf(TmdbQuery("剧场魅影")), TmdbNameParser.searchCandidates("剧场魅影"))
+
+        // Single-type movie search: weak partial match on first noisy query must NOT cut off clean fallback query.
+        val queries = mutableListOf<String>()
+        val movieClient = client { req ->
+            val q = req.url.queryParameter("query")!!
+            queries.add(q)
+            when (q) {
+                "假面骑士555 剧场 消失的天堂" -> TmdbResponse(
+                    200,
+                    """{"results":[{"id":999,"title":"假面骑士555","release_date":"2003-01-26","poster_path":"/wrong.jpg"}]}"""
+                )
+                "假面骑士555 消失的天堂" -> TmdbResponse(
+                    200,
+                    """{"results":[{"id":784689,"title":"假面骑士555：消失的天堂","release_date":"2003-08-16","vote_average":7.5,"poster_path":"/faiz_movie.jpg"}]}"""
+                )
+                else -> empty
+            }
+        }
+        val movieMatch = (movieClient.matchMedia(MOVIE, "假面骑士555 剧场 消失的天堂") as TmdbLookupResult.Matched).match
+        assertEquals(listOf("假面骑士555 剧场 消失的天堂", "假面骑士555 消失的天堂"), queries)
+        assertEquals("784689", movieMatch.tmdbId)
+        assertEquals("2003", movieMatch.year)
+        assertTrue(movieMatch.posterUrl!!.endsWith("/faiz_movie.jpg"))
+
+        // Multi-search (AUTO source): noisy first query returning TV "假面骑士555" must NOT reclassify the movie to TV;
+        // fallback query matches Movie 784689 cleanly.
+        val multiQueries = mutableListOf<String>()
+        val multiClient = client { req ->
+            val q = req.url.queryParameter("query")!!
+            multiQueries.add(q)
+            when (q) {
+                "假面骑士555 剧场 消失的天堂" -> TmdbResponse(
+                    200,
+                    """{"results":[
+                        {"media_type":"tv","id":1995,"name":"假面骑士555","first_air_date":"2003-01-26","vote_count":100,"poster_path":"/tv.jpg"},
+                        {"media_type":"movie","id":999,"title":"假面骑士555","release_date":"2003-01-26","vote_count":5,"poster_path":"/weak.jpg"}
+                    ]}"""
+                )
+                "假面骑士555 消失的天堂" -> TmdbResponse(
+                    200,
+                    """{"results":[{"media_type":"movie","id":784689,"title":"假面骑士555：消失的天堂","release_date":"2003-08-16","vote_average":7.5,"vote_count":80,"poster_path":"/faiz_movie.jpg"}]}"""
+                )
+                else -> empty
+            }
+        }
+        val autoMatch = (multiClient.matchMulti("假面骑士555 剧场 消失的天堂", MOVIE, allowReclassify = true) as TmdbLookupResult.Matched).match
+        assertEquals(listOf("假面骑士555 剧场 消失的天堂", "假面骑士555 消失的天堂"), multiQueries)
+        assertEquals(MOVIE, autoMatch.mediaType)
+        assertEquals("784689", autoMatch.tmdbId)
     }
 
     private fun workRow(

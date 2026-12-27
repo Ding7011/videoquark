@@ -305,4 +305,100 @@ class LibraryGroupingTest {
         assertEquals(setOf("m2"), completed)
         assertEquals(1, LibraryGroupingEngine.countWatchedMoviesInCollection(listOf(m1, m2), completed))
     }
+
+    @Test fun tvSeriesCardBadgeUsesSourceCountForSingleDistinctSeasonAndSeasonCountForMultiSeason() {
+        // 1. Same source, two folders, both Season 1 ("棋士" case) -> "2 个片源", independent playlists, no double count.
+        val sameSrcA = work("q1", "棋士", tmdbId = "250001", seasonNumber = 1, sourceKey = "src:tv", actualEpisodeCount = 22, parentPath = "/剧集/棋士-1080p")
+        val sameSrcB = work("q2", "棋士", tmdbId = "250001", seasonNumber = 1, sourceKey = "src:tv", actualEpisodeCount = 22, parentPath = "/剧集/棋士-4K")
+        val sameSrcGroup = LibraryGroupingEngine.buildDisplayShelf(
+            activeWorks = listOf(sameSrcA, sameSrcB),
+            mediaType = TV,
+            keyword = "",
+            filter = LibraryFilterState(),
+            onlineAllowedSourceKeys = setOf("src:tv")
+        ).cards.filterIsInstance<LibraryDisplayCard.TvSeriesGroup>().single()
+        assertEquals(1, sameSrcGroup.distinctSeasonCount)
+        assertEquals(2, sameSrcGroup.distinctWorkCount)
+        assertEquals("2 个片源", sameSrcGroup.cardBadgeText)
+        assertNull(sameSrcGroup.displayEpisodeCount)
+        assertEquals(listOf("第 1 季 (1)", "第 1 季 (2)"), sameSrcGroup.seasons.map { it.label })
+        assertEquals(listOf("棋士-1080p", "棋士-4K"), sameSrcGroup.seasons.map { it.subLabel })
+
+        // 2. Different sources, both Season 1 -> "2 个片源".
+        val diffSrcA = work("d1", "棋士", tmdbId = "250002", seasonNumber = 1, sourceKey = "src:A", actualEpisodeCount = 22, parentPath = "/盘A/棋士")
+        val diffSrcB = work("d2", "棋士", tmdbId = "250002", seasonNumber = 1, sourceKey = "src:B", actualEpisodeCount = 22, parentPath = "/盘B/棋士")
+        val diffSrcGroup = LibraryGroupingEngine.buildDisplayShelf(
+            activeWorks = listOf(diffSrcA, diffSrcB),
+            mediaType = TV,
+            keyword = "",
+            filter = LibraryFilterState(),
+            onlineAllowedSourceKeys = setOf("src:A", "src:B")
+        ).cards.filterIsInstance<LibraryDisplayCard.TvSeriesGroup>().single()
+        assertEquals(1, diffSrcGroup.distinctSeasonCount)
+        assertEquals(2, diffSrcGroup.distinctWorkCount)
+        assertEquals("2 个片源", diffSrcGroup.cardBadgeText)
+
+        // 3. Duplicate Season 1 + Season 2 -> "共 2 季" (distinctSeasonCount > 1).
+        val dupPlusS2 = LibraryGroupingEngine.buildDisplayShelf(
+            activeWorks = listOf(
+                sameSrcA,
+                sameSrcB,
+                work("q3", "棋士 第2季", tmdbId = "250001", seasonNumber = 2, sourceKey = "src:tv", actualEpisodeCount = 12)
+            ),
+            mediaType = TV,
+            keyword = "",
+            filter = LibraryFilterState(),
+            onlineAllowedSourceKeys = setOf("src:tv")
+        ).cards.filterIsInstance<LibraryDisplayCard.TvSeriesGroup>().single()
+        assertEquals(2, dupPlusS2.distinctSeasonCount)
+        assertEquals(3, dupPlusS2.distinctWorkCount)
+        assertEquals("共 2 季", dupPlusS2.cardBadgeText)
+
+        // 4. Normal 3-season merge ("毛骗" S1 20 + S2 14 + S3 10) -> "共 3 季", 44 episodes.
+        val maopianGroup = LibraryGroupingEngine.buildDisplayShelf(
+            activeWorks = listOf(
+                work("mp1", "毛骗 第1季", tmdbId = "78013", seasonNumber = 1, actualEpisodeCount = 20, year = "2010"),
+                work("mp2", "毛骗 第2季", tmdbId = "78013", seasonNumber = 2, actualEpisodeCount = 14, year = "2010"),
+                work("mp3", "毛骗 第3季", tmdbId = "78013", seasonNumber = 3, actualEpisodeCount = 10, year = "2010")
+            ),
+            mediaType = TV,
+            keyword = "",
+            filter = LibraryFilterState(),
+            onlineAllowedSourceKeys = setOf("src:online")
+        ).cards.filterIsInstance<LibraryDisplayCard.TvSeriesGroup>().single()
+        assertEquals(3, maopianGroup.distinctSeasonCount)
+        assertEquals(44, maopianGroup.displayEpisodeCount)
+        assertEquals("共 3 季", maopianGroup.cardBadgeText)
+    }
+
+    @Test fun theatricalMovieStaysIndependentAcrossAutoTvAndMovieSources() {
+        val folder = ScannedFolderEntity("acc", "src:1", "dir", "root", "假面骑士555", "/假面骑士555", 1, 0, 1, 1, FolderScanStatus.COMPLETE)
+        val files = listOf(
+            MediaFileEntity("acc", "e1", "src:1", "dir", "假面骑士555 E01.mkv", 100, 10, 1),
+            MediaFileEntity("acc", "e2", "src:1", "dir", "假面骑士555 E02.mkv", 100, 20, 1),
+            MediaFileEntity("acc", "mv", "src:1", "dir", "假面骑士555 剧场 消失的天堂.mkv", 500, 30, 1)
+        )
+
+        // AUTO source: main series stays TV (2 eps), theatrical movie with subtitle stays independent MOVIE.
+        val autoSource = MediaSourceEntity("acc", "src:1", "root", "影视", "影视", modeHint = SourceModeHint.AUTO)
+        val autoAgg = WorkAggregator.aggregate(folder, listOf("影视"), files, autoSource)
+        assertEquals(2, autoAgg.works.size)
+        val autoMain = autoAgg.works.single { it.actualEpisodeCount == 2 }
+        val autoMovie = autoAgg.works.single { it.workId != autoMain.workId }
+        assertEquals(TV, autoMain.mediaType)
+        assertEquals(MOVIE, autoMovie.mediaType)
+
+        // TV ("仅作剧集") source: respects modeHint = TV contract, keeps theatrical movie as independent work (not swallowed into extras).
+        val tvSource = MediaSourceEntity("acc", "src:1", "root", "电视剧", "电视剧", modeHint = SourceModeHint.TV)
+        val tvAgg = WorkAggregator.aggregate(folder, listOf("电视剧"), files, tvSource)
+        assertEquals(2, tvAgg.works.size)
+        assertTrue(tvAgg.works.all { it.mediaType == TV })
+        assertTrue(tvAgg.workFiles.none { it.fileFid == "mv" && it.role == WorkFileRole.EXTRA })
+
+        // MOVIE source: single theatrical movie stays independent MOVIE.
+        val movieSource = MediaSourceEntity("acc", "src:1", "root", "电影", "电影", modeHint = SourceModeHint.MOVIE)
+        val movieAgg = WorkAggregator.aggregate(folder, listOf("电影"), listOf(files.last()), movieSource)
+        assertEquals(1, movieAgg.works.size)
+        assertEquals(MOVIE, movieAgg.works.single().mediaType)
+    }
 }

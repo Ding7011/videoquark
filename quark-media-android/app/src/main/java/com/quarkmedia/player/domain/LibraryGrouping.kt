@@ -91,6 +91,9 @@ sealed interface LibraryDisplayCard {
         override val sortRating: Double? get() = parseRating(rating)
         override val sortYear: Int? get() = parseYear(year)
         override val sortTitle: String get() = title
+        val distinctWorkCount: Int get() = seasons.distinctBy { it.work.workId }.size
+        val cardBadgeText: String
+            get() = if (distinctSeasonCount > 1) "共 ${distinctSeasonCount} 季" else "${distinctWorkCount} 个片源"
     }
 
     data class MovieCollectionGroup(
