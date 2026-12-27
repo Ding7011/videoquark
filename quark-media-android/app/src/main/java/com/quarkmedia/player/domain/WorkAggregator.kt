@@ -17,7 +17,14 @@ object WorkAggregator {
         """(?i)第\s*([零一二三四五六七八九十两\d]+)\s*[季期]|(?<![a-z0-9])s(?:eason)?[ ._-]*(\d{1,3})(?!\d)"""
     )
     private val episode = Regex(
-        """(?i)(?<![a-z])(?:episode|ep?)[ ._-]*(\d{1,5})(?!\d)|(?:第\s*)?(\d{1,4})\s*[集话話]"""
+        """(?i)(?<![a-z])(?:episode|ep?)[ ._-]*(\d{1,5})(?:\.\d+)?(?:\s*[、,&~～\-+]\s*(?:ep?\s*)?\d{1,5})*(?!\d)|""" +
+            """(?<![0-9.])(?:第\s*)?(\d{1,4})(?:\.\d+)?(?:\s*[、,&~～\-+]\s*\d{1,4})*\s*[集话話]"""
+    )
+    private val specialCut = Regex(
+        """(?i)导演剪辑版?|导剪版|加长版|未放送版?|未播出版?|特别版|特別版|director'?s?\s*cut|extended\s*(?:cut|edition)"""
+    )
+    private val bracketExtra = Regex(
+        """(?i)[\[\(【（][^\]\)】）]{0,40}?(?:${SourceResolver.extra.pattern})[^\]\)】）]{0,40}?[\]\)】）]"""
     )
     private val bracketEpisode = Regex(
         """(?i)[\[\(【（]\s*(?:ep?\s*)?(\d{1,4})(?:v\d)?(?:\s*(?:end|fin|完|完结))?\s*[\]\)】）]"""
@@ -47,18 +54,30 @@ object WorkAggregator {
             """无损|满血|特效字幕|硬字幕|软字幕|内封字幕|中文字幕|英文字幕|双音轨|多音轨|次世代|精校|""" +
             """国英双语|国粤双语|国粤英|国语|粤语|国配|日配|台配|国日|中字|中英字幕|中英双字|双语字幕|双字|""" +
             """简繁英|简英|繁英|简中|繁中|简日|繁日|简繁|简体|繁体|内封|内嵌|外挂|官中|双语|无水印|""" +
-            """高清|超清|蓝光|未删减版?|导演剪辑版?|导剪版|加长版|重制版?|修复版?|完整版?|纯享版|典藏版|收藏版)+(?![一-龥])"""
+            """高清|超清|蓝光|未删减版?|院线版?|导演剪辑版?|导剪版|加长版|重制版?|修复版?|完整版?|纯享版|典藏版|收藏版)+(?![一-龥])"""
     )
     private val hanzi = Regex("""[一-龥]""")
     private val kana = Regex("""[\u3040-\u30ff]""")
     private val latin = Regex("""[a-zA-Z]""")
     private val separators = Regex("""[\s._\-\[\]()【】《》]+""")
 
-    private class Clues(val title: String, val year: String?, val season: Int?, val episode: Int?, val extra: Boolean)
+    private class Clues(
+        val title: String,
+        val year: String?,
+        val season: Int?,
+        val episode: Int?,
+        val extra: Boolean,
+        val specialCut: Boolean = false
+    )
 
     private fun clues(stem: String, directory: Boolean = false): Clues {
         var name = Normalizer.normalize(stem, Normalizer.Form.NFKC)
-        val extra = !directory && SourceResolver.extra.containsMatchIn(name)
+        val hasSpecialCut = !directory && specialCut.containsMatchIn(name)
+        val hasExplicitEpisode = !directory && episode.containsMatchIn(name)
+        val extra = !directory && (
+            SourceResolver.extra.containsMatchIn(name) ||
+                (hasSpecialCut && hasExplicitEpisode)
+            )
         val date = year.find(name)?.value
         val seasonToken = season.find(name)
         val seasonNumber = seasonToken?.let {
@@ -97,13 +116,21 @@ object WorkAggregator {
                 }
             }
         }
+        if (extra) {
+            val withoutBracketExtra = name.replace(bracketExtra, " ")
+            if (withoutBracketExtra.replace(EpisodeParser.technical, " ").replace(technical, " ")
+                    .replace(separators, "").isNotEmpty()
+            ) {
+                name = withoutBracketExtra
+            }
+        }
         name = name.replace(EpisodeParser.technical, " ").replace(technical, " ")
         if (extra) name = name.replace("预告片", "预告").replace(SourceResolver.extra, " ")
         name = name.replace(SourceResolver.feature, " ").replace(separators, " ").trim()
         val numeric = number.matches(name)
         val index = epIndex ?: if (numeric && !directory) name.toIntOrNull() else null
         val title = name.takeUnless { numeric || directory && container.matches(it) }.orEmpty()
-        return Clues(title, date, seasonNumber, index, extra)
+        return Clues(title, date, seasonNumber, index, extra, hasSpecialCut)
     }
 
     internal fun isSeasonDirectory(name: String) = season.matches(name.trim())
@@ -261,8 +288,21 @@ object WorkAggregator {
     private fun split(
         videos: List<Video>, directory: Clues, owners: Map<String, LibraryItemEntity>, modeHint: String
     ): List<Group> {
-        val (extras, candidates) = videos.partition { it.clues.extra }
-        val features = extractSiblingEpisodes(candidates, directory, modeHint)
+        val (initialExtras, candidates) = videos.partition { it.clues.extra }
+        val resolvedCandidates = extractSiblingEpisodes(candidates, directory, modeHint)
+        // A director's/extended cut without an episode number sitting alongside regular episodes of the
+        // same TV series is a bonus cut (EXTRA), while movie director's cuts remain FEATURE/VERSION.
+        val episodicTitles = resolvedCandidates
+            .filter { it.clues.episode != null || it.clues.season != null }
+            .mapTo(hashSetOf()) { it.clues.title.ifEmpty { directory.title }.lowercase() }
+        val (tvCutExtras, features) = resolvedCandidates.partition { video ->
+            video.clues.specialCut && video.clues.episode == null &&
+                video.clues.title.ifEmpty { directory.title }.lowercase() in episodicTitles
+        }
+        val extras = initialExtras + tvCutExtras.map { video ->
+            val c = video.clues
+            Video(video.file, Clues(c.title, c.year, c.season, null, extra = true, specialCut = true))
+        }
 
         // If a show has explicit season 1 on some files and no season tag on others (with no season >= 2),
         // align untagged episodes to season 1 so they do not split into two cards.

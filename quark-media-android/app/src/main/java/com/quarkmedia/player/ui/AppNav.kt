@@ -50,7 +50,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
 private const val SMALL_VIDEO_THRESHOLD_BYTES = 30L * 1024L * 1024L
-private const val AGGREGATOR_REVISION = 5
+private const val AGGREGATOR_REVISION = 6
 private const val SOURCE_RECONCILE_REVISION = 1
 private const val TMDB_PARSER_REVISION = 2
 

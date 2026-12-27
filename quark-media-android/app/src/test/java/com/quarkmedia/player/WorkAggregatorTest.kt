@@ -371,6 +371,38 @@ class WorkAggregatorTest {
         assertEquals(listOf("ep:1", "ep:2", "ep:4"), kamen.workFiles.filter { it.role == WorkFileRole.EPISODE }.map { it.episodeGroupKey })
         assertEquals(1, kamen.workFiles.count { it.role == WorkFileRole.EXTRA })
 
+        // Real-world BDRip TV director's cut (multi-episode) & specials must attach as EXTRA while movie director's cut stays FEATURE/VERSION.
+        val kuugaFiles = files(
+            "[DBD-Raws][假面骑士空我][01][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "[DBD-Raws][假面骑士空我][02][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "[DBD-Raws][假面骑士空我][01、02话 导演剪辑版][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "[DBD-Raws][假面骑士空我][新春特别篇][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "[DBD-Raws][假面骑士空我][46.5话 特别篇][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "[DBD-Raws][假面骑士空我][SP01][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "[DBD-Raws][假面骑士空我][导演剪辑版][1080P][BDRip][HEVC-10bit][FLAC].mkv"
+        )
+        val kuuga = aggregate("假面骑士空我", kuugaFiles)
+        val kuugaWork = kuuga.works.single()
+        assertEquals(MediaType.TV, kuugaWork.mediaType)
+        assertEquals("假面骑士空我", kuugaWork.title)
+        assertEquals(2, kuugaWork.actualEpisodeCount)
+        assertEquals(2, kuuga.workFiles.count { it.role == WorkFileRole.EPISODE })
+        assertEquals(5, kuuga.workFiles.count { it.role == WorkFileRole.EXTRA })
+
+        // Even inside a shared container folder (not a dedicated show folder), title extraction attaches them to Kuuga.
+        val kuugaShared = aggregate("特摄", kuugaFiles)
+        assertEquals(1, kuugaShared.works.size)
+        assertEquals("假面骑士空我", kuugaShared.works.single().title)
+        assertEquals(5, kuugaShared.workFiles.count { it.role == WorkFileRole.EXTRA })
+
+        // Movie director's cut must remain a FEATURE / VERSION, never downgraded to EXTRA.
+        val movieCut = aggregate("电影", files("指环王1 导演剪辑版.mkv"))
+        assertEquals(MediaType.MOVIE, movieCut.works.single().mediaType)
+        assertEquals(WorkFileRole.FEATURE, movieCut.workFiles.single().role)
+        val movieTwoCuts = aggregate("指环王1", files("指环王1 院线版.mkv", "指环王1 导演剪辑版.mkv"))
+        assertEquals(1, movieTwoCuts.works.size)
+        assertTrue(movieTwoCuts.workFiles.all { it.role == WorkFileRole.VERSION })
+
         // Dash-separated anime fansub naming
         val ani = aggregate(
             "追番",

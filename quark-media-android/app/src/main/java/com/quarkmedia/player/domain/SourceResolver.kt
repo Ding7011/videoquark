@@ -37,7 +37,11 @@ sealed interface ResolvedSource {
 
 object SourceResolver {
     internal val extra = Regex(
-        """预告|trailer|teaser|preview|花絮|幕后|特辑|making|featurette|extra|bonus|sample|样片|clip|删减|彩蛋|(?<![a-z0-9])(?:pv\d*|cm\d*|ncop\d*|nced\d*|ncep\d*|menu\d*|creditless)(?![a-z0-9])|[\[\(【（]\s*(?:op|ed)\d*\s*[\]\)】）]""",
+        """预告|trailer|teaser|preview|花絮|幕后|特辑|making|featurette|extra|bonus|sample|样片|clip|删减|彩蛋|""" +
+            """(?:新春|新年|元旦|春节|圣诞|夏日|剧场)?(?:特别篇|特別篇)|总集篇|總集篇|番外篇?|特典|访谈|訪談|座谈会|座談會|""" +
+            """未放送|未播出|特别映像|特别影像|特別映像|特別影像|""" +
+            """(?<![a-z0-9])(?:pv\d*|cm\d*|ncop\d*|nced\d*|ncep\d*|menu\d*|creditless|sp\d+|tokuten\d*)(?![a-z0-9])|""" +
+            """[\[\(【（]\s*(?:op|ed|sp|special|ova|oad|tokuten)\s*\d*(?:\.\d+)?\s*[\]\)】）]""",
         RegexOption.IGNORE_CASE
     )
     internal val feature = Regex("正片|feature|完整版|主片", RegexOption.IGNORE_CASE)
