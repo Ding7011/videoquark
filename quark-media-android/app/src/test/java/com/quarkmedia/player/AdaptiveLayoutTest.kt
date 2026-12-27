@@ -1,5 +1,7 @@
 package com.quarkmedia.player
 
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.quarkmedia.player.ui.SettingsLeaveController
@@ -7,6 +9,9 @@ import com.quarkmedia.player.ui.theme.AdaptiveLayout
 import com.quarkmedia.player.ui.theme.DetailLayoutMode
 import com.quarkmedia.player.ui.theme.InWindowMenuBounds
 import com.quarkmedia.player.ui.theme.InWindowMenuInsets
+import com.quarkmedia.player.ui.theme.InWindowMenuPanelSpec
+import com.quarkmedia.player.ui.theme.InWindowMenuSwitchGroup
+import com.quarkmedia.player.ui.theme.computeInWindowPanelConstraints
 import com.quarkmedia.player.ui.theme.WindowWidthTier
 import com.quarkmedia.player.ui.theme.computeInWindowMenuOffset
 import org.junit.Assert.assertEquals
@@ -16,6 +21,78 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AdaptiveLayoutTest {
+
+    @Test
+    fun tabletPickerIsExactly340DpAndClampedAtRightInset() {
+        val anchor = InWindowMenuBounds(2400, 40, 2540, 136)
+        val insets = InWindowMenuInsets(0, 24, 48, 32)
+        val spec = InWindowMenuPanelSpec(targetWidthDp = 340.dp)
+        val limits = Density(2f).computeInWindowPanelConstraints(spec, 2480, 1408, 0)
+        assertEquals(680, limits.minWidth)
+        assertEquals(680, limits.maxWidth)
+        assertEquals(800, limits.maxHeight)
+        val offset = computeInWindowMenuOffset(
+            anchor, limits.maxWidth, limits.maxHeight, 2560, 1600, insets, 16, 8, spec.belowOnly
+        )
+        assertEquals(144, offset.y)
+        assertEquals(2560 - 48 - 16, offset.x + limits.maxWidth)
+    }
+
+    @Test
+    fun shortPickerShrinksBetweenCutoutsAndNeverMovesAboveAnchor() {
+        val anchor = InWindowMenuBounds(300, 24, 370, 72)
+        val insets = InWindowMenuInsets(48, 16, 40, 32)
+        val spec = InWindowMenuPanelSpec(targetWidthDp = 340.dp)
+        val limits = Density(1f).computeInWindowPanelConstraints(
+            spec, 420 - 48 - 40 - 16, 360 - 32 - 8 - 76, 0
+        )
+        assertEquals(316, limits.minWidth)
+        assertEquals(316, limits.maxWidth)
+        assertEquals(244, limits.maxHeight)
+        val offset = computeInWindowMenuOffset(
+            anchor, limits.maxWidth, limits.maxHeight, 420, 360, insets, 8, 4, spec.belowOnly
+        )
+        assertEquals(IntOffset(56, 76), offset)
+        assertEquals(320, offset.y + limits.maxHeight)
+        assertEquals(12, Density(1f).computeInWindowPanelConstraints(spec, 316, 12, 250).maxHeight)
+    }
+
+    @Test
+    fun moviePickerAllowsNaturalWidthWithinSafeRange() {
+        val spec = InWindowMenuPanelSpec(maxWidthDp = 320.dp, maxHeightDp = 360.dp)
+        for (room in listOf(150, 260, 640)) {
+            val limits = Density(1f).computeInWindowPanelConstraints(spec, room, 500, 0)
+            assertEquals(minOf(180, room), limits.minWidth)
+            assertEquals(minOf(320, room), limits.maxWidth)
+            assertEquals(360, limits.maxHeight)
+        }
+    }
+
+    @Test
+    fun allSixMenuSwitchesActivateOnlyTheOtherAnchor() {
+        val group = InWindowMenuSwitchGroup()
+        val activations = mutableListOf<Int>()
+        for (id in 0..2) {
+            group.register(id, { Rect(id * 80f, 0f, id * 80f + 64f, 48f) }) { activations.add(id) }
+        }
+        for (from in 0..2) {
+            assertNull(group.findSwitchTarget(72f, 24f, from))
+            for (to in 0..2) {
+                val target = group.findSwitchTarget(to * 80f + 32f, 24f, from)
+                assertTrue(activations.isEmpty())
+                if (from == to) {
+                    assertNull(target)
+                } else {
+                    requireNotNull(target).activate()
+                    assertEquals(listOf(to), activations)
+                    activations.clear()
+                }
+            }
+        }
+        group.unregister(1)
+        assertNull(group.findSwitchTarget(112f, 24f, 0))
+    }
+
 
     @Test
     fun widthTierAndNavigationRailBreakpoints() {

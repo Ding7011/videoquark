@@ -134,19 +134,20 @@ fun DetailScreen(
                     fileName = ep.entry.name
                 )
             }
-            is ResolvedSource.MovieFolder -> (source.features + source.extras).map { entry ->
+            is ResolvedSource.MovieFolder -> (source.features + source.extras).mapIndexed { index, entry ->
                 PlayerPickerItem(
                     id = entry.fid,
                     shortLabel = entry.name,
                     fullLabel = entry.name,
-                    fileName = entry.name
+                    fileName = entry.name,
+                    section = if (index < source.features.size) "正片版本" else "预告与花絮"
                 )
             }
             is ResolvedSource.SingleFile, null -> emptyList()
         }
     }
     val pickerTitle = if (page.source is ResolvedSource.MovieFolder) "版本" else "选集"
-    val pickerCompactGrid = page.source is ResolvedSource.Series
+    val pickerCompactGrid = page.source is ResolvedSource.Series || (page.source == null && mediaType == MediaType.TV)
 
     val saved = rememberSaveableStateHolder()
     val insets = if (fullscreen) Modifier else Modifier
@@ -259,6 +260,11 @@ fun DetailScreen(
                             pickerItems = pickerItems,
                             pickerCurrentIndex = playback.currentIndex,
                             pickerCompactGrid = pickerCompactGrid,
+                            pickerLoading = page.source == null && page.issue == null,
+                            pickerError = page.issue,
+                            onRetryPicker = model::manualRetry,
+                            pickerSeasonKey = activeWork?.workId ?: route.workId.ifBlank { route.fid },
+                            pickerPlayingExtra = playingExtra,
                             onSelectPickerItem = if (pickerItems.size > 1 || playingExtra || seasons.size > 1) model::selectItem else null
                         )
                         if (!fullscreen) {
@@ -940,7 +946,7 @@ private fun VersionList(entries: List<Entry>, selected: Int, select: (Int) -> Un
 }
 
 @Composable
-private fun VideoChoice(
+internal fun VideoChoice(
     label: String, description: String, current: Boolean, centered: Boolean,
     modifier: Modifier = Modifier, onClick: () -> Unit
 ) {

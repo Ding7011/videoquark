@@ -2,20 +2,14 @@ package com.quarkmedia.player.ui.player
 
 import android.media.AudioManager
 import android.view.accessibility.AccessibilityManager
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -24,13 +18,11 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -46,14 +38,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
+import com.quarkmedia.player.domain.Issue
+import com.quarkmedia.player.ui.VideoChoice
 import com.quarkmedia.player.ui.theme.AdaptiveLayout
+import com.quarkmedia.player.ui.theme.InWindowMenuPanelSpec
+import com.quarkmedia.player.ui.theme.InWindowMenuSwitchGroup
+import com.quarkmedia.player.ui.theme.KinoMenuPanelBox
 import com.quarkmedia.player.ui.theme.KinoMenuBox
 import com.quarkmedia.player.ui.theme.QuarkIcons
 import com.quarkmedia.player.ui.theme.QuarkInsets
@@ -82,7 +78,8 @@ data class PlayerPickerItem(
     val id: String,
     val shortLabel: String,
     val fullLabel: String,
-    val fileName: String
+    val fileName: String,
+    val section: String? = null
 )
 
 @Composable
@@ -111,37 +108,42 @@ internal fun PlayerGestureOverlay(
     onSelectPickerItem: ((Int) -> Unit)? = null,
     seasonLabels: List<String> = emptyList(),
     activeSeasonIndex: Int = -1,
-    onSelectSeason: ((Int) -> Unit)? = null
+    onSelectSeason: ((Int) -> Unit)? = null,
+    pickerLoading: Boolean = false,
+    pickerError: Issue? = null,
+    onRetryPicker: (() -> Unit)? = null,
+    pickerSeasonKey: String = "",
+    pickerPlayingExtra: Boolean = false
 ) {
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val foreground = lifecycle.isAtLeast(Lifecycle.State.STARTED)
     val talkBack = touchExplorationEnabled()
     val reducedMotion = rememberReducedMotion()
     val fadeMs = if (reducedMotion) 0 else 180
-    val drawerMs = if (reducedMotion) 0 else 220
     val screenWidth = LocalConfiguration.current.screenWidthDp.dp
     val edgeGuardDp = AdaptiveLayout.playerEdgeGuard(screenWidth)
-    val drawerWidth = minOf(320.dp, screenWidth * 0.85f)
-    val canOpenPicker = fullscreen && (pickerItems.size > 1 && onSelectPickerItem != null ||
-        seasonLabels.size > 1 && onSelectSeason != null)
+    val canOpenPicker = fullscreen && (
+        (pickerItems.size > 1 && onSelectPickerItem != null) ||
+            (pickerPlayingExtra && pickerItems.isNotEmpty() && onSelectPickerItem != null) ||
+            (seasonLabels.size > 1 && onSelectSeason != null)
+        )
     var visible by remember(fullscreen, enabled, foreground) { mutableStateOf(true) }
     var pressed by remember { mutableStateOf(false) }
     var qualityOpen by remember(fullscreen) { mutableStateOf(false) }
     var speedOpen by remember(fullscreen) { mutableStateOf(false) }
-    var drawerOpen by remember(fullscreen) { mutableStateOf(false) }
+    var pickerOpen by remember(fullscreen) { mutableStateOf(false) }
     var hud by remember { mutableStateOf<String?>(null) }
     var hint by remember { mutableStateOf<String?>(null) }
     var lastBoostText by remember { mutableStateOf("") }
     var lastHudText by remember { mutableStateOf("") }
-    if (!canOpenPicker && drawerOpen) drawerOpen = false
-    BackHandler(enabled = canOpenPicker && drawerOpen) { drawerOpen = false }
+    if (!canOpenPicker && pickerOpen) pickerOpen = false
     if (longPressSpeed != null) lastBoostText = "▶▶ ${formatPlaybackSpeed(longPressSpeed)} 倍速播放中"
     (hud ?: hint)?.let { lastHudText = it }
     val timeout = LocalAccessibilityManager.current?.calculateRecommendedTimeoutMillis(
         originalTimeoutMillis = 4_000L, containsIcons = true, containsText = true, containsControls = true
     ) ?: 4_000L
     val idle = !pressed && !progress.scrubbing && hud == null && longPressSpeed == null &&
-        !qualityOpen && !speedOpen && !drawerOpen
+        !qualityOpen && !speedOpen && !pickerOpen
     LaunchedEffect(playing, foreground, talkBack) {
         if (!playing || talkBack || !foreground) visible = true
     }
@@ -173,7 +175,7 @@ internal fun PlayerGestureOverlay(
         }
     }
     Box(Modifier.fillMaxSize()) {
-        if (enabled && foreground && !drawerOpen) {
+        if (enabled && foreground && !pickerOpen) {
             DisposableEffect(progress) {
                 onDispose {
                     progress.previewMs = null
@@ -190,7 +192,7 @@ internal fun PlayerGestureOverlay(
                 onHud = { hud = it }
             )
         }
-        val showChrome = (visible || talkBack || !enabled) && !drawerOpen
+        val showChrome = visible || talkBack || !enabled
         AnimatedVisibility(
             visible = showChrome && fullscreen,
             enter = fadeIn(tween(fadeMs)),
@@ -209,13 +211,21 @@ internal fun PlayerGestureOverlay(
                 setSpeedExpanded = { speedOpen = it },
                 onSelectSpeed = onSelectSpeed,
                 pickerTitle = pickerTitle,
-                onOpenPicker = if (canOpenPicker) {
-                    {
-                        qualityOpen = false
-                        speedOpen = false
-                        drawerOpen = true
-                    }
-                } else null,
+                pickerOpen = pickerOpen,
+                setPickerOpen = if (canOpenPicker) { open -> pickerOpen = open } else null,
+                pickerCompactGrid = pickerCompactGrid,
+                pickerContent = {
+                    FullscreenPickerPanelContent(
+                        pickerTitle, pickerItems, pickerCurrentIndex, pickerCompactGrid,
+                        seasonLabels, activeSeasonIndex, onSelectSeason,
+                        pickerLoading, pickerError, onRetryPicker, pickerSeasonKey,
+                        onSelect = { index ->
+                            pickerOpen = false
+                            onSelectPickerItem?.invoke(index)
+                        },
+                        onClose = { pickerOpen = false }
+                    )
+                },
                 onNextEpisode = onNextEpisode,
                 onExit = onToggleFullscreen,
                 modifier = Modifier.then(barTouch)
@@ -233,7 +243,7 @@ internal fun PlayerGestureOverlay(
             )
         }
         AnimatedVisibility(
-            visible = enabled && longPressSpeed != null && !drawerOpen,
+            visible = enabled && longPressSpeed != null && !pickerOpen,
             enter = fadeIn(tween(fadeMs)),
             exit = fadeOut(tween(fadeMs)),
             modifier = Modifier.align(Alignment.TopCenter)
@@ -251,7 +261,7 @@ internal fun PlayerGestureOverlay(
             )
         }
         AnimatedVisibility(
-            visible = enabled && (hud != null || hint != null) && !drawerOpen,
+            visible = enabled && (hud != null || hint != null) && !pickerOpen,
             enter = fadeIn(tween(fadeMs)),
             exit = fadeOut(tween(fadeMs)),
             modifier = Modifier.align(Alignment.Center)
@@ -262,45 +272,6 @@ internal fun PlayerGestureOverlay(
                     .semantics { liveRegion = LiveRegionMode.Polite }
                     .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(12.dp))
                     .padding(horizontal = 18.dp, vertical = 10.dp)
-            )
-        }
-        AnimatedVisibility(
-            visible = canOpenPicker && drawerOpen,
-            enter = fadeIn(tween(drawerMs)),
-            exit = fadeOut(tween(drawerMs)),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            Box(
-                Modifier.fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.36f))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClickLabel = "关闭${pickerTitle}抽屉",
-                        onClick = { drawerOpen = false }
-                    )
-            )
-        }
-        AnimatedVisibility(
-            visible = canOpenPicker && drawerOpen,
-            enter = slideInHorizontally(tween(drawerMs)) { it } + fadeIn(tween(drawerMs)),
-            exit = slideOutHorizontally(tween(drawerMs)) { it } + fadeOut(tween(drawerMs)),
-            modifier = Modifier.align(Alignment.CenterEnd)
-        ) {
-            FullscreenPickerDrawer(
-                title = pickerTitle,
-                items = pickerItems,
-                currentIndex = pickerCurrentIndex,
-                compactGrid = pickerCompactGrid,
-                seasonLabels = seasonLabels,
-                activeSeasonIndex = activeSeasonIndex,
-                onSelectSeason = onSelectSeason,
-                drawerWidth = drawerWidth,
-                onSelect = { index ->
-                    drawerOpen = false
-                    onSelectPickerItem?.invoke(index)
-                },
-                onClose = { drawerOpen = false }
             )
         }
     }
@@ -495,11 +466,15 @@ private fun FullscreenBar(
     setSpeedExpanded: (Boolean) -> Unit,
     onSelectSpeed: (Float) -> Unit,
     pickerTitle: String,
-    onOpenPicker: (() -> Unit)?,
+    pickerOpen: Boolean,
+    setPickerOpen: ((Boolean) -> Unit)?,
+    pickerCompactGrid: Boolean,
+    pickerContent: @Composable () -> Unit,
     onNextEpisode: (() -> Unit)?,
     onExit: () -> Unit,
     modifier: Modifier
 ) {
+    val menuGroup = remember { InWindowMenuSwitchGroup() }
     Row(
         modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color(0xD9000000), Color.Transparent)))
             .windowInsetsPadding(QuarkInsets.TopBar).padding(horizontal = 8.dp),
@@ -512,18 +487,31 @@ private fun FullscreenBar(
             title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
             color = Color.White, style = MaterialTheme.typography.titleMedium
         )
-        if (onOpenPicker != null) {
-            TextButton(
-                onClick = onOpenPicker,
-                modifier = Modifier.heightIn(min = 48.dp).semantics {
-                    contentDescription = "打开${pickerTitle}列表"
-                }
+        if (setPickerOpen != null) {
+            KinoMenuPanelBox(
+                expanded = pickerOpen,
+                onDismissRequest = { setPickerOpen(false) },
+                panelSpec = if (pickerCompactGrid) InWindowMenuPanelSpec(targetWidthDp = 340.dp)
+                    else InWindowMenuPanelSpec(maxWidthDp = 320.dp, maxHeightDp = 360.dp),
+                switchGroup = menuGroup,
+                onSwitchActivate = { setPickerOpen(true) },
+                panelContent = pickerContent
             ) {
-                Text(pickerTitle, color = Color.White)
+                TextButton(
+                    onClick = { setPickerOpen(true) },
+                    modifier = Modifier.heightIn(min = 48.dp).semantics {
+                        contentDescription = "打开${pickerTitle}列表"
+                    }
+                ) {
+                    Text(pickerTitle, color = Color.White)
+                    Icon(QuarkIcons.Down, null, Modifier.size(18.dp), tint = Color.White)
+                }
             }
         }
         SpeedMenuBox(
             expanded = speedExpanded,
+            switchGroup = menuGroup,
+            onSwitchActivate = { setSpeedExpanded(true) },
             selectedSpeed = selectedSpeed,
             onDismiss = { setSpeedExpanded(false) },
             onSelect = {
@@ -546,14 +534,12 @@ private fun FullscreenBar(
             KinoMenuBox(
                 expanded = expanded,
                 onDismissRequest = { setExpanded(false) },
+                switchGroup = menuGroup,
+                onSwitchActivate = { setExpanded(true) },
                 menuContent = {
                     labels.forEachIndexed { index, label ->
-                        DropdownMenuItem(
-                            text = { Text(label) },
-                            modifier = Modifier.semantics { this.selected = selected == index },
-                            trailingIcon = if (index == selected) {
-                                { Icon(QuarkIcons.Check, null, Modifier.size(18.dp)) }
-                            } else null,
+                        PlaybackMenuItem(
+                            label, selected == index,
                             onClick = {
                                 setExpanded(false)
                                 if (index != selected) onSelect(index)
@@ -580,159 +566,152 @@ private fun FullscreenBar(
 }
 
 @Composable
-private fun FullscreenPickerDrawer(
-    title: String,
-    items: List<PlayerPickerItem>,
-    currentIndex: Int,
-    compactGrid: Boolean,
-    seasonLabels: List<String> = emptyList(),
-    activeSeasonIndex: Int = -1,
-    onSelectSeason: ((Int) -> Unit)? = null,
-    drawerWidth: Dp,
+private fun PlaybackMenuItem(label: String, current: Boolean, onClick: () -> Unit) {
+    val palette = QuarkTheme.palette
+    DropdownMenuItem(
+        modifier = Modifier.semantics { selected = current },
+        text = {
+            Text(
+                label, Modifier.clearAndSetSemantics { contentDescription = label },
+                color = if (current) palette.brand else palette.ink,
+                fontWeight = if (current) FontWeight.Bold else null,
+                maxLines = 2, overflow = TextOverflow.Ellipsis
+            )
+        },
+        trailingIcon = if (current) {
+            { Icon(QuarkIcons.Check, null, Modifier.size(18.dp), tint = palette.brand) }
+        } else null,
+        onClick = onClick
+    )
+}
+
+@Composable
+private fun FullscreenPickerPanelContent(
+    pickerTitle: String,
+    pickerItems: List<PlayerPickerItem>,
+    pickerCurrentIndex: Int,
+    pickerCompactGrid: Boolean,
+    seasonLabels: List<String>,
+    activeSeasonIndex: Int,
+    onSelectSeason: ((Int) -> Unit)?,
+    pickerLoading: Boolean,
+    pickerError: Issue?,
+    onRetryPicker: (() -> Unit)?,
+    pickerSeasonKey: String,
     onSelect: (Int) -> Unit,
     onClose: () -> Unit
 ) {
     val palette = QuarkTheme.palette
-    val activeAccent = if (palette.isDark) palette.brand else Color(0xFFABC3FF)
-    val onActiveAccent = Color(0xFF101525)
-    val drawerBg = Color(0xE8101525)
-    val tileBg = Color.White.copy(alpha = 0.12f)
-    val tileBorder = Color.White.copy(alpha = 0.14f)
-    val activeFileName = items.getOrNull(currentIndex)?.fileName?.takeIf { it.isNotBlank() }
-
-    Column(
-        Modifier.width(drawerWidth)
-            .fillMaxHeight()
-            .background(drawerBg)
-            .border(0.5.dp, tileBorder)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = {}
-            )
-            .windowInsetsPadding(QuarkInsets.RailContent)
-            .padding(horizontal = 16.dp, vertical = 12.dp)
-    ) {
-        Row(
-            Modifier.fillMaxWidth().padding(bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                title,
-                Modifier.semantics { heading() },
-                style = MaterialTheme.typography.titleMedium,
-                color = Color.White
-            )
-            Text(
-                if (compactGrid) " · 共 ${items.size} 集" else " · 共 ${items.size} 项",
-                Modifier.weight(1f),
-                style = MaterialTheme.typography.bodySmall.tabular,
-                color = Color.White.copy(alpha = 0.72f)
-            )
-            IconButton(onClick = onClose, modifier = Modifier.size(QuarkSpacing.MinTouchTarget)) {
-                Icon(QuarkIcons.Clear, "关闭${title}", Modifier.size(20.dp), tint = Color.White.copy(alpha = 0.85f))
-            }
-        }
-        SeasonChoices(seasonLabels, activeSeasonIndex, onSelectSeason, dark = true)
-        HorizontalDivider(thickness = 0.5.dp, color = tileBorder)
-        if (compactGrid) {
-            val gridState = rememberLazyGridState(
-                initialFirstVisibleItemIndex = currentIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
-            )
-            LaunchedEffect(currentIndex, items.size) {
-                if (currentIndex in items.indices &&
-                    gridState.layoutInfo.visibleItemsInfo.none { it.index == currentIndex }
-                ) {
-                    gridState.scrollToItem(currentIndex)
-                }
-            }
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(56.dp),
-                state = gridState,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = PaddingValues(vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                itemsIndexed(items, key = { _, item -> item.id }) { index, item ->
-                    val selected = index == currentIndex
-                    val fg = if (selected) onActiveAccent else Color.White
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .heightIn(min = QuarkSpacing.MinTouchTarget)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (selected) activeAccent else tileBg)
-                            .selectable(selected = selected, role = Role.RadioButton) { onSelect(index) }
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (selected) Icon(QuarkIcons.Sound, null, Modifier.size(14.dp), tint = fg)
-                        Text(
-                            item.shortLabel,
-                            Modifier.clearAndSetSemantics { contentDescription = item.fullLabel },
-                            style = MaterialTheme.typography.labelLarge.tabular,
-                            color = fg,
-                            maxLines = 1,
-                            textAlign = TextAlign.Center,
-                            overflow = TextOverflow.Ellipsis
-                        )
+    BoxWithConstraints {
+        val short = maxHeight < 260.dp
+        val padding = if (short) 4.dp else 10.dp
+        val ready = !pickerLoading && pickerError == null
+        val file = pickerItems.getOrNull(pickerCurrentIndex)?.fileName
+        val width = if (pickerCompactGrid) maxWidth else {
+            val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+            val style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            remember(pickerItems, measurer, style, density, maxWidth) {
+                // Reserve room for the check icon and horizontal item padding.
+                with(density) {
+                    val limit = (maxWidth - 72.dp).roundToPx()
+                    var widest = 0
+                    for (item in pickerItems) {
+                        widest = maxOf(widest, measurer.measure(item.fullLabel, style, maxLines = 1).size.width)
+                        if (widest >= limit) break
                     }
-                }
-            }
-        } else {
-            val listState = rememberLazyListState(
-                initialFirstVisibleItemIndex = currentIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
-            )
-            LaunchedEffect(currentIndex, items.size) {
-                if (currentIndex in items.indices &&
-                    listState.layoutInfo.visibleItemsInfo.none { it.index == currentIndex }
-                ) {
-                    listState.scrollToItem(currentIndex)
-                }
-            }
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = PaddingValues(vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                itemsIndexed(items, key = { _, item -> item.id }) { index, item ->
-                    val selected = index == currentIndex
-                    val fg = if (selected) onActiveAccent else Color.White
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .heightIn(min = QuarkSpacing.MinTouchTarget)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (selected) activeAccent else tileBg)
-                            .selectable(selected = selected, role = Role.RadioButton) { onSelect(index) }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (selected) Icon(QuarkIcons.Sound, null, Modifier.size(15.dp), tint = fg)
-                        Text(
-                            item.shortLabel,
-                            Modifier.clearAndSetSemantics { contentDescription = item.fullLabel },
-                            style = MaterialTheme.typography.labelLarge,
-                            color = fg,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    (widest.toDp() + 72.dp).coerceIn(minWidth, maxWidth)
                 }
             }
         }
-        if (activeFileName != null) {
-            HorizontalDivider(thickness = 0.5.dp, color = tileBorder)
-            Text(
-                "当前文件：$activeFileName",
-                Modifier.fillMaxWidth().padding(top = 10.dp),
-                style = MaterialTheme.typography.bodySmall,
-                color = Color.White.copy(alpha = 0.72f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
+        Column(Modifier.width(width)) {
+            Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(pickerTitle, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    when {
+                        !ready -> ""
+                        pickerCompactGrid -> " · 共 ${pickerItems.size} 集"
+                        else -> " · 共 ${pickerItems.size} 项"
+                    },
+                    Modifier.weight(1f), color = palette.sub, style = MaterialTheme.typography.bodySmall.tabular
+                )
+                IconButton(onClick = onClose, modifier = Modifier.size(QuarkSpacing.MinTouchTarget)) {
+                    Icon(QuarkIcons.Clear, "关闭$pickerTitle", Modifier.size(20.dp))
+                }
+            }
+            if (seasonLabels.size > 1 && onSelectSeason != null) {
+                Box(Modifier.padding(horizontal = 12.dp)) {
+                    SeasonChoices(seasonLabels, activeSeasonIndex, onSelectSeason)
+                }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = palette.rule)
+            val body = Modifier.fillMaxWidth().weight(1f, fill = false)
+            when {
+                pickerLoading -> Box(body.height(112.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(Modifier.size(28.dp), color = palette.brand)
+                }
+                pickerError != null -> Column(
+                    body.padding(horizontal = 12.dp, vertical = padding),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(pickerError.message, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (onRetryPicker != null) TextButton(onClick = onRetryPicker) { Text("重试") }
+                }
+                pickerCompactGrid -> {
+                    val grid = rememberLazyGridState()
+                    LaunchedEffect(pickerSeasonKey, pickerCurrentIndex, pickerItems.size) {
+                        if (pickerCurrentIndex in pickerItems.indices) grid.scrollToItem(pickerCurrentIndex)
+                    }
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(52.dp), state = grid, modifier = body,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = padding),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        itemsIndexed(
+                            pickerItems,
+                            key = { index, item -> "${pickerSeasonKey}_${index}_${item.id}" }
+                        ) { index, item ->
+                            VideoChoice(item.shortLabel, item.fullLabel, index == pickerCurrentIndex, centered = true) {
+                                onSelect(index)
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    val list = rememberLazyListState()
+                    val grouped = remember(pickerItems) {
+                        pickerItems.mapNotNull { it.section }.filter { it.isNotBlank() }.distinct().size > 1
+                    }
+                    LaunchedEffect(pickerSeasonKey, pickerCurrentIndex, pickerItems.size) {
+                        if (pickerCurrentIndex in pickerItems.indices) list.scrollToItem(pickerCurrentIndex)
+                    }
+                    LazyColumn(modifier = body, state = list, contentPadding = PaddingValues(vertical = padding)) {
+                        itemsIndexed(
+                            pickerItems,
+                            key = { index, item -> "${pickerSeasonKey}_${index}_${item.id}" }
+                        ) { index, item ->
+                            if (grouped && !item.section.isNullOrBlank() &&
+                                item.section != pickerItems.getOrNull(index - 1)?.section
+                            ) {
+                                Text(
+                                    item.section, Modifier.padding(horizontal = 16.dp, vertical = 4.dp).semantics { heading() },
+                                    style = MaterialTheme.typography.labelMedium, color = palette.sub
+                                )
+                            }
+                            PlaybackMenuItem(item.fullLabel, index == pickerCurrentIndex) { onSelect(index) }
+                        }
+                    }
+                }
+            }
+            if (!short && ready && !file.isNullOrBlank()) {
+                HorizontalDivider(thickness = 0.5.dp, color = palette.rule)
+                Text(
+                    "当前文件：$file", Modifier.padding(horizontal = 12.dp, vertical = padding),
+                    style = MaterialTheme.typography.bodySmall, color = palette.sub,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
@@ -743,22 +722,18 @@ internal fun SpeedMenuBox(
     selectedSpeed: Float,
     onDismiss: () -> Unit,
     onSelect: (Float) -> Unit,
+    switchGroup: InWindowMenuSwitchGroup? = null,
+    onSwitchActivate: (() -> Unit)? = null,
     anchor: @Composable () -> Unit
 ) {
     KinoMenuBox(
         expanded = expanded,
         onDismissRequest = onDismiss,
+        switchGroup = switchGroup,
+        onSwitchActivate = onSwitchActivate,
         menuContent = {
             SPEED_OPTIONS.forEach { option ->
-                val current = option == selectedSpeed
-                DropdownMenuItem(
-                    text = { Text(formatPlaybackSpeed(option)) },
-                    modifier = Modifier.semantics { selected = current },
-                    trailingIcon = if (current) {
-                        { Icon(QuarkIcons.Check, null, Modifier.size(18.dp)) }
-                    } else null,
-                    onClick = { onSelect(option) }
-                )
+                PlaybackMenuItem(formatPlaybackSpeed(option), option == selectedSpeed) { onSelect(option) }
             }
         },
         anchor = anchor
@@ -876,7 +851,7 @@ private fun time(ms: Long): String {
 
 @Composable
 internal fun SeasonChoices(
-    labels: List<String>, selected: Int, select: ((Int) -> Unit)?, dark: Boolean = false
+    labels: List<String>, selected: Int, select: ((Int) -> Unit)?
 ) {
     if (labels.size < 2 || select == null) return
     val scroll = rememberLazyListState()
@@ -896,11 +871,7 @@ internal fun SeasonChoices(
                 label = {
                     Text(label, maxLines = 1, modifier = Modifier.widthIn(max = 210.dp),
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                },
-                colors = if (dark) FilterChipDefaults.filterChipColors(
-                    labelColor = Color.White, selectedContainerColor = Color(0xFFABC3FF),
-                    selectedLabelColor = Color(0xFF101525)
-                ) else FilterChipDefaults.filterChipColors()
+                }
             )
         }
     }

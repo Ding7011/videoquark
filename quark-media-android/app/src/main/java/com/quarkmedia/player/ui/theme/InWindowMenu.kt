@@ -32,6 +32,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
@@ -43,6 +44,8 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
@@ -95,12 +98,42 @@ internal class InWindowMenuState {
     }
 }
 
+data class InWindowMenuPanelSpec(
+    val targetWidthDp: Dp? = null,
+    val minWidthDp: Dp = 180.dp,
+    val maxWidthDp: Dp = 340.dp,
+    val maxHeightDp: Dp = 400.dp,
+    val belowOnly: Boolean = true
+)
+
+class InWindowMenuSwitchGroup {
+    class Target(val bounds: () -> Rect?, val activate: () -> Unit)
+    private val targets = mutableMapOf<Any, Target>()
+
+    fun register(id: Any, bounds: () -> Rect?, activate: () -> Unit) {
+        targets[id] = Target(bounds, activate)
+    }
+
+    fun unregister(id: Any) {
+        targets.remove(id)
+    }
+
+    fun findSwitchTarget(tapX: Float, tapY: Float, excludeId: Any): Target? {
+        val tap = Offset(tapX, tapY)
+        return targets.entries.firstOrNull { (id, target) ->
+            id != excludeId && target.bounds()?.contains(tap) == true
+        }?.value
+    }
+}
+
 internal class InWindowMenuEntry(
+    val panelSpec: InWindowMenuPanelSpec?,
+    val switchGroup: InWindowMenuSwitchGroup?,
     val id: Any,
     val bounds: MutableState<Rect?>,
     private val anchorCoordinates: () -> LayoutCoordinates?,
     val onDismiss: () -> Unit,
-    val content: @Composable ColumnScope.() -> Unit
+    val content: @Composable () -> Unit
 ) {
     fun refreshBounds(host: InWindowMenuState) {
         val coords = anchorCoordinates() ?: return
@@ -125,6 +158,21 @@ internal data class InWindowMenuInsets(
     val bottom: Int
 )
 
+internal fun Density.computeInWindowPanelConstraints(
+    spec: InWindowMenuPanelSpec,
+    horizontalRoom: Int,
+    spaceBelow: Int,
+    spaceAbove: Int
+): Constraints {
+    val width = minOf(horizontalRoom, (spec.targetWidthDp ?: spec.maxWidthDp).roundToPx())
+    val height = if (spec.belowOnly) spaceBelow else maxOf(spaceBelow, spaceAbove)
+    return Constraints(
+        minWidth = if (spec.targetWidthDp != null) width else minOf(width, spec.minWidthDp.roundToPx()),
+        maxWidth = width,
+        maxHeight = minOf(height, spec.maxHeightDp.roundToPx())
+    )
+}
+
 internal fun computeInWindowMenuOffset(
     anchor: InWindowMenuBounds,
     menuWidth: Int,
@@ -133,7 +181,8 @@ internal fun computeInWindowMenuOffset(
     containerHeight: Int,
     safeInsets: InWindowMenuInsets,
     marginPx: Int,
-    gapPx: Int
+    gapPx: Int,
+    belowOnly: Boolean = false
 ): IntOffset {
     val safeLeft = maxOf(marginPx, safeInsets.left + marginPx)
     val safeRight = (containerWidth - maxOf(marginPx, safeInsets.right + marginPx)).coerceAtLeast(safeLeft)
@@ -150,6 +199,7 @@ internal fun computeInWindowMenuOffset(
     val x = preferredX.coerceIn(safeLeft, maxX)
 
     val belowY = anchor.bottom + gapPx
+    if (belowOnly) return IntOffset(x, belowY)
     val aboveY = anchor.top - gapPx - menuHeight
     val spaceBelow = safeBottom - belowY
     val spaceAbove = (anchor.top - gapPx) - safeTop
@@ -190,20 +240,74 @@ fun KinoMenuBox(
     menuContent: @Composable ColumnScope.() -> Unit,
     anchor: @Composable () -> Unit
 ) {
-    val host = LocalInWindowMenuState.current
-    if (host == null) {
+    KinoMenuBox(expanded, onDismissRequest, modifier, null, null, menuContent, anchor)
+}
+
+@Composable
+fun KinoMenuBox(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    switchGroup: InWindowMenuSwitchGroup? = null,
+    onSwitchActivate: (() -> Unit)? = null,
+    menuContent: @Composable ColumnScope.() -> Unit,
+    anchor: @Composable () -> Unit
+) {
+    if (LocalInWindowMenuState.current == null) {
         Box(modifier) {
             anchor()
             DropdownMenu(expanded = expanded, onDismissRequest = onDismissRequest, content = menuContent)
         }
         return
     }
+    MenuAnchor(expanded, onDismissRequest, modifier, null, switchGroup, onSwitchActivate, {
+        Column(
+            modifier = Modifier.width(IntrinsicSize.Max).verticalScroll(rememberScrollState()).padding(vertical = 6.dp),
+            content = menuContent
+        )
+    }, anchor)
+}
+
+@Composable
+fun KinoMenuPanelBox(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    panelSpec: InWindowMenuPanelSpec,
+    modifier: Modifier = Modifier,
+    switchGroup: InWindowMenuSwitchGroup? = null,
+    onSwitchActivate: (() -> Unit)? = null,
+    panelContent: @Composable () -> Unit,
+    anchor: @Composable () -> Unit
+) {
+    if (LocalInWindowMenuState.current == null) {
+        Box(modifier) { anchor() }
+        return
+    }
+    MenuAnchor(expanded, onDismissRequest, modifier, panelSpec, switchGroup, onSwitchActivate,
+        panelContent, anchor)
+}
+
+@Composable
+private fun MenuAnchor(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    modifier: Modifier,
+    panelSpec: InWindowMenuPanelSpec?,
+    switchGroup: InWindowMenuSwitchGroup?,
+    onSwitchActivate: (() -> Unit)?,
+    menuContent: @Composable () -> Unit,
+    anchor: @Composable () -> Unit
+) {
+    val host = checkNotNull(LocalInWindowMenuState.current) { "MenuAnchor requires InWindowMenuHost" }
     val currentDismiss by rememberUpdatedState(onDismissRequest)
     val currentContent by rememberUpdatedState(menuContent)
     val boundsState = remember { mutableStateOf<Rect?>(null) }
     val coordsRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
-    val entry = remember(host) {
+    val currentActivate by rememberUpdatedState(onSwitchActivate)
+    val entry = remember(host, panelSpec, switchGroup) {
         InWindowMenuEntry(
+            panelSpec = panelSpec,
+            switchGroup = switchGroup,
             id = Any(),
             bounds = boundsState,
             anchorCoordinates = { coordsRef[0] },
@@ -212,7 +316,16 @@ fun KinoMenuBox(
         )
     }
 
-    DisposableEffect(host, expanded) {
+    if (switchGroup != null && onSwitchActivate != null) {
+        DisposableEffect(entry) {
+            switchGroup.register(entry.id, { coordsRef[0]?.let(host::boundsFor) }) {
+                currentActivate?.invoke()
+            }
+            onDispose { switchGroup.unregister(entry.id) }
+        }
+    }
+
+    DisposableEffect(entry, expanded) {
         if (expanded) {
             host.show(entry)
         } else {
@@ -258,6 +371,7 @@ private fun InWindowMenuOverlay(
         right = anchorRect.right.roundToInt(),
         bottom = anchorRect.bottom.roundToInt()
     )
+    val spec = entry.panelSpec
     val palette = QuarkTheme.palette
 
     Box(Modifier.fillMaxSize()) {
@@ -269,13 +383,20 @@ private fun InWindowMenuOverlay(
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         down.consume()
-                        var event = awaitPointerEvent()
-                        while (event.changes.any { it.pressed }) {
-                            event.changes.forEach { it.consume() }
-                            event = awaitPointerEvent()
-                        }
-                        event.changes.forEach { it.consume() }
-                        onDismiss()
+                        var tap = true
+                        var up = down.position
+                        do {
+                            val event = awaitPointerEvent()
+                            for (change in event.changes) {
+                                up = change.position
+                                if (change.id != down.id || (up - down.position).getDistance() >= viewConfiguration.touchSlop) {
+                                    tap = false
+                                }
+                                change.consume()
+                            }
+                        } while (event.changes.any { it.pressed })
+                        val target = if (tap) entry.switchGroup?.findSwitchTarget(up.x, up.y, entry.id) else null
+                        if (target != null) target.activate() else onDismiss()
                     }
                 }
         )
@@ -284,7 +405,7 @@ private fun InWindowMenuOverlay(
             content = {
                 Surface(
                     modifier = Modifier
-                        .widthIn(min = 136.dp, max = 300.dp)
+                        .then(if (spec == null) Modifier.widthIn(min = 136.dp, max = 300.dp) else Modifier)
                         .pointerInput(entry.id) {
                             awaitPointerEventScope {
                                 while (true) {
@@ -299,13 +420,7 @@ private fun InWindowMenuOverlay(
                     shadowElevation = 10.dp,
                     border = BorderStroke(0.5.dp, palette.rule)
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .width(IntrinsicSize.Max)
-                            .verticalScroll(rememberScrollState())
-                            .padding(vertical = 6.dp),
-                        content = entry.content
-                    )
+                    entry.content()
                 }
             }
         ) { measurables, constraints ->
@@ -319,20 +434,17 @@ private fun InWindowMenuOverlay(
             val safeBottom = (containerH - maxOf(marginPx, safeInsets.bottom + marginPx)).coerceAtLeast(safeTop)
             val spaceBelow = (safeBottom - (anchor.bottom + gapPx)).coerceAtLeast(0)
             val spaceAbove = ((anchor.top - gapPx) - safeTop).coerceAtLeast(0)
-            val totalVertical = (safeBottom - safeTop).coerceAtLeast(0)
-            val maxMenuH = minOf(totalVertical, 420.dp.roundToPx())
-            val minMenuH = minOf(totalVertical, 160.dp.roundToPx())
-            val verticalRoom = maxOf(spaceBelow, spaceAbove).coerceIn(minMenuH, maxMenuH)
-            val horizontalRoom = (safeRight - safeLeft).coerceAtMost(320.dp.roundToPx()).coerceAtLeast(0)
-
-            val placeable = measurables.first().measure(
-                Constraints(
-                    minWidth = 0,
-                    maxWidth = horizontalRoom,
-                    minHeight = 0,
-                    maxHeight = verticalRoom
-                )
-            )
+            val menuConstraints = if (spec != null) {
+                computeInWindowPanelConstraints(spec, safeRight - safeLeft, spaceBelow, spaceAbove)
+            } else {
+                val totalVertical = (safeBottom - safeTop).coerceAtLeast(0)
+                val maxMenuH = minOf(totalVertical, 420.dp.roundToPx())
+                val minMenuH = minOf(totalVertical, 160.dp.roundToPx())
+                val verticalRoom = maxOf(spaceBelow, spaceAbove).coerceIn(minMenuH, maxMenuH)
+                val horizontalRoom = (safeRight - safeLeft).coerceAtMost(320.dp.roundToPx()).coerceAtLeast(0)
+                Constraints(maxWidth = horizontalRoom, maxHeight = verticalRoom)
+            }
+            val placeable = measurables.first().measure(menuConstraints)
             val offset = computeInWindowMenuOffset(
                 anchor = anchor,
                 menuWidth = placeable.width,
@@ -341,7 +453,8 @@ private fun InWindowMenuOverlay(
                 containerHeight = containerH,
                 safeInsets = safeInsets,
                 marginPx = marginPx,
-                gapPx = gapPx
+                gapPx = gapPx,
+                belowOnly = spec?.belowOnly == true
             )
             layout(containerW, containerH) {
                 placeable.place(offset.x, offset.y)

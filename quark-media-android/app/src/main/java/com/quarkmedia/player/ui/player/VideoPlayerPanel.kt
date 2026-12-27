@@ -88,7 +88,12 @@ fun VideoPlayerPanel(
     onSelectPickerItem: ((Int) -> Unit)? = null,
     seasonLabels: List<String> = emptyList(),
     activeSeasonIndex: Int = -1,
-    onSelectSeason: ((Int) -> Unit)? = null
+    onSelectSeason: ((Int) -> Unit)? = null,
+    pickerLoading: Boolean = false,
+    pickerError: Issue? = null,
+    onRetryPicker: (() -> Unit)? = null,
+    pickerSeasonKey: String = "",
+    pickerPlayingExtra: Boolean = false
 ) {
     val player = playbackSession.playerFlow.collectAsStateWithLifecycle().value
     val status by playbackSession.status.collectAsStateWithLifecycle()
@@ -188,6 +193,11 @@ fun VideoPlayerPanel(
                 pickerItems = pickerItems,
                 pickerCurrentIndex = pickerCurrentIndex,
                 pickerCompactGrid = pickerCompactGrid,
+                pickerLoading = pickerLoading,
+                pickerError = pickerError,
+                onRetryPicker = onRetryPicker,
+                pickerSeasonKey = pickerSeasonKey,
+                pickerPlayingExtra = pickerPlayingExtra,
                 seasonLabels = seasonLabels,
                 activeSeasonIndex = activeSeasonIndex,
                 onSelectSeason = onSelectSeason,
