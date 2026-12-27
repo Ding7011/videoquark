@@ -49,7 +49,11 @@ class ParsedLibraryTitle(
     val explicitSeasonNumber: Int? = null
 )
 
-data class TmdbQuery(val query: String, val year: String = "") {
+data class TmdbQuery(
+    val query: String,
+    val year: String = "",
+    val theatricalFallback: Boolean = false
+) {
     override fun toString() = "TmdbQuery"
 }
 
@@ -205,14 +209,17 @@ object TmdbNameParser {
             " "
         }
         val title = cleanTags(name).replace(cjkSeasonToken, " ").replace(separators, " ").trim()
-        val candidates = linkedSetOf<TmdbQuery>()
-        fun add(query: String, year: String = "") {
-            if (query.isNotEmpty()) candidates.add(TmdbQuery(query, year))
+        val seen = hashSetOf<Pair<String, String>>()
+        val candidates = mutableListOf<TmdbQuery>()
+        fun add(query: String, year: String = "", theatricalFallback: Boolean = false) {
+            if (query.isNotEmpty() && seen.add(query to year)) {
+                candidates.add(TmdbQuery(query, year, theatricalFallback))
+            }
         }
-        fun addWithOptionalYear(query: String, year: String?) {
+        fun addWithOptionalYear(query: String, year: String?, theatricalFallback: Boolean = false) {
             if (query.isEmpty()) return
-            if (!year.isNullOrEmpty()) add(query, year)
-            add(query)
+            if (!year.isNullOrEmpty()) add(query, year, theatricalFallback)
+            add(query, "", theatricalFallback)
         }
         val (japanese, other) = aliases.sortedByDescending { it.length }.partition(kana::containsMatchIn)
         if (title.isEmpty()) {
@@ -220,11 +227,13 @@ object TmdbNameParser {
             japanese.forEach { addWithOptionalYear(it, bracketYear) }
             meaningfulCjk.sortedByDescending { it.length }.forEach {
                 addWithOptionalYear(it, bracketYear)
-                stripTheatricalMarker(it)?.let { stripped -> addWithOptionalYear(stripped, bracketYear) }
+                stripTheatricalMarker(it)?.let { stripped ->
+                    addWithOptionalYear(stripped, bracketYear, theatricalFallback = true)
+                }
             }
             other.filterNot { bracketNoise.matches(it) }.forEach { addWithOptionalYear(it, bracketYear) }
             noiseCjk.forEach { addWithOptionalYear(it, bracketYear) }
-            return candidates.toList()
+            return candidates
         }
         japanese.forEach { add(it) }
         val inlineYear = (yearToken.find(title) ?: yearSuffix.find(title))?.groupValues?.get(1)
@@ -245,14 +254,14 @@ object TmdbNameParser {
             add(title)
             title
         }
-        stripTheatricalMarker(baseTitle)?.let { addWithOptionalYear(it, effectiveYear) }
+        stripTheatricalMarker(baseTitle)?.let { addWithOptionalYear(it, effectiveYear, theatricalFallback = true) }
         for (part in splitBilingualParts(baseTitle)) {
             addWithOptionalYear(part, effectiveYear)
-            stripTheatricalMarker(part)?.let { addWithOptionalYear(it, effectiveYear) }
+            stripTheatricalMarker(part)?.let { addWithOptionalYear(it, effectiveYear, theatricalFallback = true) }
         }
         other.forEach { add(it) }
         add(title.substringBefore(':').substringBefore('：').trim())
-        return candidates.toList()
+        return candidates
     }
 
     fun sourceNameHash(rawName: String): String =
@@ -496,6 +505,12 @@ class TmdbClient internal constructor(
     private fun endpoint(path: String) = "https://$allowedApiHost/3/$path".toHttpUrl().newBuilder()
         .addQueryParameter("language", "zh-CN")
 
+    private class MergedMultiQuery(
+        val query: String,
+        val year: String,
+        val theatricalFallback: Boolean
+    )
+
     suspend fun matchMedia(mediaType: String, rawName: String): TmdbLookupResult {
         if (!MediaType.isValid(mediaType)) return TmdbLookupResult.TransientError
         return try {
@@ -504,18 +519,26 @@ class TmdbClient internal constructor(
             val isLaterSeason = tv && (title.explicitSeasonNumber ?: 0) >= 2
             val rawQueries = TmdbNameParser.searchCandidates(if (tv) title.mainTitle else title.title)
             if (rawQueries.isEmpty()) return TmdbLookupResult.TransientError
-            val expectedYear = rawQueries.firstNotNullOfOrNull { it.year.takeIf(String::isNotEmpty) }?.toIntOrNull()
+            // Movie-only theatrical-stripped fallbacks must never be used in TV single-type search.
+            val scopedQueries = if (tv) rawQueries.filterNot { it.theatricalFallback } else rawQueries
+            if (scopedQueries.isEmpty()) return TmdbLookupResult.NoMatch
+            val expectedYear = scopedQueries.firstNotNullOfOrNull { it.year.takeIf(String::isNotEmpty) }?.toIntOrNull()
             val queries = if (isLaterSeason) {
-                val dedup = linkedSetOf<TmdbQuery>()
-                for (q in rawQueries) dedup.add(TmdbQuery(q.query, ""))
-                dedup.toList()
+                val seen = hashSetOf<String>()
+                scopedQueries.mapNotNull { q ->
+                    if (seen.add(q.query)) TmdbQuery(q.query, "", q.theatricalFallback) else null
+                }
             } else {
-                rawQueries
+                scopedQueries
             }
+            val allNormQueries = queries.mapTo(hashSetOf()) { normalizeTitle(it.query) }.apply { remove("") }
+            val strippedTheatricalNorms = queries
+                .filter { it.theatricalFallback }
+                .mapTo(hashSetOf()) { normalizeTitle(it.query) }
+                .apply { remove("") }
             val seasonNumber = if (tv) title.seasonNumber else 1
-            val seasonCache = mutableMapOf<Pair<String, Int>, SeasonOutcome>()
-            val seasonProbes = intArrayOf(0)
-            var weakFallback: Pair<SingleTypeCandidate, List<SingleTypeCandidate>>? = null
+            val laterSeasonState = LaterSeasonLookupState()
+            var deferred: Pair<SingleTypeCandidate, List<SingleTypeCandidate>>? = null
 
             for ((index, candidate) in queries.withIndex()) {
                 val (query, year) = candidate
@@ -527,24 +550,33 @@ class TmdbClient internal constructor(
                 val results = get(url.build())?.optJSONArray("results") ?: return TmdbLookupResult.TransientError
                 if (results.length() == 0) continue
 
-                val ranked = rankSingleTypeHits(results, query, expectedYear, isLaterSeason)
+                val ranked = rankSingleTypeHits(results, query, expectedYear, isLaterSeason, allNormQueries)
                 if (ranked.isEmpty()) {
                     val hasAnyObject = (0 until results.length()).any { results.optJSONObject(it) != null }
                     if (hasAnyObject) return TmdbLookupResult.TransientError
                     continue
                 }
                 val top = ranked.first()
-                val hasMoreCandidates = index < queries.lastIndex
+                val remaining = queries.drop(index + 1)
+                val hasMoreCandidates = remaining.isNotEmpty()
                 val normQuery = normalizeTitle(query)
-                val hasDistinctTextFallback = hasMoreCandidates &&
-                    queries.drop(index + 1).any { normalizeTitle(it.query) != normQuery }
+                val hasDistinctTextFallback = remaining.any { normalizeTitle(it.query) != normQuery }
+                val hasRemainingTheatricalFallback = remaining.any { it.theatricalFallback }
 
-                if (hasMoreCandidates && top.hasTitleFields && !top.exactTitle && top.yearConflict) {
+                if (isSingleTypeYearConflictReject(top)) {
                     continue
                 }
-                if (hasMoreCandidates && !isStrongSingleTypeHit(top, isLaterSeason, hasDistinctTextFallback)) {
-                    if (weakFallback == null || top.totalScore > weakFallback.first.totalScore) {
-                        weakFallback = top to ranked
+                val immediate = isImmediateSingleTypeAccept(
+                    top = top,
+                    isLaterSeason = isLaterSeason,
+                    hasMoreCandidates = hasMoreCandidates,
+                    hasDistinctTextFallback = hasDistinctTextFallback,
+                    hasRemainingTheatricalFallback = hasRemainingTheatricalFallback,
+                    strippedTheatricalNorms = strippedTheatricalNorms
+                )
+                if (!immediate) {
+                    if (deferred == null || isBetterDeferredSingle(top, deferred.first)) {
+                        deferred = top to ranked
                     }
                     continue
                 }
@@ -556,15 +588,14 @@ class TmdbClient internal constructor(
                     isLaterSeason = isLaterSeason,
                     seasonNumber = seasonNumber,
                     expectedYear = expectedYear,
-                    seasonCache = seasonCache,
-                    seasonProbes = seasonProbes
+                    state = laterSeasonState
                 )) {
                     is TmdbLookupResult.Matched, TmdbLookupResult.TransientError -> return resolved
                     else -> continue
                 }
             }
 
-            weakFallback?.let { (_, ranked) ->
+            deferred?.let { (_, ranked) ->
                 when (val resolved = finalizeSingleTypeMatch(
                     ranked = ranked,
                     mediaType = mediaType,
@@ -572,8 +603,7 @@ class TmdbClient internal constructor(
                     isLaterSeason = isLaterSeason,
                     seasonNumber = seasonNumber,
                     expectedYear = expectedYear,
-                    seasonCache = seasonCache,
-                    seasonProbes = seasonProbes
+                    state = laterSeasonState
                 )) {
                     is TmdbLookupResult.Matched, TmdbLookupResult.TransientError -> return resolved
                     else -> Unit
@@ -599,30 +629,48 @@ class TmdbClient internal constructor(
             val hasSeasonClue = parsed.explicitSeasonNumber != null || parsed.mainTitle != parsed.title ||
                 EPISODE_CLUE.containsMatchIn(rawName)
             val isLaterSeasonForTv = (parsed.explicitSeasonNumber ?: 0) >= 2
-            val rawCandidates = linkedSetOf<TmdbQuery>().apply {
+            val rawCandidates = mutableListOf<TmdbQuery>().apply {
                 addAll(TmdbNameParser.searchCandidates(parsed.mainTitle))
                 if (parsed.mainTitle != parsed.title) {
                     addAll(TmdbNameParser.searchCandidates(parsed.title))
                 }
-            }.toList()
+            }
             if (rawCandidates.isEmpty()) return TmdbLookupResult.NoMatch
 
             val fallbackYear = rawCandidates.firstNotNullOfOrNull { it.year.takeIf(String::isNotEmpty) }
-            val mergedQueries = linkedMapOf<String, String>()
+            val mergedMap = linkedMapOf<String, MergedMultiQuery>()
             for (candidate in rawCandidates) {
-                val prev = mergedQueries[candidate.query]
-                if (prev == null || (prev.isEmpty() && candidate.year.isNotEmpty())) {
-                    mergedQueries[candidate.query] = candidate.year
+                val prev = mergedMap[candidate.query]
+                if (prev == null) {
+                    mergedMap[candidate.query] = MergedMultiQuery(
+                        candidate.query, candidate.year, candidate.theatricalFallback
+                    )
+                } else {
+                    val year = if (prev.year.isEmpty() && candidate.year.isNotEmpty()) candidate.year else prev.year
+                    mergedMap[candidate.query] = MergedMultiQuery(
+                        candidate.query, year, prev.theatricalFallback && candidate.theatricalFallback
+                    )
                 }
             }
-            val queryEntries = mergedQueries.entries.toList()
-            val seasonCache = mutableMapOf<Pair<String, Int>, SeasonOutcome>()
-            val seasonProbes = intArrayOf(0)
-            var weakFallback: Triple<ScoredHit, List<ScoredHit>, Int?>? = null
+            val queryEntries = mergedMap.values.filterNot {
+                // Skip movie-only theatrical fallbacks when TV is locked against reclassification.
+                it.theatricalFallback && preferredMediaType == MediaType.TV && !allowReclassify
+            }
+            if (queryEntries.isEmpty()) return TmdbLookupResult.NoMatch
+            val allNonFallbackNormQueries = queryEntries
+                .filterNot { it.theatricalFallback }
+                .mapTo(hashSetOf()) { normalizeTitle(it.query) }
+                .apply { remove("") }
+            val strippedTheatricalNorms = queryEntries
+                .filter { it.theatricalFallback }
+                .mapTo(hashSetOf()) { normalizeTitle(it.query) }
+                .apply { remove("") }
+            val laterSeasonState = LaterSeasonLookupState()
+            var deferred: Triple<ScoredHit, List<ScoredHit>, Int?>? = null
 
             for ((index, entry) in queryEntries.withIndex()) {
-                val query = entry.key
-                val queryYear = entry.value
+                val query = entry.query
+                val queryYear = entry.year
                 val url = endpoint("search/multi")
                     .addQueryParameter("query", query)
                     .addQueryParameter("include_adult", "false")
@@ -638,6 +686,8 @@ class TmdbClient internal constructor(
                     val kind = obj.text("media_type") ?: continue
                     // Always filter out people and unsupported media_type entries first.
                     if (kind != MediaType.MOVIE && kind != MediaType.TV) continue
+                    // Movie-only theatrical fallback queries must never match or reclassify to TV.
+                    if (entry.theatricalFallback && kind != MediaType.MOVIE) continue
                     val id = obj.text("id")?.takeIf(ID::matches) ?: continue
                     scored.add(
                         scoreMultiHit(
@@ -649,18 +699,28 @@ class TmdbClient internal constructor(
                             hasSeasonClue = hasSeasonClue,
                             isLaterSeason = kind == MediaType.TV && isLaterSeasonForTv,
                             preferredMediaType = preferredMediaType,
-                            filteredRank = filteredRank++
+                            filteredRank = filteredRank++,
+                            allNonFallbackNormQueries = allNonFallbackNormQueries
                         )
                     )
                 }
                 if (scored.isEmpty()) continue
 
                 val chosen = chooseMultiHit(scored, preferredMediaType, allowReclassify) ?: continue
-                val hasMoreQueries = index < queryEntries.lastIndex
-                val isStrong = !chosen.hasTitleFields || (chosen.titleScore >= 35 && !chosen.yearConflict)
-                if (hasMoreQueries && !isStrong) {
-                    if (!chosen.yearConflict && (weakFallback == null || chosen.totalScore > weakFallback.first.totalScore)) {
-                        weakFallback = Triple(chosen, scored, targetYear)
+                val remaining = queryEntries.drop(index + 1)
+                val hasMoreQueries = remaining.isNotEmpty()
+                val hasRemainingTheatricalFallback = remaining.any { it.theatricalFallback }
+
+                if (isMultiYearConflictReject(chosen)) continue
+                val immediate = isImmediateMultiAccept(
+                    hit = chosen,
+                    hasMoreQueries = hasMoreQueries,
+                    hasRemainingTheatricalFallback = hasRemainingTheatricalFallback,
+                    strippedTheatricalNorms = strippedTheatricalNorms
+                )
+                if (!immediate) {
+                    if (deferred == null || isBetterDeferredMulti(chosen, deferred.first)) {
+                        deferred = Triple(chosen, scored, targetYear)
                     }
                     continue
                 }
@@ -673,15 +733,39 @@ class TmdbClient internal constructor(
                     seasonNumber = parsed.seasonNumber,
                     isLaterSeasonForTv = isLaterSeasonForTv,
                     targetYear = targetYear,
-                    seasonCache = seasonCache,
-                    seasonProbes = seasonProbes
+                    state = laterSeasonState
                 )) {
                     is TmdbLookupResult.Matched, TmdbLookupResult.TransientError -> return resolved
-                    else -> continue
+                    else -> {
+                        if (chosen.mediaType == MediaType.TV && isLaterSeasonForTv && preferredMediaType == MediaType.MOVIE) {
+                            val movieFallback = chooseMultiHit(
+                                scored.filter { it.mediaType == MediaType.MOVIE },
+                                preferredMediaType,
+                                allowReclassify = false
+                            )
+                            if (movieFallback != null &&
+                                !isMultiYearConflictReject(movieFallback) &&
+                                (!movieFallback.hasTitleFields || movieFallback.titleScore >= 15 || movieFallback.exactYearMatch)
+                            ) {
+                                if (isImmediateMultiAccept(
+                                        movieFallback, hasMoreQueries, hasRemainingTheatricalFallback, strippedTheatricalNorms
+                                    )
+                                ) {
+                                    return TmdbLookupResult.Matched(
+                                        metadata(movieFallback.hit, movieFallback.id, 1, null, MediaType.MOVIE)
+                                    )
+                                }
+                                if (deferred == null || isBetterDeferredMulti(movieFallback, deferred.first)) {
+                                    deferred = Triple(movieFallback, scored.filter { it.mediaType == MediaType.MOVIE }, targetYear)
+                                }
+                            }
+                        }
+                        continue
+                    }
                 }
             }
 
-            weakFallback?.let { (chosen, scored, targetYear) ->
+            deferred?.let { (chosen, scored, targetYear) ->
                 when (val resolved = finalizeMultiMatch(
                     chosen = chosen,
                     scored = scored,
@@ -690,8 +774,7 @@ class TmdbClient internal constructor(
                     seasonNumber = parsed.seasonNumber,
                     isLaterSeasonForTv = isLaterSeasonForTv,
                     targetYear = targetYear,
-                    seasonCache = seasonCache,
-                    seasonProbes = seasonProbes
+                    state = laterSeasonState
                 )) {
                     is TmdbLookupResult.Matched, TmdbLookupResult.TransientError -> return resolved
                     else -> Unit
@@ -899,13 +982,18 @@ class TmdbClient internal constructor(
         return codes.toList()
     }
 
+    private class LaterSeasonLookupState {
+        val cache = mutableMapOf<Pair<String, Int>, SeasonOutcome>()
+        var probesUsed: Int = 0
+        var rejectedAny: Boolean = false
+    }
+
     private class LaterSeasonCandidate(
         val hit: JSONObject,
         val id: String,
         val exactTitle: Boolean,
-        val titleScore: Int,
         val credibleTitle: Boolean,
-        val totalScore: Int
+        val yearConflict: Boolean
     )
 
     private sealed interface LaterSeasonPick {
@@ -918,42 +1006,51 @@ class TmdbClient internal constructor(
         candidates: List<LaterSeasonCandidate>,
         seasonNumber: Int,
         expectedYear: Int?,
-        seasonCache: MutableMap<Pair<String, Int>, SeasonOutcome>,
-        seasonProbes: IntArray
+        state: LaterSeasonLookupState
     ): LaterSeasonPick {
         val seenIds = hashSetOf<String>()
         val uniqueCandidates = candidates.filter { seenIds.add(it.id) }
         if (uniqueCandidates.isEmpty()) return LaterSeasonPick.NoneConfirmed
 
         for ((idx, candidate) in uniqueCandidates.withIndex()) {
-            if (idx > 0 && !candidate.credibleTitle) continue
+            // Never spend probe budget on untrustworthy candidates:
+            // - Always reject candidates with year conflict & non-credible title.
+            // - For secondary candidates OR after any earlier candidate failed 404 in this lookup, require credibleTitle.
+            val allowed = candidate.credibleTitle || (idx == 0 && !state.rejectedAny && !candidate.yearConflict)
+            if (!allowed) continue
 
             val key = candidate.id to seasonNumber
-            val cached = seasonCache[key]
-            if (cached == null && seasonProbes[0] >= MAX_LATER_SEASON_PROBES) break
-            if (cached == null) seasonProbes[0]++
+            val cached = state.cache[key]
+            if (cached == null && state.probesUsed >= MAX_LATER_SEASON_PROBES) break
+            if (cached == null) state.probesUsed++
 
-            when (val outcome = seasonOutcome(candidate.id, seasonNumber, seasonCache)) {
+            when (val outcome = seasonOutcome(candidate.id, seasonNumber, state.cache)) {
                 SeasonOutcome.TransientError -> return LaterSeasonPick.TransientError
-                SeasonOutcome.NotFound -> continue
+                SeasonOutcome.NotFound -> {
+                    state.rejectedAny = true
+                    continue
+                }
                 is SeasonOutcome.Found -> {
                     val seasonAirYear = outcome.json.text("air_date")?.take(4)?.toIntOrNull()
                     val yearMatched = expectedYear == null ||
                         (seasonAirYear != null && kotlin.math.abs(seasonAirYear - expectedYear) <= 1)
-                    if (yearMatched || seasonProbes[0] >= MAX_LATER_SEASON_PROBES) {
+                    if (yearMatched || state.probesUsed >= MAX_LATER_SEASON_PROBES) {
                         return LaterSeasonPick.Confirmed(candidate.hit, candidate.id, outcome.json)
                     }
                     val nextExact = uniqueCandidates.drop(idx + 1).firstOrNull { it.exactTitle && it.credibleTitle }
                         ?: return LaterSeasonPick.Confirmed(candidate.hit, candidate.id, outcome.json)
                     val tieKey = nextExact.id to seasonNumber
-                    val tieCached = seasonCache[tieKey]
-                    if (tieCached == null && seasonProbes[0] >= MAX_LATER_SEASON_PROBES) {
+                    val tieCached = state.cache[tieKey]
+                    if (tieCached == null && state.probesUsed >= MAX_LATER_SEASON_PROBES) {
                         return LaterSeasonPick.Confirmed(candidate.hit, candidate.id, outcome.json)
                     }
-                    if (tieCached == null) seasonProbes[0]++
-                    return when (val tieOutcome = seasonOutcome(nextExact.id, seasonNumber, seasonCache)) {
+                    if (tieCached == null) state.probesUsed++
+                    return when (val tieOutcome = seasonOutcome(nextExact.id, seasonNumber, state.cache)) {
                         SeasonOutcome.TransientError -> LaterSeasonPick.TransientError
-                        SeasonOutcome.NotFound -> LaterSeasonPick.Confirmed(candidate.hit, candidate.id, outcome.json)
+                        SeasonOutcome.NotFound -> {
+                            state.rejectedAny = true
+                            LaterSeasonPick.Confirmed(candidate.hit, candidate.id, outcome.json)
+                        }
                         is SeasonOutcome.Found -> {
                             val tieAirYear = tieOutcome.json.text("air_date")?.take(4)?.toIntOrNull()
                             if (isBetterSeasonYear(tieAirYear, seasonAirYear, expectedYear)) {
@@ -983,6 +1080,8 @@ class TmdbClient internal constructor(
         val mediaType: String,
         val filteredRank: Int,
         val hasTitleFields: Boolean,
+        val normalizedNames: List<String>,
+        val matchesSiblingQuery: Boolean,
         val titleScore: Int,
         val exactYearMatch: Boolean,
         val yearConflict: Boolean,
@@ -998,7 +1097,8 @@ class TmdbClient internal constructor(
         hasSeasonClue: Boolean,
         isLaterSeason: Boolean,
         preferredMediaType: String,
-        filteredRank: Int
+        filteredRank: Int,
+        allNonFallbackNormQueries: Set<String>
     ): ScoredHit {
         val normQuery = normalizeTitle(query)
         val hasTitleFields = listOf("title", "original_title", "name", "original_name").any { hit.text(it) != null }
@@ -1017,6 +1117,11 @@ class TmdbClient internal constructor(
                 else -> 0
             }
         } ?: 0
+        val matchesSiblingQuery = names.any { name ->
+            allNonFallbackNormQueries.any { sibling ->
+                sibling == name || (minOf(sibling.length, name.length) >= 2 && (sibling.contains(name) || name.contains(sibling)))
+            }
+        }
 
         val hitYear = (hit.text("release_date") ?: hit.text("first_air_date"))?.take(4)?.toIntOrNull()
         val exactYearMatch: Boolean
@@ -1051,7 +1156,37 @@ class TmdbClient internal constructor(
         val rankBonus = if (filteredRank == 0) 6 else 0
 
         val total = titleScore + yearScore + seasonScore + preferredBonus + qualityBonus + rankBonus
-        return ScoredHit(hit, id, mediaType, filteredRank, hasTitleFields, titleScore, exactYearMatch, yearConflict, total)
+        return ScoredHit(
+            hit, id, mediaType, filteredRank, hasTitleFields, names, matchesSiblingQuery,
+            titleScore, exactYearMatch, yearConflict, total
+        )
+    }
+
+    private fun isMultiYearConflictReject(hit: ScoredHit): Boolean =
+        hit.hasTitleFields && hit.titleScore < 60 && hit.yearConflict
+
+    private fun isImmediateMultiAccept(
+        hit: ScoredHit,
+        hasMoreQueries: Boolean,
+        hasRemainingTheatricalFallback: Boolean,
+        strippedTheatricalNorms: Set<String>
+    ): Boolean {
+        if (isMultiYearConflictReject(hit)) return false
+        if (!hit.hasTitleFields) return true
+        if (hit.titleScore >= 60) return true
+        if (hasRemainingTheatricalFallback) {
+            return strippedTheatricalNorms.isNotEmpty() && hit.normalizedNames.any { it in strippedTheatricalNorms }
+        }
+        if (!hasMoreQueries) return false
+        return hit.titleScore >= 35
+    }
+
+    private fun isBetterDeferredMulti(candidate: ScoredHit, current: ScoredHit): Boolean {
+        val candExact = candidate.titleScore >= 60
+        val curExact = current.titleScore >= 60
+        if (candExact != curExact) return candExact
+        if (candidate.totalScore != current.totalScore) return candidate.totalScore > current.totalScore
+        return candidate.titleScore > current.titleScore
     }
 
     private fun isHighConfidenceReclassify(candidate: ScoredHit, sameTypeBest: ScoredHit?): Boolean {
@@ -1087,8 +1222,7 @@ class TmdbClient internal constructor(
         seasonNumber: Int,
         isLaterSeasonForTv: Boolean,
         targetYear: Int?,
-        seasonCache: MutableMap<Pair<String, Int>, SeasonOutcome>,
-        seasonProbes: IntArray
+        state: LaterSeasonLookupState
     ): TmdbLookupResult {
         if (chosen.mediaType != MediaType.TV) {
             return TmdbLookupResult.Matched(metadata(chosen.hit, chosen.id, 1, null, chosen.mediaType))
@@ -1105,7 +1239,7 @@ class TmdbClient internal constructor(
             .sortedWith(comparator)
         for (cand in remainingTv) {
             val eligible = if (preferredMediaType == MediaType.TV) {
-                (!cand.hasTitleFields || cand.titleScore >= 15) && !cand.yearConflict
+                (!cand.hasTitleFields || cand.titleScore >= 15 || cand.matchesSiblingQuery) && !cand.yearConflict
             } else {
                 allowReclassify && isHighConfidenceReclassify(cand, sameTypeBest)
             }
@@ -1116,28 +1250,15 @@ class TmdbClient internal constructor(
                 hit = it.hit,
                 id = it.id,
                 exactTitle = it.titleScore >= 60,
-                titleScore = it.titleScore,
-                credibleTitle = (!it.hasTitleFields || it.titleScore >= 15) && !it.yearConflict,
-                totalScore = it.totalScore
+                credibleTitle = (!it.hasTitleFields || it.titleScore >= 15 || it.matchesSiblingQuery) && !it.yearConflict,
+                yearConflict = it.yearConflict
             )
         }
-        return when (val pick = resolveLaterSeasonCandidate(candidates, seasonNumber, targetYear, seasonCache, seasonProbes)) {
+        return when (val pick = resolveLaterSeasonCandidate(candidates, seasonNumber, targetYear, state)) {
             is LaterSeasonPick.Confirmed ->
                 TmdbLookupResult.Matched(metadata(pick.hit, pick.id, seasonNumber, pick.seasonJson, MediaType.TV))
             LaterSeasonPick.TransientError -> TmdbLookupResult.TransientError
-            LaterSeasonPick.NoneConfirmed -> {
-                if (preferredMediaType == MediaType.MOVIE) {
-                    val movieFallback = chooseMultiHit(
-                        scored.filter { it.mediaType == MediaType.MOVIE },
-                        preferredMediaType,
-                        allowReclassify = false
-                    )
-                    if (movieFallback != null) {
-                        return TmdbLookupResult.Matched(metadata(movieFallback.hit, movieFallback.id, 1, null, MediaType.MOVIE))
-                    }
-                }
-                TmdbLookupResult.NoMatch
-            }
+            LaterSeasonPick.NoneConfirmed -> TmdbLookupResult.NoMatch
         }
     }
 
@@ -1148,6 +1269,8 @@ class TmdbClient internal constructor(
         val titleScore: Int,
         val titleRatio: Float,
         val hasTitleFields: Boolean,
+        val normalizedNames: List<String>,
+        val matchesSiblingQuery: Boolean,
         val yearDelta: Int?,
         val yearConflict: Boolean,
         val rankIndex: Int,
@@ -1158,7 +1281,8 @@ class TmdbClient internal constructor(
         results: org.json.JSONArray,
         query: String,
         expectedYear: Int?,
-        isLaterSeason: Boolean
+        isLaterSeason: Boolean,
+        allNormQueries: Set<String>
     ): List<SingleTypeCandidate> {
         val normQuery = normalizeTitle(query)
         val candidates = mutableListOf<SingleTypeCandidate>()
@@ -1178,6 +1302,11 @@ class TmdbClient internal constructor(
                     else -> null
                 }
             }.maxOrNull() ?: 0f
+            val matchesSiblingQuery = names.any { name ->
+                allNormQueries.any { sibling ->
+                    sibling == name || (minOf(sibling.length, name.length) >= 2 && (sibling.contains(name) || name.contains(sibling)))
+                }
+            }
             val hitYear = (obj.text("release_date") ?: obj.text("first_air_date"))?.take(4)?.toIntOrNull()
             val delta = if (expectedYear != null && hitYear != null) kotlin.math.abs(expectedYear - hitYear) else null
             val yearConflict: Boolean
@@ -1210,6 +1339,8 @@ class TmdbClient internal constructor(
                     titleScore = titleScore,
                     titleRatio = titleRatio,
                     hasTitleFields = hasTitleFields,
+                    normalizedNames = names,
+                    matchesSiblingQuery = matchesSiblingQuery,
                     yearDelta = delta,
                     yearConflict = yearConflict,
                     rankIndex = i,
@@ -1220,16 +1351,33 @@ class TmdbClient internal constructor(
         return candidates.sortedWith(compareByDescending<SingleTypeCandidate> { it.totalScore }.thenBy { it.rankIndex })
     }
 
-    private fun isStrongSingleTypeHit(
+    private fun isSingleTypeYearConflictReject(top: SingleTypeCandidate): Boolean =
+        top.hasTitleFields && !top.exactTitle && top.yearConflict
+
+    private fun isImmediateSingleTypeAccept(
         top: SingleTypeCandidate,
         isLaterSeason: Boolean,
-        hasDistinctTextFallback: Boolean
+        hasMoreCandidates: Boolean,
+        hasDistinctTextFallback: Boolean,
+        hasRemainingTheatricalFallback: Boolean,
+        strippedTheatricalNorms: Set<String>
     ): Boolean {
+        if (isSingleTypeYearConflictReject(top)) return false
         if (!top.hasTitleFields) return true
         if (top.exactTitle) return true
-        if (top.titleScore > 0 && top.titleRatio >= 0.6f && !top.yearConflict) return true
+        if (hasRemainingTheatricalFallback) {
+            return strippedTheatricalNorms.isNotEmpty() && top.normalizedNames.any { it in strippedTheatricalNorms }
+        }
+        if (!hasMoreCandidates) return false
+        if (top.titleScore > 0 && top.titleRatio >= 0.6f) return true
         if (!hasDistinctTextFallback && !isLaterSeason && top.yearDelta == 0) return true
         return false
+    }
+
+    private fun isBetterDeferredSingle(candidate: SingleTypeCandidate, current: SingleTypeCandidate): Boolean {
+        if (candidate.exactTitle != current.exactTitle) return candidate.exactTitle
+        if (candidate.totalScore != current.totalScore) return candidate.totalScore > current.totalScore
+        return candidate.titleRatio > current.titleRatio
     }
 
     private suspend fun finalizeSingleTypeMatch(
@@ -1239,8 +1387,7 @@ class TmdbClient internal constructor(
         isLaterSeason: Boolean,
         seasonNumber: Int,
         expectedYear: Int?,
-        seasonCache: MutableMap<Pair<String, Int>, SeasonOutcome>,
-        seasonProbes: IntArray
+        state: LaterSeasonLookupState
     ): TmdbLookupResult {
         if (!isLaterSeason) {
             val top = ranked.first()
@@ -1252,12 +1399,11 @@ class TmdbClient internal constructor(
                 hit = it.hit,
                 id = it.id,
                 exactTitle = it.exactTitle,
-                titleScore = it.titleScore,
-                credibleTitle = (!it.hasTitleFields || it.titleScore > 0) && !it.yearConflict,
-                totalScore = it.totalScore
+                credibleTitle = (!it.hasTitleFields || it.titleScore > 0 || it.matchesSiblingQuery) && !it.yearConflict,
+                yearConflict = it.yearConflict
             )
         }
-        return when (val pick = resolveLaterSeasonCandidate(candidates, seasonNumber, expectedYear, seasonCache, seasonProbes)) {
+        return when (val pick = resolveLaterSeasonCandidate(candidates, seasonNumber, expectedYear, state)) {
             is LaterSeasonPick.Confirmed ->
                 TmdbLookupResult.Matched(metadata(pick.hit, pick.id, seasonNumber, pick.seasonJson, mediaType))
             LaterSeasonPick.TransientError -> TmdbLookupResult.TransientError

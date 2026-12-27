@@ -1132,22 +1132,28 @@ class TmdbAndSyncTest {
     }
 
     @Test fun theatricalMarkerFallbackPreservesOriginalFirstProtectsCoreTitleAndSkipsWeakHits() = runTest {
-        // Standalone theatrical markers keep original query first and append cleaned fallback preserving 555 & subtitle.
+        // Standalone theatrical markers keep original query first and tag cleaned fallback as theatricalFallback = true.
         assertEquals(
-            listOf(TmdbQuery("假面骑士555 剧场 消失的天堂"), TmdbQuery("假面骑士555 消失的天堂")),
+            listOf(
+                TmdbQuery("假面骑士555 剧场 消失的天堂"),
+                TmdbQuery("假面骑士555 消失的天堂", theatricalFallback = true)
+            ),
             TmdbNameParser.searchCandidates("假面骑士555 剧场 消失的天堂")
         )
         assertEquals(
             listOf(
                 TmdbQuery("假面骑士555 剧场版 消失的天堂", "2003"),
                 TmdbQuery("假面骑士555 剧场版 消失的天堂"),
-                TmdbQuery("假面骑士555 消失的天堂", "2003"),
-                TmdbQuery("假面骑士555 消失的天堂")
+                TmdbQuery("假面骑士555 消失的天堂", "2003", theatricalFallback = true),
+                TmdbQuery("假面骑士555 消失的天堂", theatricalFallback = true)
             ),
             TmdbNameParser.searchCandidates("假面骑士555 剧场版 消失的天堂 (2003)")
         )
         assertEquals(
-            listOf(TmdbQuery("假面骑士555 劇場版 消失的天堂"), TmdbQuery("假面骑士555 消失的天堂")),
+            listOf(
+                TmdbQuery("假面骑士555 劇場版 消失的天堂"),
+                TmdbQuery("假面骑士555 消失的天堂", theatricalFallback = true)
+            ),
             TmdbNameParser.searchCandidates("假面骑士555 劇場版 消失的天堂")
         )
         // Core titles containing "剧场" as part of the word MUST NOT be stripped.
@@ -1205,6 +1211,199 @@ class TmdbAndSyncTest {
         assertEquals(listOf("假面骑士555 剧场 消失的天堂", "假面骑士555 消失的天堂"), multiQueries)
         assertEquals(MOVIE, autoMatch.mediaType)
         assertEquals("784689", autoMatch.tmdbId)
+    }
+
+    @Test fun reviewP1TheatricalFallbackNeverMatchesOrReclassifiesBackToMainTvSeries() = runTest {
+        val tv11 = """{"results":[{"media_type":"tv","id":11,"name":"假面骑士555","first_air_date":"2003-01-26","vote_count":120,"poster_path":"/main_tv.jpg"}]}"""
+        val seenQueries = mutableListOf<String>()
+        val api = client { req ->
+            val path = req.url.encodedPath
+            when (path) {
+                "/3/search/tv", "/3/search/multi" -> {
+                    val q = req.url.queryParameter("query")!!
+                    seenQueries.add("$path:$q")
+                    when (q) {
+                        "假面骑士555", "假面骑士555 消失的天堂" -> TmdbResponse(200, tv11)
+                        else -> empty
+                    }
+                }
+                "/3/tv/11/season/1" -> TmdbResponse(200, """{"season_number":1,"poster_path":"/tv_s1.jpg"}""")
+                else -> error("unexpected $path")
+            }
+        }
+
+        // 1. AUTO source movie "假面骑士555 剧场版": stripped query "假面骑士555" returning ONLY tv/11 must NOT reclassify to TV!
+        assertSame(TmdbLookupResult.NoMatch, api.matchMulti("假面骑士555 剧场版", MOVIE, allowReclassify = true))
+
+        // 2. TV-only source "假面骑士555 剧场 消失的天堂": single-type TV search must NOT even send stripped theatrical query!
+        seenQueries.clear()
+        assertSame(TmdbLookupResult.NoMatch, api.matchMedia(TV, "假面骑士555 剧场 消失的天堂"))
+        assertEquals(listOf("/3/search/tv:假面骑士555 剧场 消失的天堂"), seenQueries)
+
+        // 3. End-to-end WorkEnricher + LibraryGroupingEngine: TV source main series (49 eps) and theatrical item stay separate
+        // (never folded into one TvSeriesGroup), and AUTO source movie stays MOVIE (never reclassified to tv/11).
+        val tvSource = MediaSourceEntity("account", "src:tv", "root1", "电视剧", "电视剧",
+            modeHint = SourceModeHint.TV, enabled = true, onlineMetadataEnabled = true, configVersion = 1L)
+        val autoSource = MediaSourceEntity("account", "src:auto", "root2", "影视", "影视",
+            modeHint = SourceModeHint.AUTO, enabled = true, onlineMetadataEnabled = true, configVersion = 1L)
+        val mainTv = workRow("w:main", "src:tv", TV, "假面骑士555", recognitionName = "假面骑士555")
+        val tvTheatrical = workRow("w:tv_mv", "src:tv", TV, "假面骑士555 剧场 消失的天堂.mkv", recognitionName = "假面骑士555 剧场 消失的天堂")
+        val autoTheatrical = workRow("w:auto_mv", "src:auto", MOVIE, "假面骑士555 剧场版.mkv", recognitionName = "假面骑士555 剧场版")
+        val store = WorkMemoryStore(listOf(tvSource, autoSource), listOf(mainTv, tvTheatrical, autoTheatrical))
+        val enricher = WorkEnricher(store, api) { 20_000L }
+
+        enricher.enrichSource(session, tvSource, TV)
+        enricher.enrichSource(session, autoSource, MOVIE)
+
+        assertEquals("11", store["w:main"].tmdbId)
+        assertFalse("TV theatrical work must not match main TV series 11", store["w:tv_mv"].tmdbMatched)
+        assertNull(store["w:tv_mv"].tmdbId)
+        assertEquals(MOVIE, store["w:auto_mv"].mediaType)
+        assertFalse("AUTO theatrical movie must not reclassify to TV 11", store["w:auto_mv"].tmdbMatched)
+
+        val tvShelf = LibraryGroupingEngine.buildDisplayShelf(
+            activeWorks = listOf(store["w:main"], store["w:tv_mv"]),
+            mediaType = TV,
+            keyword = "",
+            filter = LibraryFilterState(),
+            onlineAllowedSourceKeys = setOf("src:tv")
+        )
+        assertTrue(tvShelf.cards.none { it is LibraryDisplayCard.TvSeriesGroup })
+        assertEquals(2, tvShelf.cards.size)
+    }
+
+    @Test fun reviewP1LaterSeason404EnforcesCredibilityAcrossSubsequentQueries() = runTest {
+        // Repro: "毛骗 Maopian (2015) 第3季"
+        // Query "毛骗" hits exact tv/90 -> /season/3 returns 404.
+        // Next query "Maopian" returns unrelated tv/91 ("另一个系列", 2021, /season/3 -> 200).
+        // Both matchMedia & matchMulti MUST reject tv/91 without even probing tv/91/season/3!
+        for (tv91Date in listOf("2021-01-01", "")) {
+            val probedIds = mutableListOf<String>()
+            val api = client { req ->
+                when (req.url.encodedPath) {
+                    "/3/search/tv", "/3/search/multi" -> when (req.url.queryParameter("query")) {
+                        "毛骗" -> TmdbResponse(
+                            200,
+                            """{"results":[{"media_type":"tv","id":90,"name":"毛骗","first_air_date":"2015-09-10","vote_count":80,"poster_path":"/a.jpg"}]}"""
+                        )
+                        "Maopian" -> TmdbResponse(
+                            200,
+                            """{"results":[{"media_type":"tv","id":91,"name":"另一个系列","first_air_date":"$tv91Date","vote_count":80,"poster_path":"/b.jpg"}]}"""
+                        )
+                        else -> empty
+                    }
+                    "/3/tv/90/season/3" -> {
+                        probedIds.add("90")
+                        TmdbResponse(404)
+                    }
+                    "/3/tv/91/season/3" -> {
+                        probedIds.add("91")
+                        TmdbResponse(200, """{"season_number":3,"poster_path":"/bad.jpg"}""")
+                    }
+                    else -> error("unexpected ${req.url.encodedPath}")
+                }
+            }
+            assertSame(TmdbLookupResult.NoMatch, api.matchMedia(TV, "毛骗 Maopian (2015) 第3季"))
+            assertEquals(listOf("90"), probedIds)
+            probedIds.clear()
+            assertSame(TmdbLookupResult.NoMatch, api.matchMulti("毛骗 Maopian (2015) 第3季", TV))
+            assertEquals(listOf("90"), probedIds)
+        }
+
+        // Positive cross-script control: if "Maopian" returns tv/78013 whose Chinese name matches sibling query "毛骗"
+        // (and 2010 has no year conflict), it IS credible and confirmed!
+        val crossScriptApi = client { req ->
+            when (req.url.encodedPath) {
+                "/3/search/tv", "/3/search/multi" -> when (req.url.queryParameter("query")) {
+                    "毛骗" -> TmdbResponse(
+                        200,
+                        """{"results":[{"media_type":"tv","id":90,"name":"毛骗","first_air_date":"2015-09-10","vote_count":80}]}"""
+                    )
+                    "Maopian" -> TmdbResponse(
+                        200,
+                        """{"results":[{"media_type":"tv","id":78013,"name":"毛骗","first_air_date":"2010-06-07","vote_count":100}]}"""
+                    )
+                    else -> empty
+                }
+                "/3/tv/90/season/3" -> TmdbResponse(404)
+                "/3/tv/78013/season/3" -> TmdbResponse(200, """{"season_number":3,"air_date":"2015-09-10"}""")
+                else -> error("unexpected ${req.url.encodedPath}")
+            }
+        }
+        assertEquals("78013", (crossScriptApi.matchMedia(TV, "毛骗 Maopian (2015) 第3季") as TmdbLookupResult.Matched).match.tmdbId)
+        assertEquals("78013", (crossScriptApi.matchMulti("毛骗 Maopian (2015) 第3季", TV) as TmdbLookupResult.Matched).match.tmdbId)
+    }
+
+    @Test fun reviewP2UnifiedCrossQueryRankingPreventsLastQueryOverridePrematurePrefixAndWeakMovieFallback() = runTest {
+        // Case 3A: Earlier 2003 translated hit (21) must NOT be overridden by final 2018 year-conflicting prefix hit (22).
+        val case3aApi = client { req ->
+            val q = req.url.queryParameter("query")!!
+            val y = req.url.queryParameter("year")
+            when {
+                q == "假面骑士555 剧场 消失的天堂" && (y == "2003" || req.url.encodedPath == "/3/search/multi") ->
+                    TmdbResponse(
+                        200,
+                        """{"results":[{"media_type":"movie","id":21,"title":"Kamen Rider 555: Paradise Lost","release_date":"2003-08-16","vote_count":80,"poster_path":"/p21.jpg"}]}"""
+                    )
+                q == "假面骑士555 消失的天堂" && y == null ->
+                    TmdbResponse(
+                        200,
+                        """{"results":[{"media_type":"movie","id":22,"title":"假面骑士555","release_date":"2018-01-01","vote_count":80,"poster_path":"/p22.jpg"}]}"""
+                    )
+                else -> empty
+            }
+        }
+        assertEquals("21", (case3aApi.matchMedia(MOVIE, "假面骑士555 剧场 消失的天堂 (2003)") as TmdbLookupResult.Matched).match.tmdbId)
+        assertEquals("21", (case3aApi.matchMulti("假面骑士555 剧场 消失的天堂 (2003)", MOVIE) as TmdbLookupResult.Matched).match.tmdbId)
+
+        // Case 3B: Prefix-only hit with ratio >= 0.6 (31, missing subtitle "黎明") must NOT cut off theatrical fallback (32).
+        val seen3b = mutableListOf<String>()
+        val case3bApi = client { req ->
+            val q = req.url.queryParameter("query")!!
+            seen3b.add(q)
+            when (q) {
+                "名侦探柯南特别篇 剧场版 黎明" -> TmdbResponse(
+                    200,
+                    """{"results":[{"media_type":"movie","id":31,"title":"名侦探柯南特别篇","release_date":"2020-01-01","vote_count":80}]}"""
+                )
+                "名侦探柯南特别篇 黎明" -> TmdbResponse(
+                    200,
+                    """{"results":[{"media_type":"movie","id":32,"title":"名侦探柯南特别篇：黎明","release_date":"2020-01-01","vote_count":80}]}"""
+                )
+                else -> empty
+            }
+        }
+        assertEquals("32", (case3bApi.matchMedia(MOVIE, "名侦探柯南特别篇 剧场版 黎明") as TmdbLookupResult.Matched).match.tmdbId)
+        assertEquals(listOf("名侦探柯南特别篇 剧场版 黎明", "名侦探柯南特别篇 黎明"), seen3b)
+        seen3b.clear()
+        assertEquals("32", (case3bApi.matchMulti("名侦探柯南特别篇 剧场版 黎明", MOVIE) as TmdbLookupResult.Matched).match.tmdbId)
+        assertEquals(listOf("名侦探柯南特别篇 剧场版 黎明", "名侦探柯南特别篇 黎明"), seen3b)
+
+        // Case 3C: matchMulti with preferred MOVIE: after TV later-season 404, unrelated 1990 movie 92 on same page
+        // must NOT short-circuit exact alias movie 93 on next query.
+        val case3cApi = client { req ->
+            when (req.url.encodedPath) {
+                "/3/search/multi" -> when (req.url.queryParameter("query")) {
+                    "毛骗" -> TmdbResponse(
+                        200,
+                        """{"results":[
+                            {"media_type":"tv","id":90,"name":"毛骗","first_air_date":"2015-09-10","vote_count":100,"poster_path":"/tv.jpg"},
+                            {"media_type":"movie","id":92,"title":"完全无关的老电影","release_date":"1990-01-01","vote_count":50}
+                        ]}"""
+                    )
+                    "Maopian" -> TmdbResponse(
+                        200,
+                        """{"results":[{"media_type":"movie","id":93,"title":"Maopian","release_date":"2015-09-10","vote_count":80}]}"""
+                    )
+                    else -> empty
+                }
+                "/3/tv/90/season/3" -> TmdbResponse(404)
+                else -> error("unexpected ${req.url.encodedPath}")
+            }
+        }
+        val m3c = (case3cApi.matchMulti("毛骗 Maopian (2015) 第3季", MOVIE, allowReclassify = true) as TmdbLookupResult.Matched).match
+        assertEquals(MOVIE, m3c.mediaType)
+        assertEquals("93", m3c.tmdbId)
     }
 
     private fun workRow(
