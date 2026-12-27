@@ -912,7 +912,7 @@ class AccountStore(private val db: MediaDatabase) {
         for (chunk in preserveDetached.chunked(900)) library.markDetached(id, chunk)
         for (chunk in toDelete.chunked(900)) library.deleteReplaced(id, chunk)
         if (folder.parentFid.isNotEmpty() && finalWorkFiles.any { it.role != WorkFileRole.EXTRA }) {
-            library.deleteEmptyLegacyContainer(id, sourceKey, folder.parentFid)
+            deleteEmptyLegacyAncestors(id, sourceKey, folder.parentFid)
         }
         val anchors = detached.map { WorkFileEntity(id, it.workId, it.fid, WorkFileRole.FEATURE) }
         library.upsertAll(WorkAggregator.restoreGrouping(finalWorks, finalWorkFiles, currentRows, anchors + previous))
@@ -989,7 +989,7 @@ class AccountStore(private val db: MediaDatabase) {
         for (chunk in preserveDetached.chunked(900)) library.markDetached(id, chunk)
         for (chunk in toDelete.chunked(900)) library.deleteReplaced(id, chunk)
         if (folder.parentFid.isNotEmpty() && finalWorkFiles.any { it.role != WorkFileRole.EXTRA }) {
-            library.deleteEmptyLegacyContainer(id, sourceKey, folder.parentFid)
+            deleteEmptyLegacyAncestors(id, sourceKey, folder.parentFid)
         }
         library.upsertAll(WorkAggregator.restoreGrouping(finalWorks, finalWorkFiles, currentRows, history.links))
         filesDao.upsertLinks(finalWorkFiles)
@@ -997,6 +997,17 @@ class AccountStore(private val db: MediaDatabase) {
             for (chunk in replaced.chunked(900)) library.recountEpisodes(id, chunk)
         }
         true
+    }
+
+    private suspend fun deleteEmptyLegacyAncestors(id: String, sourceKey: String, startParentFid: String) {
+        val sources = db.mediaSourceDao()
+        val library = db.libraryDao()
+        val visited = hashSetOf<String>()
+        var current = startParentFid
+        while (current.isNotEmpty() && visited.add(current)) {
+            library.deleteEmptyLegacyContainer(id, sourceKey, current)
+            current = sources.folder(id, sourceKey, current)?.parentFid.orEmpty()
+        }
     }
 
     private suspend fun pruneMissing(id: String, key: String, parent: String?, batch: Long) {

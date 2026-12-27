@@ -410,9 +410,12 @@ interface LibraryDao {
         DELETE FROM library_items WHERE accountId = :id AND sourceKey = :key AND workId LIKE 'v1:%'
           AND folder = 1 AND legacyFid = :parent AND userPinnedMediaType IS NULL AND groupingLocked = 0
           AND EXISTS (SELECT 1 FROM scanned_folders WHERE accountId = :id AND sourceKey = :key
-            AND folderFid = :parent AND scanStatus = 'COMPLETE')
-          AND NOT EXISTS (SELECT 1 FROM media_files WHERE accountId = :id AND sourceKey = :key
-            AND parentFolderFid = :parent)
+            AND folderFid = :parent AND lastCompleteCheckAt > 0 AND scanStatus != 'DETACHED')
+          AND NOT EXISTS (
+            SELECT 1 FROM work_files w JOIN media_files m
+              ON m.accountId = w.accountId AND m.fileFid = w.fileFid
+            WHERE m.accountId = :id AND m.sourceKey = :key AND m.parentFolderFid = :parent
+          )
           AND NOT EXISTS (SELECT 1 FROM work_files WHERE accountId = :id AND workId = library_items.workId)
     """)
     suspend fun deleteEmptyLegacyContainer(id: String, key: String, parent: String)

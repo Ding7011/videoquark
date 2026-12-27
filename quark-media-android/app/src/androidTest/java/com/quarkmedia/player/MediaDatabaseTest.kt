@@ -1172,4 +1172,55 @@ class MediaDatabaseTest {
         assertEquals("manual lock after small file filter", TV, store.getWork(f.scope, w.workId)?.userPinnedMediaType)
     }
 
+    @Test fun emptyLegacyContainerDeletedAcrossNestedAncestorsSkippedStatusAndFilteredSmallFiles() = scenario {
+        val scope = migrate {
+            prefs("series", null)
+            legacyItem(TV, "series", "qishi", folder = true)
+            legacyItem(TV, "series", "unscanned", folder = true)
+            legacyItem(TV, "series", "pinned", folder = true)
+        }
+        val sourceKey = "fid:series"
+        val source = store.listMediaSources(scope).single { it.sourceKey == sourceKey }
+        val legacyQishi = "v1:tv:series:qishi"
+        val legacyUnscanned = "v1:tv:series:unscanned"
+        val legacyPinned = "v1:tv:series:pinned"
+        assertTrue(store.pinWorkMediaType(scope, legacyPinned, TV))
+
+        // qishi/ -> mid/ -> leaf/ (2 levels deep); qishi was previously scanned (lastCompleteCheckAt > 0),
+        // later marked SKIPPED by routine scan, and holds a small filtered-out promo video with no work_files link.
+        val dao = db.mediaSourceDao()
+        dao.upsertScannedFolder(ScannedFolderEntity(id, sourceKey, "series", "", "电视剧", "/电视剧", depth = 0, remoteUpdatedAt = 1L, lastCompleteCheckAt = 100L, lastScanBatchId = 1L, scanStatus = FolderScanStatus.COMPLETE))
+        dao.upsertScannedFolder(ScannedFolderEntity(id, sourceKey, "qishi", "series", "棋士", "/电视剧/棋士", depth = 1, remoteUpdatedAt = 1L, lastCompleteCheckAt = 100L, lastScanBatchId = 1L, scanStatus = FolderScanStatus.SKIPPED))
+        dao.upsertScannedFolder(ScannedFolderEntity(id, sourceKey, "mid", "qishi", "全集", "/电视剧/棋士/全集", depth = 2, remoteUpdatedAt = 1L, lastCompleteCheckAt = 100L, lastScanBatchId = 1L, scanStatus = FolderScanStatus.SKIPPED))
+        dao.upsertScannedFolder(ScannedFolderEntity(id, sourceKey, "leaf", "mid", "高清剧集", "/电视剧/棋士/全集/高清剧集", depth = 3, remoteUpdatedAt = 1L, lastCompleteCheckAt = 100L, lastScanBatchId = 1L, scanStatus = FolderScanStatus.COMPLETE))
+        // unscanned/ -> unscannedLeaf/ (unscanned ancestor has lastCompleteCheckAt == 0 -> MUST NOT be deleted!)
+        dao.upsertScannedFolder(ScannedFolderEntity(id, sourceKey, "unscanned", "series", "未扫", "/电视剧/未扫", depth = 1, remoteUpdatedAt = 1L, lastCompleteCheckAt = 0L, lastScanBatchId = 1L, scanStatus = FolderScanStatus.PENDING))
+        dao.upsertScannedFolder(ScannedFolderEntity(id, sourceKey, "unscannedLeaf", "unscanned", "高清", "/电视剧/未扫/高清", depth = 2, remoteUpdatedAt = 1L, lastCompleteCheckAt = 100L, lastScanBatchId = 1L, scanStatus = FolderScanStatus.COMPLETE))
+        // pinned/ -> pinnedLeaf/ (pinned legacy ancestor -> MUST NOT be deleted!)
+        dao.upsertScannedFolder(ScannedFolderEntity(id, sourceKey, "pinned", "series", "锁定", "/电视剧/锁定", depth = 1, remoteUpdatedAt = 1L, lastCompleteCheckAt = 100L, lastScanBatchId = 1L, scanStatus = FolderScanStatus.COMPLETE))
+        dao.upsertScannedFolder(ScannedFolderEntity(id, sourceKey, "pinnedLeaf", "pinned", "高清", "/电视剧/锁定/高清", depth = 2, remoteUpdatedAt = 1L, lastCompleteCheckAt = 100L, lastScanBatchId = 1L, scanStatus = FolderScanStatus.COMPLETE))
+
+        db.workFileDao().upsertFiles(listOf(
+            MediaFileEntity(id, "ad_small", sourceKey, "qishi", "广告.mp4", 5_000_000L, 1, 1),
+            MediaFileEntity(id, "ep1", sourceKey, "leaf", "棋士.E01.mkv", 500_000_000L, 2, 1),
+            MediaFileEntity(id, "ep2", sourceKey, "leaf", "棋士.E02.mkv", 500_000_000L, 3, 1),
+            MediaFileEntity(id, "u1", sourceKey, "unscannedLeaf", "未扫.E01.mkv", 500_000_000L, 2, 1),
+            MediaFileEntity(id, "p1", sourceKey, "pinnedLeaf", "锁定.E01.mkv", 500_000_000L, 2, 1)
+        ))
+
+        assertTrue(store.reaggregateFolderOffline(scope, sourceKey, source.configVersion, "leaf", filterSmallFiles = true))
+        assertTrue(store.reaggregateFolderOffline(scope, sourceKey, source.configVersion, "unscannedLeaf"))
+        assertTrue(store.reaggregateFolderOffline(scope, sourceKey, source.configVersion, "pinnedLeaf"))
+
+        // Empty scanned ancestor qishi (2 levels up, SKIPPED status, filtered small file) IS deleted!
+        assertNull(store.getWork(scope, legacyQishi))
+        // Real nested work exists with 2 episodes!
+        val activeQishi = store.listActiveWorks(scope, TV).filter { it.primaryFolderFid == "leaf" }
+        assertEquals(1, activeQishi.size)
+        assertEquals(2, activeQishi.single().actualEpisodeCount)
+        // Unscanned legacy container and pinned legacy container remain protected!
+        assertNotNull(store.getWork(scope, legacyUnscanned))
+        assertNotNull(store.getWork(scope, legacyPinned))
+    }
+
 }
