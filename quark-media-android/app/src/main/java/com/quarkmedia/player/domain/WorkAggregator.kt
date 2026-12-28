@@ -49,13 +49,15 @@ object WorkAggregator {
             """60fps|120fps|24fps|2\.0|5\.1|7\.1|chs|cht|jpn|jap|eng|kor|sub|gb|big5|ass|srt|""" +
             """baha|amzn|netflix|nf|dsnp|hmax|atvp|hulu|cr|b-?global|""" +
             """v[2-9]|fin|end|[a-f0-9]{8})(?![a-z0-9])|""" +
-            """(?<![一-龥])(?:官方(?:中字|简中|繁中|简繁|双语|双字|字幕|正片|压制|译制|国配|原版|版)?|""" +
-            """高码率?|原盘|原画|杜比视界|杜比全景声|杜比|臻彩|帧享|高帧率|\d{2,3}帧|""" +
-            """无损|满血|特效字幕|硬字幕|软字幕|内封字幕|中文字幕|英文字幕|双音轨|多音轨|次世代|精校|""" +
-            """国英双语|国粤双语|国粤英|国语|粤语|国配|日配|台配|国日|中字|中英字幕|中英双字|双语字幕|双字|""" +
-            """简繁英|简英|繁英|简中|繁中|简日|繁日|简繁|简体|繁体|内封|内嵌|外挂|官中|双语|无水印|""" +
-            """高清|超清|蓝光|未删减版?|院线版?|导演剪辑版?|导剪版|加长版|重制版?|修复版?|完整版?|纯享版|典藏版|收藏版)+(?![一-龥])"""
+            """(?<![一-龥])(?:${TmdbNameParser.CJK_SPEC_TOKENS})+(?![一-龥])"""
     )
+    private val specialSubdirMarker = Regex("""(?:小剧场|小劇場|迷你剧场|迷你劇場|特别篇|特別篇|番外篇|番外)""")
+    private val theatricalOrMovieDir = Regex(
+        """(?<![一-龥\u3040-\u30ffa-zA-Z0-9])(?:剧场|劇場)(?![一-龥\u3040-\u30ffa-zA-Z0-9])|剧场版|劇場版|电影版|電影版"""
+    )
+    private val parentCollectionSuffix = Regex("""(?:合集|系列|全集|全季|大合集)$""")
+    private val specialPrefixSep = Regex("""^[\s:：\-_·/\\(（\[【]""")
+    private val specialSeasonLetterSep = Regex("""^[A-Za-z][\s:：\-_·/\\(（\[【]""")
     private val hanzi = Regex("""[一-龥]""")
     private val kana = Regex("""[\u3040-\u30ff]""")
     private val latin = Regex("""[a-zA-Z]""")
@@ -134,6 +136,34 @@ object WorkAggregator {
     }
 
     internal fun isSeasonDirectory(name: String) = season.matches(name.trim())
+
+    private fun inferParentShowForSpecialSubdir(
+        folderName: String,
+        localDir: Clues,
+        ancestorNames: List<String>,
+        modeHint: String
+    ): String? {
+        if (modeHint == MediaType.MOVIE) return null
+        if (localDir.season != null || localDir.title.isBlank()) return null
+        val normalizedFolder = Normalizer.normalize(folderName, Normalizer.Form.NFKC)
+        if (theatricalOrMovieDir.containsMatchIn(normalizedFolder)) return null
+        if (!specialSubdirMarker.containsMatchIn(normalizedFolder)) return null
+        val directParent = ancestorNames.lastOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        val parentClues = clues(directParent, directory = true)
+        val parentTitle = parentClues.title
+        if (parentTitle.length < 2 || parentCollectionSuffix.containsMatchIn(parentTitle)) return null
+        return parentTitle.takeIf { matchesParentShowPrefix(localDir.title, it) }
+    }
+
+    private fun matchesParentShowPrefix(childTitle: String, parentTitle: String): Boolean {
+        if (childTitle.length <= parentTitle.length) return false
+        if (!childTitle.startsWith(parentTitle, ignoreCase = true)) return false
+        val rest = childTitle.substring(parentTitle.length)
+        if (rest.isEmpty()) return false
+        return specialPrefixSep.containsMatchIn(rest) ||
+            specialSeasonLetterSep.containsMatchIn(rest) ||
+            specialSubdirMarker.find(rest)?.range?.first == 0
+    }
 
     internal fun episodeGroupKeyFor(rawName: String): String {
         val stem = rawName.substringBeforeLast('.')
@@ -434,6 +464,9 @@ object WorkAggregator {
                 .firstOrNull { it.title.isNotEmpty() }
             Clues(parent?.title.orEmpty(), local.year ?: parent?.year, local.season, null, false)
         } else local
+        val inferredSpecialParent = inferParentShowForSpecialSubdir(
+            folder.folderName, local, ancestorNames, source.modeHint
+        )
         val groups = split(
             videos = videos,
             directory = directory,
@@ -453,13 +486,20 @@ object WorkAggregator {
                 while (!reserved.add(candidate)) candidate = "v2:$seed:${++suffix}"
                 candidate
             }
-            val recognition = group.recognitionName
-            val hash = TmdbNameParser.sourceNameHash(recognition)
-            val nameMatched = previous?.takeIf { it.matchesRecognition(recognition, hash) }
             val pin = previous?.userPinnedMediaType
             val hint = source.modeHint.takeIf(MediaType::isValid)
+            val inferredSpecial = inferredSpecialParent != null &&
+                group.key.season == null &&
+                group.main.isNotEmpty() &&
+                (group.key.episodic || group.main.size >= 2) &&
+                pin != MediaType.MOVIE &&
+                previous?.locked != true &&
+                (hint == MediaType.TV || (hint == null && (group.key.episodic || group.main.size >= 2)))
+            val recognition = if (inferredSpecial) "$inferredSpecialParent 第0季" else group.recognitionName
+            val hash = TmdbNameParser.sourceNameHash(recognition)
+            val nameMatched = previous?.takeIf { it.matchesRecognition(recognition, hash) }
             val corrected = nameMatched?.takeIf { it.classificationSource == ClassificationSource.TMDB }
-            val type = pin ?: hint ?: corrected?.mediaType ?: if (group.key.episodic) MediaType.TV else MediaType.MOVIE
+            val type = pin ?: hint ?: corrected?.mediaType ?: if (group.key.episodic || inferredSpecial) MediaType.TV else MediaType.MOVIE
             // Never carry movie TMDB metadata onto a TV work (or vice versa) after mediaType changes.
             val cached = nameMatched?.takeIf { it.mediaType == type }
             val classification = when {
@@ -482,14 +522,15 @@ object WorkAggregator {
             }
             // A real file is also a recovery anchor for a saved route whose work has since merged.
             val title = group.cardTitle.ifBlank { anchor.file.rawName.substringBeforeLast('.') }
+            val explicitSeason = if (tv && inferredSpecial) 0 else group.key.season
             LibraryItemEntity(
                 accountId = id, mediaType = type, dirFid = source.rootFid ?: folder.folderFid,
                 fid = anchor.fid, title = title, rawName = anchor.file.rawName, folder = false, fileType = 1,
                 sizeBytes = members.sumOf { it.file.sizeBytes }, updatedAt = members.maxOf { it.file.updatedAt },
                 actualEpisodeCount = if (tv) group.main.distinctBy { it.groupKey.ifEmpty { "file:${it.fid}" } }.size else null,
                 syncBatchId = folder.lastScanBatchId, tmdbId = cached?.tmdbId,
-                explicitSeasonNumber = group.key.season,
-                seasonNumber = group.key.season ?: cached?.seasonNumber ?: 1, posterUrl = cached?.posterUrl,
+                explicitSeasonNumber = explicitSeason,
+                seasonNumber = explicitSeason ?: cached?.seasonNumber ?: 1, posterUrl = cached?.posterUrl,
                 year = cached?.year ?: group.consensusYear, rating = cached?.rating, overview = cached?.overview,
                 tmdbMatched = cached?.tmdbMatched ?: false, tmdbCheckedAt = cached?.tmdbCheckedAt ?: 0,
                 sourceNameHash = hash, workId = workId, sourceKey = source.sourceKey, primaryFolderFid = folder.folderFid,

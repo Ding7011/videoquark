@@ -200,18 +200,32 @@ class WorkEnricher(
             !cooling || hashChanged
         }
 
-        val orderedMatch = prioritize(matchCandidates, visibleWorkIds)
-        for (group in orderedMatch.chunked(3)) {
+        val matchBatches = prioritize(matchCandidates, visibleWorkIds).let { list ->
+            // Match regular seasons in earlier batches before inferred Season 0 specials so specials can reuse sibling TMDB IDs.
+            val (specials, regular) = list.partition(::isInferredSpecial)
+            regular.chunked(3) + specials.chunked(3)
+        }
+        val knownWorksById = sourceWorks.associateByTo(linkedMapOf()) { it.workId }
+        for (group in matchBatches) {
             currentCoroutineContext().ensureActive()
             if (!store.isCurrent(scope) || noToken) break
+            val snapshotWorks = knownWorksById.values.toList()
             val results = group.map { work ->
                 async(start = CoroutineStart.UNDISPATCHED) {
                     val queryName = effectiveRecognitionName(work)
                     val allowMulti = shouldUseMultiSearch(source, work)
-                    val result = if (allowMulti) {
-                        tmdb.matchMulti(queryName, work.mediaType, allowReclassify = true)
-                    } else {
-                        tmdb.matchMedia(work.mediaType, queryName)
+                    val result = when {
+                        isInferredSpecial(work) -> {
+                            when (val sibling = resolveSiblingShowTmdbId(work, snapshotWorks)) {
+                                is SiblingShowLookup.Consistent -> tmdb.verifyTvSeasonMatch(sibling.tmdbId, 0)
+                                SiblingShowLookup.Conflicting -> TmdbLookupResult.NoMatch
+                                SiblingShowLookup.None -> tmdb.matchMedia(
+                                    MediaType.TV, queryName, requireSeasonValidation = true
+                                )
+                            }
+                        }
+                        allowMulti -> tmdb.matchMulti(queryName, work.mediaType, allowReclassify = true)
+                        else -> tmdb.matchMedia(work.mediaType, queryName)
                     }
                     Triple(work, allowMulti, result)
                 }
@@ -243,9 +257,16 @@ class WorkEnricher(
                     if (applied) {
                         if (match != null) {
                             matched++
-                            if (allowMulti && MediaType.isValid(match.mediaType) && match.mediaType != work.mediaType) {
+                            val nextType = if (allowMulti && MediaType.isValid(match.mediaType) && match.mediaType != work.mediaType) {
                                 reclassified++
-                            }
+                                match.mediaType
+                            } else work.mediaType
+                            knownWorksById[work.workId] = work.copy(
+                                mediaType = nextType,
+                                tmdbId = match.tmdbId,
+                                seasonNumber = if (nextType == MediaType.TV) (work.explicitSeasonNumber ?: match.seasonNumber) else 1,
+                                tmdbMatched = true
+                            )
                         } else {
                             noMatch++
                         }
@@ -552,12 +573,50 @@ class WorkEnricher(
         )
     }
 
+    private sealed interface SiblingShowLookup {
+        class Consistent(val tmdbId: String) : SiblingShowLookup
+        data object Conflicting : SiblingShowLookup
+        data object None : SiblingShowLookup
+    }
+
     companion object {
         fun effectiveRecognitionName(work: LibraryItemEntity): String =
             work.recognitionName.ifBlank { if (work.workId.startsWith("v1:")) work.rawName else "" }.trim()
 
+        fun isInferredSpecial(work: LibraryItemEntity): Boolean =
+            work.mediaType == MediaType.TV &&
+                work.explicitSeasonNumber == 0 &&
+                TmdbNameParser.parseLibraryTitle(work.title).explicitSeasonNumber != 0
+
+        private fun resolveSiblingShowTmdbId(
+            work: LibraryItemEntity,
+            sourceWorks: Collection<LibraryItemEntity>
+        ): SiblingShowLookup {
+            val parentDir = work.parentPath.trimEnd('/').substringBeforeLast('/', "")
+            if (parentDir.isEmpty()) return SiblingShowLookup.None
+            val ids = sourceWorks.asSequence()
+                .filter {
+                    it.workId != work.workId &&
+                        it.sourceKey == work.sourceKey &&
+                        it.mediaType == MediaType.TV &&
+                        it.seasonNumber >= 1 &&
+                        it.tmdbMatched &&
+                        !it.tmdbId.isNullOrBlank() &&
+                        it.parentPath.trimEnd('/').substringBeforeLast('/', "") == parentDir
+                }
+                .mapNotNull { it.tmdbId?.trim()?.takeIf(String::isNotEmpty) }
+                .distinct()
+                .toList()
+            return when (ids.size) {
+                0 -> SiblingShowLookup.None
+                1 -> SiblingShowLookup.Consistent(ids.single())
+                else -> SiblingShowLookup.Conflicting
+            }
+        }
+
         fun shouldUseMultiSearch(source: MediaSourceEntity, work: LibraryItemEntity): Boolean {
             if (source.modeHint != SourceModeHint.AUTO) return false
+            if (isInferredSpecial(work)) return false
             if (work.userPinnedMediaType != null || work.groupingLocked) return false
             if (work.classificationSource == ClassificationSource.MANUAL) return false
             return work.mediaType == MediaType.MOVIE || (work.actualEpisodeCount ?: 1) <= 1

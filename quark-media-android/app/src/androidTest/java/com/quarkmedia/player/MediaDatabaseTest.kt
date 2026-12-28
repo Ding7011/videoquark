@@ -1223,4 +1223,90 @@ class MediaDatabaseTest {
         assertNotNull(store.getWork(scope, legacyPinned))
     }
 
+    @Test fun offlineReaggregationRevisionUpgradeRepairsSubtitleFallbackAndInvalidatesStaleSpecialMatch() = scenario {
+        val scope = store.activate(accountA)
+        val sourceKey = "fid:series"
+        val source = MediaSourceEntity(id, sourceKey, "series", "电视剧", "/电视剧", modeHint = TV, enabled = true)
+        assertTrue(store.upsertMediaSource(scope, source))
+        val version = store.listMediaSources(scope).single().configVersion
+
+        val dao = db.mediaSourceDao()
+        dao.upsertScannedFolder(ScannedFolderEntity(id, sourceKey, "series", "", "电视剧", "/电视剧", depth = 0, remoteUpdatedAt = 1L, lastCompleteCheckAt = 100L, lastScanBatchId = 1L, scanStatus = FolderScanStatus.COMPLETE))
+        dao.upsertScannedFolder(ScannedFolderEntity(id, sourceKey, "dragon", "series", "小林家的龙女仆", "/电视剧/小林家的龙女仆", depth = 1, remoteUpdatedAt = 1L, lastCompleteCheckAt = 100L, lastScanBatchId = 1L, scanStatus = FolderScanStatus.COMPLETE))
+        dao.upsertScannedFolder(ScannedFolderEntity(id, sourceKey, "movieDir", "dragon", "小林家的龙丫头：怕寂寞的龙 剧场版", "/电视剧/小林家的龙女仆/小林家的龙丫头：怕寂寞的龙 剧场版", depth = 2, remoteUpdatedAt = 1L, lastCompleteCheckAt = 100L, lastScanBatchId = 1L, scanStatus = FolderScanStatus.COMPLETE))
+        dao.upsertScannedFolder(ScannedFolderEntity(id, sourceKey, "miniDir", "dragon", "小林家的龙女仆S：迷你龙小剧场", "/电视剧/小林家的龙女仆/小林家的龙女仆S：迷你龙小剧场", depth = 2, remoteUpdatedAt = 1L, lastCompleteCheckAt = 100L, lastScanBatchId = 1L, scanStatus = FolderScanStatus.COMPLETE))
+
+        db.workFileDao().upsertFiles(listOf(
+            MediaFileEntity(id, "mvFile", sourceKey, "movieDir", "1080P 内嵌简中字幕.mp4", 3_800_000_000L, 10L, 1L),
+            MediaFileEntity(id, "m1", sourceKey, "miniDir", "01.mp4", 200_000_000L, 11L, 1L),
+            MediaFileEntity(id, "m2", sourceKey, "miniDir", "02.mp4", 200_000_000L, 12L, 1L)
+        ))
+
+        // Seed Revision-7 cached state: bad title "内嵌简中字幕" (NO_MATCH) and stale stub match tv/333523 (MATCHED_NO_POSTER).
+        val oldMovieWork = LibraryItemEntity(
+            accountId = id, mediaType = TV, dirFid = "series", fid = "mvFile",
+            title = "内嵌简中字幕", rawName = "1080P 内嵌简中字幕.mp4", folder = false, fileType = 1,
+            sizeBytes = 3_800_000_000L, updatedAt = 10L, actualEpisodeCount = 1, syncBatchId = 1L,
+            tmdbMatched = false, tmdbCheckedAt = 500L,
+            sourceNameHash = com.quarkmedia.player.data.tmdb.TmdbNameParser.sourceNameHash("内嵌简中字幕"),
+            workId = "v2:mvFile", sourceKey = sourceKey, primaryFolderFid = "movieDir",
+            parentPath = "/电视剧/小林家的龙女仆/小林家的龙丫头：怕寂寞的龙 剧场版",
+            recognitionName = "内嵌简中字幕", tmdbStatus = TmdbMatchStatus.NO_MATCH
+        )
+        val oldMiniWork = LibraryItemEntity(
+            accountId = id, mediaType = TV, dirFid = "series", fid = "m1",
+            title = "小林家的龙女仆S:迷你龙小剧场", rawName = "01.mp4", folder = false, fileType = 1,
+            sizeBytes = 400_000_000L, updatedAt = 12L, actualEpisodeCount = 2, syncBatchId = 1L,
+            tmdbId = "333523", seasonNumber = 1, explicitSeasonNumber = null,
+            tmdbMatched = true, tmdbCheckedAt = 500L,
+            sourceNameHash = com.quarkmedia.player.data.tmdb.TmdbNameParser.sourceNameHash("小林家的龙女仆S:迷你龙小剧场"),
+            workId = "v2:m1", sourceKey = sourceKey, primaryFolderFid = "miniDir",
+            parentPath = "/电视剧/小林家的龙女仆/小林家的龙女仆S：迷你龙小剧场",
+            recognitionName = "小林家的龙女仆S:迷你龙小剧场", tmdbStatus = TmdbMatchStatus.MATCHED_NO_POSTER
+        )
+        db.libraryDao().upsertAll(listOf(oldMovieWork, oldMiniWork))
+        db.workFileDao().upsertLinks(listOf(
+            WorkFileEntity(id, "v2:mvFile", "mvFile", WorkFileRole.EPISODE, 0, ""),
+            WorkFileEntity(id, "v2:m1", "m1", WorkFileRole.EPISODE, 0, "ep:1"),
+            WorkFileEntity(id, "v2:m1", "m2", WorkFileRole.EPISODE, 1, "ep:2")
+        ))
+        assertTrue(store.saveProgressForFile(scope, TV, "mvFile", "mvFile", 120_000L, 3_600_000L, false, "1080P", 100L))
+        assertTrue(store.saveProgressForFile(scope, TV, "m1", "m2", 45_000L, 180_000L, false, "1080P", 200L))
+
+        // Simulate Revision 7 -> 8 offline re-aggregation.
+        assertTrue(store.reaggregateFolderOffline(scope, sourceKey, version, "movieDir"))
+        assertTrue(store.reaggregateFolderOffline(scope, sourceKey, version, "miniDir"))
+
+        val repairedMovie = requireNotNull(store.getWork(scope, "v2:mvFile"))
+        assertEquals("小林家的龙丫头:怕寂寞的龙 剧场版", repairedMovie.title)
+        assertEquals("小林家的龙丫头:怕寂寞的龙 剧场版", repairedMovie.recognitionName)
+        assertEquals(TmdbMatchStatus.PENDING, repairedMovie.tmdbStatus)
+        assertEquals(0L, repairedMovie.tmdbCheckedAt)
+        assertEquals(120_000L, store.resolveWorkResume(scope, "v2:mvFile")?.positionMs)
+
+        val repairedMini = requireNotNull(store.getWork(scope, "v2:m1"))
+        assertEquals("小林家的龙女仆S:迷你龙小剧场", repairedMini.title)
+        assertEquals("小林家的龙女仆 第0季", repairedMini.recognitionName)
+        assertEquals(0, repairedMini.explicitSeasonNumber)
+        assertEquals(0, repairedMini.seasonNumber)
+        assertNull(repairedMini.tmdbId)
+        assertFalse(repairedMini.tmdbMatched)
+        assertEquals(TmdbMatchStatus.PENDING, repairedMini.tmdbStatus)
+        assertEquals(2, repairedMini.actualEpisodeCount)
+        assertEquals(45_000L, store.resolveWorkResume(scope, "v2:m1")?.positionMs)
+
+        // After online enrichment writes tv/69291 S0, repeated offline re-aggregation stays stable and preserves it.
+        val s0Match = com.quarkmedia.player.data.tmdb.TmdbMatch(
+            "69291", 0, "https://image.tmdb.org/t/p/w500/s0.jpg", "2017", "8.2", "特别篇", TV,
+            seriesTitle = "小林家的龙女仆", seriesPosterUrl = "https://image.tmdb.org/t/p/w500/series.jpg"
+        )
+        assertTrue(store.updateWorkTmdbResult(scope, "v2:m1", version, repairedMini.sourceNameHash, s0Match, 900L, false))
+        assertTrue(store.reaggregateFolderOffline(scope, sourceKey, version, "miniDir"))
+        val stableMini = requireNotNull(store.getWork(scope, "v2:m1"))
+        assertEquals("69291", stableMini.tmdbId)
+        assertEquals(0, stableMini.seasonNumber)
+        assertTrue(stableMini.tmdbMatched)
+        assertEquals("https://image.tmdb.org/t/p/w500/s0.jpg", stableMini.posterUrl)
+    }
+
 }

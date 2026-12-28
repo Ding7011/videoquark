@@ -1,6 +1,7 @@
 package com.quarkmedia.player
 
 import com.quarkmedia.player.data.local.*
+import com.quarkmedia.player.data.tmdb.*
 import com.quarkmedia.player.domain.*
 import com.quarkmedia.player.player.*
 import com.quarkmedia.player.ui.*
@@ -524,5 +525,143 @@ class WorkAggregatorTest {
         assertEquals(2, show.actualEpisodeCount)
         assertEquals(3, elaina.workFiles.count { it.role == WorkFileRole.EXTRA })
         assertEquals(2, elaina.workFiles.count { it.role == WorkFileRole.EPISODE })
+    }
+
+    @Test fun compoundSubtitleSpecsFallBackToFolderAndProtectRealTitles() {
+        val folderName = "小林家的龙丫头：怕寂寞的龙 剧场版"
+        val tags = listOf(
+            "内嵌简中字幕",
+            "内封简繁字幕",
+            "内嵌字幕",
+            "简中字幕",
+            "外挂双语字幕",
+            "简日双语特效字幕",
+            "高码率"
+        )
+        for (tag in tags) {
+            // Bare spec-only filename falls back to parent directory title AND TmdbNameParser cleans to empty.
+            val agg = aggregate(folderName, files("1080P $tag.mp4"), mode = MediaType.TV)
+            val work = agg.works.single()
+            assertEquals("tag=$tag", "小林家的龙丫头:怕寂寞的龙 剧场版", work.title)
+            assertEquals("tag=$tag", "小林家的龙丫头:怕寂寞的龙 剧场版", work.recognitionName)
+            assertTrue("tmdb spec-only tag=$tag", TmdbNameParser.searchCandidates("1080P $tag.mp4").isEmpty())
+
+            // Bracketed spec tag also cleans away without leaking into aliases.
+            val bracketed = TmdbNameParser.searchCandidates("测试片名 [$tag].mp4")
+            assertEquals("bracketed tag=$tag", listOf(TmdbQuery("测试片名")), bracketed)
+            assertTrue("pure bracket spec=$tag", TmdbNameParser.searchCandidates("[$tag] 1080P.mp4").isEmpty())
+        }
+
+        // Bare "字幕" and real titles containing "字幕"/"官方"/"国日" MUST NOT be stripped!
+        assertEquals("字幕", aggregate("电影", files("字幕.mp4"), mode = MediaType.MOVIE).works.single().title)
+        assertEquals(listOf(TmdbQuery("字幕")), TmdbNameParser.searchCandidates("字幕.mp4"))
+        assertEquals("字幕人生", aggregate("电影", files("字幕人生.mp4"), mode = MediaType.MOVIE).works.single().title)
+        assertEquals(listOf(TmdbQuery("字幕人生")), TmdbNameParser.searchCandidates("字幕人生.mp4"))
+        assertEquals("电影字幕", aggregate("电影", files("电影字幕.mp4"), mode = MediaType.MOVIE).works.single().title)
+        assertEquals("官方机密 (2019)", aggregate("电影", files("官方机密.2019.mkv"), mode = MediaType.MOVIE).works.single().title)
+        assertEquals("异国日记", aggregate("电影", files("异国日记.mkv"), mode = MediaType.MOVIE).works.single().title)
+    }
+
+    @Test fun inferredSpecialSubdirAssignsSeasonZeroPreservesOriginalTitleAndRespectsBoundaries() {
+        val ancestors = listOf("电视剧", "小林家的龙女仆")
+
+        // 1. Pure numeric filenames (01.mp4..13.mp4): 13 episodes, Season 0, original title preserved, parent recognitionName.
+        val numericFiles = files(*Array(13) { "%02d.mp4".format(it + 1) })
+        val miniNumeric = aggregate("小林家的龙女仆S：迷你龙小剧场", numericFiles, ancestors = ancestors, mode = MediaType.TV)
+        val miniWork = miniNumeric.works.single()
+        assertEquals(MediaType.TV, miniWork.mediaType)
+        assertEquals("小林家的龙女仆S:迷你龙小剧场", miniWork.title)
+        assertEquals("小林家的龙女仆 第0季", miniWork.recognitionName)
+        assertEquals(0, miniWork.explicitSeasonNumber)
+        assertEquals(0, miniWork.seasonNumber)
+        assertEquals(13, miniWork.actualEpisodeCount)
+        assertTrue(miniNumeric.workFiles.all { it.role == WorkFileRole.EPISODE })
+
+        // 2. Full-title filenames ("小林家的龙女仆S 迷你龙小剧场 01.mp4"..): also 13 episodes, Season 0, not extras.
+        val namedFiles = files(*Array(13) { "小林家的龙女仆S 迷你龙小剧场 %02d.mp4".format(it + 1) })
+        val miniNamed = aggregate("小林家的龙女仆S：迷你龙小剧场", namedFiles, ancestors = ancestors, mode = SourceModeHint.AUTO)
+        val namedWork = miniNamed.works.single()
+        assertEquals(MediaType.TV, namedWork.mediaType)
+        assertEquals(0, namedWork.explicitSeasonNumber)
+        assertEquals(0, namedWork.seasonNumber)
+        assertEquals("小林家的龙女仆 第0季", namedWork.recognitionName)
+        assertEquals(13, namedWork.actualEpisodeCount)
+        assertTrue(miniNamed.workFiles.all { it.role == WorkFileRole.EPISODE })
+
+        // 3. Explicit positive season inside files (S02E01..E02) MUST win over inferred Season 0.
+        val explicitS2 = aggregate(
+            "小林家的龙女仆S：迷你龙小剧场",
+            files("小林家的龙女仆S 迷你龙小剧场 S02E01.mp4", "小林家的龙女仆S 迷你龙小剧场 S02E02.mp4"),
+            ancestors = ancestors,
+            mode = MediaType.TV
+        ).works.single()
+        assertEquals(2, explicitS2.explicitSeasonNumber)
+        assertEquals(2, explicitS2.seasonNumber)
+        assertFalse(explicitS2.recognitionName.endsWith(" 第0季"))
+
+        // 4. Guards: collection parent, unrelated same-prefix show, independent spin-off, theatrical movie, MOVIE source, locked item.
+        val collectionParent = aggregate(
+            "京阿尼合集 小剧场",
+            files("01.mp4", "02.mp4"),
+            ancestors = listOf("电视剧", "京阿尼合集"),
+            mode = MediaType.TV
+        ).works.single()
+        assertNull(collectionParent.explicitSeasonNumber)
+        assertEquals(1, collectionParent.seasonNumber)
+
+        val unrelatedPrefix = aggregate(
+            "名侦探柯南 特别篇",
+            files("01.mp4", "02.mp4"),
+            ancestors = listOf("电视剧", "名侦探"),
+            mode = MediaType.TV
+        ).works.single()
+        assertNull(unrelatedPrefix.explicitSeasonNumber)
+        assertEquals(1, unrelatedPrefix.seasonNumber)
+
+        val independentSpinoff = aggregate(
+            "某科学的超电磁炮 特别篇",
+            files("01.mp4", "02.mp4"),
+            ancestors = listOf("电视剧", "某魔法禁书目录"),
+            mode = MediaType.TV
+        ).works.single()
+        assertNull(independentSpinoff.explicitSeasonNumber)
+        assertEquals(1, independentSpinoff.seasonNumber)
+
+        val theatricalSubdir = aggregate(
+            "小林家的龙丫头：怕寂寞的龙 剧场版",
+            files("1080P 内嵌简中字幕.mp4"),
+            ancestors = ancestors,
+            mode = MediaType.TV
+        ).works.single()
+        assertNull(theatricalSubdir.explicitSeasonNumber)
+        assertEquals("小林家的龙丫头:怕寂寞的龙 剧场版", theatricalSubdir.recognitionName)
+
+        val movieSource = aggregate(
+            "小林家的龙女仆S：迷你龙小剧场",
+            files("01.mp4", "02.mp4"),
+            ancestors = ancestors,
+            mode = MediaType.MOVIE
+        ).works.single()
+        assertEquals(MediaType.MOVIE, movieSource.mediaType)
+        assertNull(movieSource.explicitSeasonNumber)
+
+        val lockedPrev = miniWork.copy(
+            title = "小林家的龙女仆S:迷你龙小剧场",
+            recognitionName = "小林家的龙女仆S:迷你龙小剧场",
+            sourceNameHash = TmdbNameParser.sourceNameHash("小林家的龙女仆S:迷你龙小剧场"),
+            explicitSeasonNumber = null,
+            seasonNumber = 1,
+            userPinnedMediaType = MediaType.MOVIE,
+            groupingLocked = true
+        )
+        val pinnedReagg = aggregate(
+            "小林家的龙女仆S：迷你龙小剧场",
+            numericFiles,
+            old = FolderAggregation(listOf(lockedPrev), miniNumeric.workFiles),
+            ancestors = ancestors,
+            mode = MediaType.TV
+        ).works.single()
+        assertEquals(MediaType.MOVIE, pinnedReagg.mediaType)
+        assertNull(pinnedReagg.explicitSeasonNumber)
     }
 }

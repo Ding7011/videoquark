@@ -1406,14 +1406,254 @@ class TmdbAndSyncTest {
         assertEquals("93", m3c.tmdbId)
     }
 
+    @Test fun theatricalColonPrefixIsSkippedSoNeitherTvNorAutoFallsBackToMainSeries() = runTest {
+        // Theatrical title with substantive subtitle after ':'/'：' skips prefix-only colon truncation.
+        assertEquals(
+            listOf(
+                TmdbQuery("小林家的龙丫头：怕寂寞的龙 剧场版"),
+                TmdbQuery("小林家的龙丫头 怕寂寞的龙", theatricalFallback = true)
+            ),
+            TmdbNameParser.searchCandidates("小林家的龙丫头：怕寂寞的龙 剧场版")
+        )
+        // Normal colon titles and non-theatrical "午夜剧场" keep standard colon prefix fallback.
+        assertEquals(
+            listOf(TmdbQuery("午夜剧场：神秘事件"), TmdbQuery("午夜剧场")),
+            TmdbNameParser.searchCandidates("午夜剧场：神秘事件")
+        )
+        assertEquals(
+            listOf(TmdbQuery("风起：海上"), TmdbQuery("风起")),
+            TmdbNameParser.searchCandidates("风起：海上")
+        )
+
+        val seen = mutableListOf<String>()
+        val api = client { req ->
+            val q = req.url.queryParameter("query")!!
+            seen.add("${req.url.encodedPath}:$q")
+            when {
+                req.url.encodedPath == "/3/search/movie" && q == "小林家的龙丫头 怕寂寞的龙" -> TmdbResponse(
+                    200,
+                    """{"results":[{"id":1359607,"title":"小林家的龙女仆：怕寂寞的龙","release_date":"2025-06-27","vote_count":90,"poster_path":"/movie.jpg"}]}"""
+                )
+                q == "小林家的龙丫头" || q == "小林家的龙女仆" -> TmdbResponse(
+                    200,
+                    """{"results":[{"media_type":"tv","id":69291,"name":"小林家的龙女仆","first_air_date":"2017-01-12","vote_count":1200,"poster_path":"/tv.jpg"}]}"""
+                )
+                else -> empty
+            }
+        }
+
+        // TV single-type search never falls back to "小林家的龙丫头" -> never hits tv/69291!
+        assertSame(TmdbLookupResult.NoMatch, api.matchMedia(TV, "小林家的龙丫头：怕寂寞的龙 剧场版"))
+        assertEquals(listOf("/3/search/tv:小林家的龙丫头：怕寂寞的龙 剧场版"), seen)
+
+        // AUTO multi-search even with "小林家的龙女仆：怕寂寞的龙 剧场版" never falls back to "小林家的龙女仆" TV series!
+        seen.clear()
+        assertSame(TmdbLookupResult.NoMatch, api.matchMulti("小林家的龙女仆：怕寂寞的龙 剧场版", MOVIE, allowReclassify = true))
+        assertFalse(seen.any { it.endsWith(":小林家的龙女仆") })
+
+        // After manual move to MOVIE, movie search hits movie/1359607 via theatricalFallback!
+        val movieMatch = (api.matchMedia(MOVIE, "小林家的龙丫头：怕寂寞的龙 剧场版") as TmdbLookupResult.Matched).match
+        assertEquals("1359607", movieMatch.tmdbId)
+        assertEquals("2025", movieMatch.year)
+        assertTrue(movieMatch.posterUrl!!.endsWith("/movie.jpg"))
+    }
+
+    @Test fun incompleteMetadataCandidatesDeferWithoutFixedPenaltyAndProtectNewReleases() = runTest {
+        // 1. Same-page competition: posterless/dateless/0-vote stub tv/333523 loses to credible complete tv/69291.
+        val samePageStub = """{"results":[
+            {"media_type":"tv","id":333523,"name":"小林家的龙女仆S","first_air_date":"","poster_path":null,"vote_count":0},
+            {"media_type":"tv","id":69291,"name":"小林家的龙女仆","first_air_date":"2017-01-12","poster_path":"/ok.jpg","vote_count":1200}
+        ]}"""
+        val samePageApi = client { req ->
+            when (req.url.encodedPath) {
+                "/3/search/tv", "/3/search/multi" -> TmdbResponse(200, samePageStub)
+                "/3/tv/69291/season/1" -> TmdbResponse(200, """{"season_number":1,"poster_path":"/s1.jpg"}""")
+                else -> error("unexpected ${req.url.encodedPath}")
+            }
+        }
+        assertEquals("69291", (samePageApi.matchMedia(TV, "小林家的龙女仆S") as TmdbLookupResult.Matched).match.tmdbId)
+        assertEquals("69291", (samePageApi.matchMulti("小林家的龙女仆S", TV) as TmdbLookupResult.Matched).match.tmdbId)
+
+        // 2. Cross-query competition: Query 1 returns ONLY incomplete exact stub -> defers to Query 2 complete match.
+        val crossQueryApi = client { req ->
+            when (req.url.encodedPath) {
+                "/3/search/tv", "/3/search/multi" -> when (req.url.queryParameter("query")) {
+                    "小林家的龙女仆S：副标" -> TmdbResponse(
+                        200,
+                        """{"results":[{"media_type":"tv","id":333523,"name":"小林家的龙女仆S：副标","first_air_date":"","poster_path":null,"vote_count":0}]}"""
+                    )
+                    "小林家的龙女仆S" -> TmdbResponse(
+                        200,
+                        """{"results":[{"media_type":"tv","id":69291,"name":"小林家的龙女仆","first_air_date":"2017-01-12","poster_path":"/ok.jpg","vote_count":1200}]}"""
+                    )
+                    else -> empty
+                }
+                "/3/tv/69291/season/1" -> TmdbResponse(200, """{"season_number":1,"poster_path":"/s1.jpg"}""")
+                else -> error("unexpected ${req.url.encodedPath}")
+            }
+        }
+        assertEquals("69291", (crossQueryApi.matchMedia(TV, "小林家的龙女仆S：副标") as TmdbLookupResult.Matched).match.tmdbId)
+        assertEquals("69291", (crossQueryApi.matchMulti("小林家的龙女仆S：副标", TV) as TmdbLookupResult.Matched).match.tmdbId)
+
+        // 3. Upcoming / new release protection: incomplete exact match (900) beats unrelated complete movie (901),
+        // and still matches when it is the only exact candidate across all queries.
+        val upcomingApi = client { req ->
+            when (req.url.encodedPath) {
+                "/3/search/movie", "/3/search/multi" -> when (req.url.queryParameter("query")) {
+                    "未上映新番：序章" -> TmdbResponse(
+                        200,
+                        """{"results":[
+                            {"media_type":"movie","id":900,"title":"未上映新番：序章","release_date":"","poster_path":null,"vote_count":0},
+                            {"media_type":"movie","id":901,"title":"完全无关的老电影","release_date":"2015-01-01","poster_path":"/other.jpg","vote_count":900}
+                        ]}"""
+                    )
+                    else -> empty
+                }
+                else -> error("unexpected ${req.url.encodedPath}")
+            }
+        }
+        assertEquals("900", (upcomingApi.matchMedia(MOVIE, "未上映新番：序章") as TmdbLookupResult.Matched).match.tmdbId)
+        assertEquals("900", (upcomingApi.matchMulti("未上映新番：序章", MOVIE) as TmdbLookupResult.Matched).match.tmdbId)
+    }
+
+    @Test fun inferredSpecialReusesConsistentSiblingTmdbIdValidatesSeasonZeroAndHandlesErrors() = runTest {
+        val tvSource = MediaSourceEntity("account", "src:tv", "root", "电视剧", "电视剧",
+            modeHint = SourceModeHint.TV, enabled = true, onlineMetadataEnabled = true, configVersion = 1L)
+
+        // 1. Sibling S01 & S02 match tv/69291 first; inferred special reuses 69291 via verifyTvSeasonMatch (0 search calls!)
+        // and merges into "共 3 季 · 共 39 集" with Season 0 poster.
+        val s1 = workRow("w:s1", "src:tv", TV, "01.mp4", recognitionName = "小林家的龙女仆 第1季",
+            title = "小林家的龙女仆 第1季", parentPath = "/电视剧/小林家的龙女仆/S01", seasonNumber = 1, explicitSeasonNumber = 1, actualEpisodeCount = 13)
+        val s2 = workRow("w:s2", "src:tv", TV, "01.mp4", recognitionName = "小林家的龙女仆 第2季",
+            title = "小林家的龙女仆 第2季", parentPath = "/电视剧/小林家的龙女仆/S02", seasonNumber = 2, explicitSeasonNumber = 2, actualEpisodeCount = 13,
+            tmdbId = "69291", tmdbMatched = true, tmdbStatus = TmdbMatchStatus.MATCHED, metaEnrichStatus = MetaEnrichStatus.COMPLETE, posterUrl = "https://image.tmdb.org/t/p/w500/s2.jpg")
+        val mini = workRow("w:mini", "src:tv", TV, "01.mp4", recognitionName = "小林家的龙女仆 第0季",
+            title = "小林家的龙女仆S:迷你龙小剧场", parentPath = "/电视剧/小林家的龙女仆/小林家的龙女仆S：迷你龙小剧场",
+            seasonNumber = 0, explicitSeasonNumber = 0, actualEpisodeCount = 13)
+
+        val paths = mutableListOf<String>()
+        val api = client { req ->
+            paths.add(req.url.encodedPath)
+            when (req.url.encodedPath) {
+                "/3/search/tv" -> TmdbResponse(
+                    200,
+                    """{"results":[{"id":69291,"name":"小林家的龙女仆","first_air_date":"2017-01-12","vote_count":1200,"poster_path":"/series.jpg","genre_ids":[16,35],"origin_country":["JP"]}]}"""
+                )
+                "/3/tv/69291" -> TmdbResponse(
+                    200,
+                    """{"id":69291,"name":"小林家的龙女仆","first_air_date":"2017-01-12","vote_average":8.2,"poster_path":"/series.jpg","genres":[{"id":16,"name":"动画"}],"origin_country":["JP"]}"""
+                )
+                "/3/tv/69291/season/1" -> TmdbResponse(200, """{"season_number":1,"poster_path":"/s1.jpg"}""")
+                "/3/tv/69291/season/0" -> TmdbResponse(200, """{"season_number":0,"poster_path":"/s0.jpg","overview":"迷你龙特别篇"}""")
+                else -> error("unexpected ${req.url.encodedPath}")
+            }
+        }
+        val store = WorkMemoryStore(listOf(tvSource), listOf(mini, s1, s2))
+        val summary = WorkEnricher(store, api) { 10_000L }.enrichSource(session, tvSource, TV)
+        assertEquals(2, summary.matched)
+        assertEquals("69291", store["w:s1"].tmdbId)
+        assertEquals("69291", store["w:mini"].tmdbId)
+        assertEquals(0, store["w:mini"].seasonNumber)
+        assertTrue(store["w:mini"].posterUrl!!.endsWith("/s0.jpg"))
+        assertEquals("小林家的龙女仆S:迷你龙小剧场", store["w:mini"].title)
+        // Only 1 /search/tv call (for S01); inferred special reused sibling 69291 via /tv/69291 + /season/0!
+        assertEquals(1, paths.count { it == "/3/search/tv" })
+        assertTrue("/3/tv/69291/season/0" in paths)
+
+        val shelf = LibraryGroupingEngine.buildDisplayShelf(
+            activeWorks = listOf(store["w:s1"], store["w:s2"], store["w:mini"]),
+            mediaType = TV,
+            keyword = "",
+            filter = LibraryFilterState(),
+            onlineAllowedSourceKeys = setOf("src:tv")
+        )
+        val group = shelf.cards.filterIsInstance<LibraryDisplayCard.TvSeriesGroup>().single()
+        assertEquals(3, group.distinctSeasonCount)
+        assertEquals("共 3 季", group.cardBadgeText)
+        assertEquals(39, group.displayEpisodeCount)
+        assertEquals(listOf("第 1 季", "第 2 季", "特别篇"), group.seasons.map { it.label })
+
+        // 2. Season 0 missing poster falls back to series poster; 404 or mismatched season_number keeps special independent;
+        // 503 and 429 return TransientError without writing NoMatch.
+        val fallbackPosterApi = client { req ->
+            when (req.url.encodedPath) {
+                "/3/tv/69291" -> TmdbResponse(200, """{"id":69291,"name":"小林家的龙女仆","poster_path":"/series.jpg"}""")
+                "/3/tv/69291/season/0" -> TmdbResponse(200, """{"season_number":0}""")
+                else -> error("unexpected ${req.url.encodedPath}")
+            }
+        }
+        val fb = (fallbackPosterApi.verifyTvSeasonMatch("69291", 0) as TmdbLookupResult.Matched).match
+        assertTrue(fb.posterUrl!!.endsWith("/series.jpg"))
+
+        for (badSeason in listOf(TmdbResponse(404), TmdbResponse(200, """{"season_number":1,"poster_path":"/wrong.jpg"}"""))) {
+            val badApi = client { req ->
+                when (req.url.encodedPath) {
+                    "/3/tv/69291" -> TmdbResponse(200, """{"id":69291,"name":"小林家的龙女仆","poster_path":"/series.jpg"}""")
+                    "/3/tv/69291/season/0" -> badSeason
+                    else -> error("unexpected ${req.url.encodedPath}")
+                }
+            }
+            assertSame(TmdbLookupResult.NoMatch, badApi.verifyTvSeasonMatch("69291", 0))
+        }
+
+        for (errCode in listOf(503, 429)) {
+            val errApi = TmdbClient(
+                TmdbTokenSource { it("fixture") },
+                TmdbTransport { req ->
+                    when (req.url.encodedPath) {
+                        "/3/tv/69291" -> TmdbResponse(200, """{"id":69291,"name":"小林家的龙女仆","poster_path":"/series.jpg"}""")
+                        "/3/tv/69291/season/0" -> TmdbResponse(errCode, retryAfter = "1")
+                        else -> error("unexpected ${req.url.encodedPath}")
+                    }
+                },
+                clock = { testScheduler.currentTime },
+                delayFn = { delay(it) }
+            )
+            assertSame(TmdbLookupResult.TransientError, errApi.verifyTvSeasonMatch("69291", 0))
+        }
+
+        // 3. Conflicting sibling TMDB IDs under the same parent folder prevent merging (NoMatch);
+        // no sibling positive seasons falls back to matchMedia(TV, ..., requireSeasonValidation = true).
+        val conflictStore = WorkMemoryStore(
+            listOf(tvSource),
+            listOf(
+                s2,
+                s2.copy(workId = "w:other", parentPath = "/电视剧/小林家的龙女仆/Other", tmdbId = "77777"),
+                mini
+            )
+        )
+        val conflictSummary = WorkEnricher(conflictStore, api) { 10_000L }.enrichSource(session, tvSource, TV)
+        assertEquals(0, conflictSummary.matched)
+        assertEquals(1, conflictSummary.noMatch)
+        assertFalse(conflictStore["w:mini"].tmdbMatched)
+
+        val noSiblingApi = client { req ->
+            when (req.url.encodedPath) {
+                "/3/search/tv" -> TmdbResponse(
+                    200,
+                    """{"results":[{"id":69291,"name":"小林家的龙女仆","first_air_date":"2017-01-12","vote_count":1200,"poster_path":"/series.jpg"}]}"""
+                )
+                "/3/tv/69291/season/0" -> TmdbResponse(404)
+                else -> error("unexpected ${req.url.encodedPath}")
+            }
+        }
+        val noSiblingStore = WorkMemoryStore(listOf(tvSource), listOf(mini))
+        assertEquals(1, WorkEnricher(noSiblingStore, noSiblingApi) { 10_000L }.enrichSource(session, tvSource, TV).noMatch)
+        assertFalse(noSiblingStore["w:mini"].tmdbMatched)
+    }
+
     private fun workRow(
         workId: String,
         sourceKey: String,
         mediaType: String,
         rawName: String,
         recognitionName: String,
+        title: String = recognitionName.ifBlank { rawName },
         parentPath: String = "/影视",
         tmdbId: String? = null,
+        seasonNumber: Int = 1,
+        explicitSeasonNumber: Int? = null,
+        actualEpisodeCount: Int? = null,
         tmdbMatched: Boolean = false,
         tmdbStatus: String = TmdbMatchStatus.PENDING,
         metaEnrichStatus: String = MetaEnrichStatus.PENDING,
@@ -1426,14 +1666,17 @@ class TmdbAndSyncTest {
         mediaType = mediaType,
         dirFid = "root",
         fid = workId,
-        title = recognitionName.ifBlank { rawName },
+        title = title,
         rawName = rawName,
         folder = false,
         fileType = 1,
         sizeBytes = 1000L,
         updatedAt = 100L,
+        actualEpisodeCount = actualEpisodeCount,
         syncBatchId = 1L,
         tmdbId = tmdbId,
+        seasonNumber = seasonNumber,
+        explicitSeasonNumber = explicitSeasonNumber,
         posterUrl = posterUrl,
         tmdbMatched = tmdbMatched,
         sourceNameHash = TmdbNameParser.sourceNameHash(recognitionName),
@@ -1510,7 +1753,8 @@ class TmdbAndSyncTest {
                 mediaType = if (reclassify) match.mediaType else row.mediaType,
                 classificationSource = if (reclassify) ClassificationSource.TMDB else row.classificationSource,
                 tmdbId = match.tmdbId,
-                seasonNumber = if ((if (reclassify) match.mediaType else row.mediaType) == TV) match.seasonNumber else 1,
+                seasonNumber = if ((if (reclassify) match.mediaType else row.mediaType) == TV)
+                    (row.explicitSeasonNumber ?: match.seasonNumber).coerceAtLeast(0) else 1,
                 posterUrl = match.posterUrl,
                 year = match.year ?: row.year,
                 rating = match.rating,
